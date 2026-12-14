@@ -1,0 +1,6 @@
+# Unified diff context lines are data, including blank context at the end.
+*.patch text eol=lf whitespace=-blank-at-eol,-blank-at-eof
+*.comp text eol=lf
+*.glsl text eol=lf
+*.sh text eol=lf
+.gitattributes text eol=lf

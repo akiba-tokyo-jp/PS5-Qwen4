@@ -1,0 +1,12 @@
+{
+  "phase": "qwen4-35b-a3b-host-scaffold-and-contract-preparation",
+  "driver_qualification": "inherited-pinned-ps5-vulkan-inference-pending-qwen4-relink",
+  "console_operations_enabled": false,
+  "deployment_enabled": false,
+  "console_validation_enabled": false,
+  "validation_deployment_enabled": false,
+  "driver_revision": "9c4bcc0e56b4473007485488831e12e3cc5ac7d3",
+  "runtime_lineage_revision": "33121b844490304ec308f8e9d62b0cdb009335ec",
+  "application_qualification": "host-only scaffold; native SELF build and console admission pending",
+  "allowed_modes": []
+}

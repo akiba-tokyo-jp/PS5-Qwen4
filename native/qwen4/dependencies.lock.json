@@ -1,0 +1,38 @@
+{
+  "schema": "ps5-qwen4-dependencies-v1",
+  "model": {
+    "repository": "Qwen/Qwen4-35B-A3B",
+    "revision": "c93e56b88723044caa5fb44d752795e41f7a0cc8",
+    "architectures": ["Qwen4MoeForConditionalGeneration"],
+    "model_type": "qwen4_moe",
+    "dtype": "BF16",
+    "quantization": false,
+    "license": "Apache-2.0"
+  },
+  "runtime_lineage": {
+    "repository": "akiba-tokyo-jp/PS5-Qwen-Flash-Next",
+    "revision": "33121b844490304ec308f8e9d62b0cdb009335ec",
+    "selected_arm": "qw1_qw3_ub256_wave64_gdn_conv_l2",
+    "license": "MIT"
+  },
+  "llama_cpp": {
+    "repository": "ggml-org/llama.cpp",
+    "baseline_patched_revision": "0a1ef309cdbb9f2024f58a38fb4c42352c5db569",
+    "qwen4_upstream_reference_revision": "1c67757a4997c0942977c612328d8d9118549994",
+    "arch_implementation": "src/models/qwen4exp.cpp",
+    "license": "MIT"
+  },
+  "ps5_vulkan_inference": {
+    "repository": "akiba-tokyo-jp/PS5-Vulkan-Inference",
+    "revision": "9c4bcc0e56b4473007485488831e12e3cc5ac7d3",
+    "profile": "cumulative-compute-gl2-cache-fastwait",
+    "archive_sha256": "d60e61b0912be4415c6a25741c2180103caf1bc5c1568f0f5e4be64c708373d3",
+    "mesa_revision": "1ba9874f478657ccf6da72ce55f0260164cc0bd0",
+    "base_archive_sha256": "149ad31788c0c8bc78de971f0f95b931832f3db94eafda38b28bdf2aff1218fa",
+    "profile_manifest_sha256": "a2393f2f6388f0ce1a933c95da257868b146cdebf96f53f1e20404d58c02875a",
+    "capture_isa": false,
+    "persistent_caches_enabled": false,
+    "profile_scoped_cache_isolation_supported": true,
+    "profile_cache_id": "ps5-qwen4-cumulative-compute-gl2-cache-fastwait-d60e61b0912be441"
+  }
+}

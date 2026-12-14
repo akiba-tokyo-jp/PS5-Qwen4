@@ -1,0 +1,11 @@
+{
+  "schema": "ps5-qwen4-app-v1",
+  "title_id": "PPSA99194",
+  "model_id": "qwen4-35b-a3b",
+  "development_policy": "/app0/qwen4-runtime/development.json",
+  "model_receipt": "/app0/qwen4-runtime/model/model-receipt.json",
+  "web_assets": "/app0/qwen4-runtime/web",
+  "port": 8087,
+  "native_display": false,
+  "mode": "headless-openai-server"
+}
