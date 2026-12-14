@@ -1,0 +1,82 @@
+// SPDX-License-Identifier: MIT
+// PS5 gfx1013 Wave64 128-thread 0-ULP fused RMSNorm + weight * sigmoid(z) compute shader.
+#version 450
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Parameters {
+    uint H;
+    uint nb_z1;
+    uint nb_z2;
+    uint x_off;
+    uint w_off;
+    uint z_off;
+    uint d_off;
+    float eps;
+} p;
+
+layout(binding = 0, std430) readonly  buffer XBuf { float data_x[]; };
+layout(binding = 1, std430) readonly  buffer WBuf { float data_w[]; };
+layout(binding = 2, std430) readonly  buffer ZBuf { float data_z[]; };
+layout(binding = 3, std430) writeonly buffer DBuf { float data_d[]; };
+
+shared float sumsh[128];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x; // 0..127
+    const uint h   = gl_WorkGroupID.y;       // 0..H-1
+    const uint t   = gl_WorkGroupID.z;       // 0..n_tokens-1
+
+    const uint linear_idx = (t * p.H + h) * 128u + tid;
+    const float xi = data_x[p.x_off + linear_idx];
+    float sum = xi * xi;
+
+    if (gl_SubgroupSize == 64u) {
+        if (tid >= 64u) {
+            sumsh[tid] = sum;
+        }
+        barrier();
+        if (tid < 64u) {
+            sum += sumsh[tid + 64u];
+            [[unroll]] for (uint s = 32u; s > 0u; s >>= 1u) {
+                sum += subgroupShuffleXor(sum, s);
+            }
+            if (tid == 0u) {
+                sumsh[0] = sum;
+            }
+        }
+        barrier();
+        sum = sumsh[0];
+    } else {
+        sumsh[tid] = sum;
+        barrier();
+        if (tid < 64u) {
+            sum += sumsh[tid + 64u];
+            if (tid >= 32u) {
+                sumsh[tid] = sum;
+            }
+        }
+        barrier();
+        if (tid < 32u) {
+            sum += sumsh[tid + 32u];
+            [[unroll]] for (uint s = 16u; s > 0u; s >>= 1u) {
+                sum += subgroupShuffleXor(sum, s);
+            }
+            if (tid == 0u) {
+                sumsh[0] = sum;
+            }
+        }
+        barrier();
+        sum = sumsh[0];
+    }
+
+    const float mean  = sum / 128.0f;
+    const float scale = inversesqrt(mean + p.eps);
+    const float norm_val = scale * xi * data_w[p.w_off + tid];
+    const float zi = data_z[p.z_off + t * p.nb_z2 + h * p.nb_z1 + tid];
+    const float sig = 1.0f / (1.0f + exp(-zi));
+    data_d[p.d_off + linear_idx] = norm_val * sig;
+}

@@ -1,0 +1,61 @@
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp
+@@ -1,3 +1,6 @@
++#include "mapped_source_bridge.h"
++#include "indexed_vector.h"
++#include "mapped_copy.h"
+ #include "ggml-vulkan-common.h"
+ 
+ #include <cstdint>
+@@ -586,15 +589,24 @@
+     // Buffer is already mapped
+     if(dst->memory_property_flags & vk::MemoryPropertyFlagBits::eHostVisible) {
+         GGML_ASSERT(dst->memory_property_flags & vk::MemoryPropertyFlagBits::eHostCoherent);
++        qwen_app_record_upload_path(true, width * height);
+ 
+         if (width == spitch && width == dpitch) {
+-            memcpy((uint8_t *)dst->ptr + offset, src, width * height);
++            if (!(dst->memory_property_flags & vk::MemoryPropertyFlagBits::eDeviceLocal) ||
++                offset > dst->size || width * height > dst->size - offset ||
++                !qwen_app_try_streaming_model_window((uint8_t *)dst->ptr + offset, src, width * height))
++                memcpy((uint8_t *)dst->ptr + offset, src, width * height);
+         } else {
+             for (size_t i = 0; i < height; i++) {
+-                memcpy((uint8_t *)dst->ptr + offset + i * dpitch, (const uint8_t *) src + i * spitch, width);
++                const size_t target_offset = offset + i * dpitch;
++                if (!(dst->memory_property_flags & vk::MemoryPropertyFlagBits::eDeviceLocal) ||
++                    target_offset > dst->size || width > dst->size - target_offset ||
++                    !qwen_app_try_streaming_model_window((uint8_t *)dst->ptr + target_offset, (const uint8_t *)src + i * spitch, width))
++                    memcpy((uint8_t *)dst->ptr + target_offset, (const uint8_t *)src + i * spitch, width);
+             }
+         }
+     } else {
++        qwen_app_record_upload_path(false, width * height);
+         std::lock_guard<std::recursive_mutex> guard(dst->device->mutex);
+ 
+         vk_context subctx = ggml_vk_create_temporary_context(dst->device->transfer_queue->cmd_pool);
+@@ -619,6 +631,18 @@
+ }
+ 
+ void ggml_vk_buffer_write(vk_buffer& dst, size_t offset, const void * src, size_t size) {
++    if (qwen_app_model_source_range(src, size)) {
++        GGML_ASSERT(ggml_app_bounded_staging_enabled());
++        for (size_t done = 0; done < size;) {
++            size_t part = 0;
++            const void * window = qwen_app_model_source_chunk((const uint8_t *) src + done, size - done, &part);
++            GGML_ASSERT(part && part <= size - done);
++            ggml_vk_buffer_write_2d(dst, offset + done, window, part, part, part, 1);
++            qwen_app_model_source_chunk_completed();
++            done += part;
++        }
++        return;
++    }
+     // Each completed chunk retains the existing visibility, submit, fence and
+     // cleanup sequence. Never allocate a full-weight temporary staging buffer.
+     if (ggml_app_bounded_staging_enabled()) {
+@@ -891,3 +915,5 @@
+     return buf;
+ }
+ 
++
++extern "C" bool ggml_app_mapped_upload_hooks() { return true; }

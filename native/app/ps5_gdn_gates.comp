@@ -1,0 +1,44 @@
+// SPDX-License-Identifier: MIT
+// PS5 gfx1013 Wave64 0-ULP fused GDN beta sigmoid + alpha biased softplus * ssm_a kernel.
+#version 450
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Parameters {
+    uint num_v_heads;
+    uint n_tokens;
+    uint nb_b1;
+    uint nb_a1;
+    uint b_off;
+    uint a_off;
+    uint dt_off;
+    uint sa_off;
+    uint d_off;
+} p;
+
+layout(binding = 0, std430) readonly  buffer BetaBuf  { float data_b[];  };
+layout(binding = 1, std430) readonly  buffer AlphaBuf { float data_a[];  };
+layout(binding = 2, std430) readonly  buffer DtBuf    { float data_dt[]; };
+layout(binding = 3, std430) readonly  buffer SaBuf    { float data_sa[]; };
+layout(binding = 4, std430) writeonly buffer DstBuf   { float data_d[];  };
+
+void main() {
+    const uint h = gl_LocalInvocationID.x;
+    const uint t = gl_WorkGroupID.y;
+    if (h >= p.num_v_heads || t >= p.n_tokens) {
+        return;
+    }
+
+    const float bv = data_b[p.b_off + t * p.nb_b1 + h];
+    const float av = data_a[p.a_off + t * p.nb_a1 + h];
+
+    const float b_sig = 1.0f / (1.0f + exp(-bv));
+    const float ab    = av + data_dt[p.dt_off + h];
+    const float sp    = (ab > 20.0f) ? ab : log(1.0f + exp(ab));
+    const float gv    = sp * data_sa[p.sa_off + h];
+
+    const uint plane_stride = p.num_v_heads * p.n_tokens;
+    const uint out_idx = t * p.num_v_heads + h;
+    data_d[p.d_off + out_idx] = b_sig;
+    data_d[p.d_off + plane_stride + out_idx] = gv;
+}

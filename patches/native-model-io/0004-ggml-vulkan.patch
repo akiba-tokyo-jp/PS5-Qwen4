@@ -1,0 +1,130 @@
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -1,3 +1,6 @@
++#include "mapped_source_bridge.h"
++#include "indexed_vector.h"
++#include "padded_bank_bridge.h"
+ #include "ggml-vulkan-common.h"
+ 
+ extern "C" void ggml_app_backend_phase(const char *) __attribute__((weak));
+@@ -8002,6 +8004,7 @@
+ static bool ggml_vk_use_mul_mat_vec_id(const ggml_tensor * dst) {
+     const ggml_tensor * src0 = dst->src[0];
+     const ggml_tensor * ids = dst->src[2];
++    if (qwen_app_bf16_indexed_vector_enabled() && (qwen_app::bf16_indexed_vector_layout(dst) || qwen_app_padded_index_layout(dst))) return true;
+     return ids->ne[1] <= 8 && (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || ggml_is_quantized(src0->type));
+ }
+ 
+@@ -8015,7 +8018,9 @@
+     ggml_tensor * src1 = dst->src[1];
+     ggml_tensor * src2 = dst->src[2];
+     VK_LOG_DEBUG("ggml_vk_mul_mat_id(" << src0 << ", " << src1 << ", " << src2 << ", " << dst << ")");
+-    if (ggml_vk_use_mul_mat_vec_id(cgraph, node_idx)) {
++    const bool vector = ggml_vk_use_mul_mat_vec_id(cgraph, node_idx);
++    if (src0->type == GGML_TYPE_BF16) qwen_app_record_bf16_indexed_path(vector);
++    if (vector) {
+         ggml_vk_mul_mat_vec_id_q_f16(ctx, subctx, cgraph, node_idx);
+     } else {
+         ggml_vk_mul_mat_id_q_f16(ctx, subctx, src0, src1, src2, dst);
+@@ -12294,6 +12299,20 @@
+         ctx->compute_ctx = subctx;
+     }
+ 
++    if (qwen_app_model_compute_limits_enabled()) {
++        const size_t capacities[4] = {
++            std::max(ctx->prealloc_size_x, ctx->prealloc_x ? ctx->prealloc_x->size : size_t(0)),
++            std::max(ctx->prealloc_size_y, ctx->prealloc_y ? ctx->prealloc_y->size : size_t(0)),
++            std::max(ctx->prealloc_size_split_k, ctx->prealloc_split_k ? ctx->prealloc_split_k->size : size_t(0)),
++            std::max(ctx->prealloc_size_add_rms_partials, ctx->prealloc_add_rms_partials ? ctx->prealloc_add_rms_partials->size : size_t(0))};
++        size_t largest_new = 0;
++        if (!ctx->prealloc_x || ctx->prealloc_x->size < ctx->prealloc_size_x) largest_new = std::max(largest_new, std::max(size_t(1), ctx->prealloc_size_x));
++        if (!ctx->prealloc_y || ctx->prealloc_y->size < ctx->prealloc_size_y) largest_new = std::max(largest_new, std::max(size_t(1), ctx->prealloc_size_y));
++        if (!ctx->prealloc_split_k || ctx->prealloc_split_k->size < ctx->prealloc_size_split_k) largest_new = std::max(largest_new, std::max(size_t(1), ctx->prealloc_size_split_k));
++        if (!ctx->prealloc_add_rms_partials || ctx->prealloc_add_rms_partials->size < ctx->prealloc_size_add_rms_partials) largest_new = std::max(largest_new, std::max(size_t(1), ctx->prealloc_size_add_rms_partials));
++        qwen_app_model_workspace_admit(ctx, capacities, largest_new);
++    }
++
+     if (ctx->prealloc_x == nullptr || (ctx->prealloc_size_x > 0 && ctx->prealloc_x->size < ctx->prealloc_size_x)) {
+         VK_LOG_MEMORY("ggml_vk_preallocate_buffers(x_size: " << ctx->prealloc_size_x << ")");
+         // Resize buffer
+@@ -13010,6 +13029,7 @@
+     ggml_vk_destroy_buffer(ctx->prealloc_y);
+     ggml_vk_destroy_buffer(ctx->prealloc_split_k);
+     ggml_vk_destroy_buffer(ctx->prealloc_add_rms_partials);
++    qwen_app_model_device_buffer_released(ctx);
+     ggml_vk_destroy_buffer(ctx->sync_staging);
+ 
+     ctx->prealloc_y_last_pipeline_used = nullptr;
+@@ -13071,6 +13091,7 @@
+     VK_LOG_MEMORY("ggml_backend_vk_buffer_free_buffer()");
+     ggml_backend_vk_buffer_context * ctx = (ggml_backend_vk_buffer_context *)buffer->context;
+     ggml_vk_destroy_buffer(ctx->dev_buffer);
++    qwen_app_model_device_buffer_released(ctx);
+     delete ctx;
+ }
+ 
+@@ -13192,6 +13213,7 @@
+     VK_LOG_MEMORY("ggml_backend_vk_buffer_type_alloc_buffer(" << size << ")");
+     ggml_backend_vk_buffer_type_context * ctx = (ggml_backend_vk_buffer_type_context *) buft->context;
+ 
++    qwen_app_model_device_buffer_reserve(size);
+     vk_buffer dev_buffer = nullptr;
+     try {
+         dev_buffer = ggml_vk_create_buffer_device(ctx->device, size);
+@@ -13201,6 +13223,7 @@
+ 
+     ggml_backend_vk_buffer_context * bufctx = new ggml_backend_vk_buffer_context(ctx->device, std::move(dev_buffer), ctx->name);
+ 
++    qwen_app_model_device_buffer_commit(bufctx);
+     return ggml_backend_buffer_init(buft, ggml_backend_vk_buffer_interface, bufctx, size);
+ }
+ 
+@@ -13211,7 +13234,7 @@
+ 
+ size_t ggml_backend_vk_buffer_type_get_max_size(ggml_backend_buffer_type_t buft) {
+     ggml_backend_vk_buffer_type_context * ctx = (ggml_backend_vk_buffer_type_context *) buft->context;
+-    return ctx->device->suballocation_block_size;
++    return qwen_app_padded_buffer_batch_limit(ctx->device->suballocation_block_size);
+ }
+ 
+ size_t ggml_backend_vk_buffer_type_get_alloc_size(ggml_backend_buffer_type_t buft, const ggml_tensor * tensor) {
+@@ -13328,6 +13351,29 @@
+         return;
+     }
+ 
++    if (qwen_app_model_reads_enabled() && n_copies) {
++        if (n_copies > 1 && stride_data > (SIZE_MAX - size) / (n_copies - 1))
++            throw std::length_error("Original model source stride overflow");
++        const size_t span = size + (n_copies - 1) * stride_data;
++        if (qwen_app_model_source_range(data, span)) {
++            if (offset > SIZE_MAX - size ||
++                (n_copies > 1 && stride_tensor > (SIZE_MAX - offset - size) / (n_copies - 1)))
++                throw std::length_error("Original model destination stride overflow");
++            ggml_vk_synchronize(ctx);
++            for (size_t row = 0; row < n_copies; ++row) {
++                for (size_t done = 0; done < size;) {
++                    size_t part = 0;
++                    const void * window = qwen_app_model_source_chunk(
++                        (const uint8_t *) data + row * stride_data + done, size - done, &part);
++                    GGML_ASSERT(part && part <= size - done);
++                    ggml_backend_tensor_set(tensor, window, offset + row * stride_tensor + done, part);
++                    qwen_app_model_source_chunk_completed();
++                    done += part;
++                }
++            }
++            return;
++        }
++    }
+     ggml_backend_vk_buffer_context * buf_ctx = (ggml_backend_vk_buffer_context *)tensor->buffer->context;
+ 
+     vk_context cpy_ctx;
+@@ -16747,3 +16793,9 @@
+     ggml_vk_cmd_label_begin(subctx->s->buffer->buf, subctx->debug_labels.back().c_str());
+ }
+ 
++
++extern "C" bool ggml_app_mapped_async_hooks() { return true; }
++
++extern "C" bool ggml_app_bounded_device_buffers_hooks() { return true; }
++
++extern "C" bool ggml_app_bounded_workspace_hooks() { return true; }

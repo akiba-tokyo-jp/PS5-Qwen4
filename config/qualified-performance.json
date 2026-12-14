@@ -1,0 +1,191 @@
+{
+  "schema": "ps5-qwen-qualified-performance-profile-v1",
+  "status": "adopted",
+  "qualification_date": "2026-10-28",
+  "application_SELF": {
+    "bytes": 17597111,
+    "sha256": "75c7aabccc62a55408309d614d1db66c71d77b35cb342c16e05059d6eae975fa"
+  },
+  "driver": {
+    "repository": "akiba-tokyo-jp/PS5-Vulkan-Inference",
+    "revision": "872cc1264ad8ba5d6b888b092968fa5858a38c58",
+    "profile": "cumulative-idle",
+    "archive_sha256": "b57fe26e969940d147be05c1ffae830503d4865877281dffe03af32328f49925",
+    "persistent_shader_cache": false,
+    "persistent_pipeline_cache": false
+  },
+  "precision": {
+    "weights": "original BF16/F32",
+    "KV_cache": "F32",
+    "quantization": false
+  },
+  "unchanged_limits": {
+    "context_tokens": 256,
+    "prefill_tokens": 4,
+    "active_expert_slots": 128,
+    "expert_cache_bytes": 1274462208,
+    "source_window_bytes": 8388608,
+    "physical_model_part_maximum_bytes": 536870912,
+    "physical_cache_planes": 129
+  },
+  "selected_native_policy": {
+    "native_bf16_indexed_vector": {
+      "schema": "ps5-qwen-BF16-indexed-vector-v1",
+      "enabled": true,
+      "decode_only": true,
+      "maximum_tokens": 1,
+      "original_shape_fixture_required": true,
+      "weights_BF16": true,
+      "activations_F32": true,
+      "accumulation_F32": true
+    },
+    "native_indexed_vector_fixture": {
+      "schema": "ps5-qwen-indexed-fixture-admission-v1",
+      "enabled": true,
+      "require_non_dyadic_F32": true,
+      "post_fixture_kernel_target_pages": 2974
+    },
+    "native_padded_expert_cache": {
+      "schema": "ps5-qwen-owned-padded-expert-cache-v2",
+      "enabled": true,
+      "active_slots": 128,
+      "physical_planes": 129,
+      "bank_stride": 3293184,
+      "cache_cap_bytes": 1274462208,
+      "preserve_coalesced_source_reads": true,
+      "pre_IO_split_EOF_fallback": true,
+      "require_owned_synchronous_bank_lease": true,
+      "automatic_retries": 0,
+      "precision_unchanged": true,
+      "layout_qualification_SELF_SHA256": "b9c8584b8f2e60f70b768941e61c40808312b06e961cde0f14f41a9cc0ace3a8",
+      "layout_qualification_result_SHA256": "d596ba7c1c149b9b8819f095826063bf972f6ef2f612cad2a019641b05861411"
+    }
+  },
+  "disabled_native_policy": [
+    "native_mapped_streaming_copy"
+  ],
+  "qualification": {
+    "report": "docs/speculative-qualification-20261028.json",
+    "cache_cases": [
+      4780,
+      4880,
+      4900,
+      4920
+    ],
+    "six_demand_case": 5480,
+    "prefix_case": 5680,
+    "actual_passive_monitor_case": 5980,
+    "full_UI_F32_rows": 23,
+    "maximum_UI_F32_error": 1.992569923400879,
+    "original_expert_routes_exact": false,
+    "actual_native_frames_viewed": 2,
+    "normal_close_and_final_native_readback": true,
+    "expert_route_reference": "Closed causal width-two case5800 after exact prompt reuse",
+    "same_batch_expert_routes_exact": true,
+    "full_UI_F32_rows_bit_exact_to_same_SELF_reference": 46,
+    "same_width_probe_case": 5940,
+    "matched_causal_speed_case": 5800
+  },
+  "usage": "Apply only to an independently prepared private case already carrying the matching large-cache layout and exact required runtime scopes. This fragment grants no execution or replay admission.",
+  "required_runtime_scope": {
+    "native_matched_cache_production": {
+      "schema": "ps5-qwen-matched-cache-production-v1",
+      "review_SHA256": "50fc2b0286202ee0698a10527e65f9eefd8632eea7e09b185f27ae22551977e3",
+      "cases": [
+        4780,
+        4880,
+        4900,
+        4920
+      ],
+      "active_cache_slots": 128,
+      "cross_cache_F32_rows": 92,
+      "original_precision_preserved": true,
+      "original_passive_monitor_and_two_API_requests": true,
+      "sustained_service_qualified": false,
+      "automatic_retries": 0,
+      "prefix_reuse_enabled": true,
+      "six_demand_enabled": true,
+      "combination_case": 5680,
+      "combination_review_SHA256": "b0c5192ed836deb7b13497a395a83a3dcbc26f18a4efab48f4103038a4701430"
+    },
+    "native_resident_OS_reserve": {
+      "schema": "ps5-qwen-postload-next-context-v3",
+      "enabled": true,
+      "activation_after_original_context_and_positive_completion": false,
+      "original_GPU_initialization_and_context_floors_unchanged": false,
+      "measured_component_screen_pages": 64,
+      "component_observations": {
+        "Direct_metadata": 17,
+        "idle": 2,
+        "context_interval": 41,
+        "context_margin": 2,
+        "selected_rounding": 2
+      },
+      "selected_extra_formula": "max(observed_kernel_minimum,observed_OS_reserved_pages)+64",
+      "current_boot_OS_reserved_pages": 206,
+      "current_boot_kernel_minimum_pages": 898,
+      "original_precision_and_full_F32_comparison_required": true,
+      "universal_peak_bound_established": false,
+      "original_wait_and_retirement_guards": true,
+      "automatic_retries": 0,
+      "OS_reserve_counter_unchanged": true,
+      "kernel_minimum_threshold_preserved": true,
+      "original_additive_application_reserve_replaced": true,
+      "observed_refused_prefix_free_pages": 1106,
+      "observed_refused_C2_free_pages": 1030,
+      "selected_post_context_free_pages": 962,
+      "original_GPU_initialization_and_model_load_floors_unchanged": true,
+      "activation_after_model_and_positive_upload_retirement": true,
+      "selected_context_entry_pages": 1005,
+      "measured_context_allowance_pages": 43,
+      "observed_before_context_refusal_pages": 1162,
+      "observed_original_context_entry_pages": 1197
+    },
+    "native_resident_CPU_table_pricing": {
+      "schema": "ps5-qwen-CPU-table-metadata-v1",
+      "enabled": true,
+      "CPU_base_extra_pages": 21,
+      "output_extra_pages": 20,
+      "new_scratch_extra_pages": 19,
+      "original_GPU_floor_changes": 0,
+      "all_original_tables_and_SHA256_required": true,
+      "original_readonly_protection_required": true,
+      "backing_retained_until_ordinary_OS_close": true,
+      "automatic_retries": 0
+    },
+    "native_prefix_delivery_combination": {
+      "schema": "ps5-qwen-prefix-cache128-delivery-v1",
+      "active_cache_slots": 128,
+      "physical_planes": 129,
+      "six_demand_enabled": true,
+      "prefix_review_SHA256": "2a930d6efd4cff330c9b3d4abd5e6e70a162581adec24648eaa3752c8c7d5944",
+      "refill_review_SHA256": "f1131ecbd41c8cfec3847dd9baef01bc2e282f1a837eb88ad0629dc0f5b5859c",
+      "complete_F32_and_routes_required": true,
+      "maximum_requests": 9,
+      "automatic_retries": 0
+    },
+    "native_prefix_speculative_handoff": {
+      "schema": "ps5-qwen-prefix-speculative-handoff-v1",
+      "final_request_ordinal": 2,
+      "maximum_actual_attempts": 1,
+      "same_engine_class_layout": true,
+      "old_prefix_snapshot_bytes": 119881728,
+      "new_speculative_snapshot_bytes": 120311808,
+      "old_buffer_freed_before_new_allocation": true,
+      "allocator_caps_changed": false,
+      "speed_review_SHA256": "a127420b554e03271776b95ea90959531817ae461a76130a653852330ab39cd8",
+      "behavior_review_SHA256": "8fd9babdb5c985a69c9aff650067361e1b6062820b17ba82f47c833fba621dd6",
+      "probe_review_SHA256": "47136bb207670e44a9a78c92c23d5ad06bfdd49b1f7e18f87f045cc9c8a87579"
+    },
+    "native_speculative_same_width_diagnostic": false
+  },
+  "qualified_final_request_speculation": {
+    "enabled": true,
+    "final_API_request_ordinal": 2,
+    "maximum_actual_attempts": 1,
+    "context_tokens": 256,
+    "output_limit": 32,
+    "sampler": "greedy",
+    "broad_reasoning_quality_qualified": false
+  }
+}

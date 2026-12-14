@@ -1,0 +1,104 @@
+// SPDX-License-Identifier: MIT
+// PS5 gfx1013 Wave64 0-ULP In-Place State-Updating Gated Delta Net compute shader.
+// Eliminates 225 MiB/token redundant GDDR6 state copy traffic + 36 GGML_OP_CPY dispatches.
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_clustered : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+const uint S_V = 128u;
+const uint LANES_PER_COLUMN = 8u;
+const uint COLS_PER_WG = 8u;
+const uint ROWS_PER_LANE = 16u;
+
+layout(push_constant) uniform Parameters {
+    uint H;
+    uint n_tokens;
+    uint n_seqs;
+    uint sq1, sq2, sq3;
+    uint sv1, sv2, sv3;
+    uint sb1, sb2, sb3;
+    uint neq1, rq3;
+    float scale;
+    uint q_base;
+    uint k_base;
+    uint v_base;
+    uint g_base;
+    uint b_base;
+    uint sin_base;
+    uint sout_base;
+    uint dst_base;
+} p;
+
+layout(binding = 0, std430) readonly  buffer QBuf        { float data_q[];        };
+layout(binding = 1, std430) readonly  buffer KBuf        { float data_k[];        };
+layout(binding = 2, std430) readonly  buffer VBuf        { float data_v[];        };
+layout(binding = 3, std430) readonly  buffer GBuf        { float data_g[];        };
+layout(binding = 4, std430) readonly  buffer BetaBuf     { float data_beta[];     };
+layout(binding = 5, std430) readonly  buffer StateInBuf  { float data_state_in[]; };
+layout(binding = 6, std430) writeonly buffer StateOutBuf { float data_state_out[];};
+layout(binding = 7, std430) writeonly buffer DstBuf      { float data_dst[];      };
+
+void main() {
+    const uint head_id = gl_WorkGroupID.x;
+    const uint seq_id  = gl_WorkGroupID.y;
+    const uint lane    = gl_SubgroupInvocationID % LANES_PER_COLUMN;
+    const uint col     = gl_WorkGroupID.z * COLS_PER_WG + (gl_SubgroupInvocationID / LANES_PER_COLUMN);
+
+    const uint iq1 = head_id % p.neq1;
+    const uint iq3 = seq_id / p.rq3;
+
+    const uint state_size = S_V * S_V;
+    const uint state_off  = (seq_id * p.H + head_id) * state_size;
+
+    float s_shard[ROWS_PER_LANE];
+    [[unroll]] for (uint r = 0u; r < ROWS_PER_LANE; ++r) {
+        s_shard[r] = data_state_in[p.sin_base + state_off + col * S_V + r * LANES_PER_COLUMN + lane];
+    }
+
+    uint attn_off = p.dst_base + (seq_id * p.n_tokens * p.H + head_id) * S_V;
+
+    for (uint t = 0u; t < p.n_tokens; ++t) {
+        const uint qk_rel = iq3 * p.sq3 + t * p.sq2 + iq1 * p.sq1;
+        const uint v_off  = p.v_base + seq_id * p.sv3 + t * p.sv2 + head_id * p.sv1;
+        const uint gb_rel = seq_id * p.sb3 + t * p.sb2 + head_id * p.sb1;
+        const float beta_val = data_beta[p.b_base + gb_rel];
+
+        float k_reg[ROWS_PER_LANE];
+        float q_reg[ROWS_PER_LANE];
+        [[unroll]] for (uint r = 0u; r < ROWS_PER_LANE; ++r) {
+            const uint i = r * LANES_PER_COLUMN + lane;
+            k_reg[r] = data_k[p.k_base + qk_rel + i];
+            q_reg[r] = data_q[p.q_base + qk_rel + i];
+        }
+
+        const float g_val = exp(data_g[p.g_base + gb_rel]);
+        const float v_val = data_v[v_off + col];
+
+        float kv_shard = 0.0f;
+        [[unroll]] for (uint r = 0u; r < ROWS_PER_LANE; ++r) {
+            kv_shard += g_val * s_shard[r] * k_reg[r];
+        }
+        const float kv_col = subgroupClusteredAdd(kv_shard, 8u);
+        const float delta_col = (v_val - kv_col) * beta_val;
+
+        float attn_partial = 0.0f;
+        [[unroll]] for (uint r = 0u; r < ROWS_PER_LANE; ++r) {
+            s_shard[r] = g_val * s_shard[r] + k_reg[r] * delta_col;
+            attn_partial += s_shard[r] * q_reg[r];
+        }
+        const float attn_col = subgroupClusteredAdd(attn_partial, 8u);
+
+        if (lane == 0u) {
+            data_dst[attn_off + col] = attn_col * p.scale;
+        }
+        attn_off += S_V * p.H;
+    }
+
+    [[unroll]] for (uint r = 0u; r < ROWS_PER_LANE; ++r) {
+        data_state_out[p.sout_base + state_off + col * S_V + r * LANES_PER_COLUMN + lane] = s_shard[r];
+    }
+}

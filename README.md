@@ -30,18 +30,21 @@ Both `Qwen3.8-Flash-Next` (`Qwen4ExpForConditionalGeneration`) and `Qwen4-35B-A3
 
 ### Offline Host Verification
 
-Run host policy and geometry contract checks with Python 3.11+ (zero PS5 traffic):
+Run host policy, driver-input, OpenAI server builder (including C++20 contract probes when `clang++` is available), and `Qwen4-35B-A3B` geometry checks with Python 3.11+ (zero PS5 traffic):
 
 ```powershell
-python -B -m unittest discover -s tests -p "test_*.py" -v
+python -B -m unittest discover -s tests -p test_development_policy.py -v
+python -B -m unittest discover -s tests -p test_driver_inputs.py -v
+python -B -m unittest discover -s tests -p test_openai_api_server.py -v
+python -B -m unittest discover -s tests -p test_qwen4_contracts.py -v
 ```
 
 ### Repository Map & License
 
-* [`config/`](config/) — Guarded development policy (`development.json`), title configuration (`PPSA99194`, port `8087`), and verified `Qwen4-35B-A3B` geometry manifest
-* [`native/qwen4/`](native/qwen4/) — Source dependency pins ([`dependencies.lock.json`](native/qwen4/dependencies.lock.json))
-* [`tools/`](tools/) & [`tests/`](tests/) — Policy-guarded operator entrypoints and offline Python contract tests
-* [`docs/`](docs/README.md) — Architecture, asset-inheritance migration plan, getting started, and project status
+* [`native/app/`](native/app/) & [`native/driver/`](native/driver/) — Headless OpenAI server, inference engine, 30 Wave64 compute shaders (`ps5_*.comp`), tiered prefix/expert caches, zero-copy `O_DIRECT preadv` bundle I/O, PLE fusion, and static RADV platform bindings imported from `PS5-Qwen-Flash-Next`
+* [`native/qwen4/`](native/qwen4/), [`native/qwen_flash_next/`](native/qwen_flash_next/) & [`patches/`](patches/) — `Qwen4-35B-A3B` dependency pins ([`dependencies.lock.json`](native/qwen4/dependencies.lock.json)), baseline lock metadata, and `llama.cpp` / GGML Vulkan patches
+* [`cmake/`](cmake/), [`tools/`](tools/) & [`tests/`](tests/) — PS5 cross-toolchain CMake definitions, `build.py` / `build_openai_api_server.py` builders, guarded console tools, and Python + C++20 host unit tests
+* [`config/`](config/), [`web/`](web/) & [`docs/`](docs/README.md) — Guarded policy (`development.json`), title configuration (`PPSA99194`, port `8087`), `Qwen4-35B-A3B` geometry manifest, browser monitor, and technical documentation
 
 Project-authored code is [MIT licensed](LICENSE); `Qwen/Qwen4-35B-A3B` model weights are released by Qwen under Apache-2.0, and `PS5-Vulkan-Inference` retains its upstream GPL-3.0-or-later / Mesa MIT / LGPL-2.1-or-later terms. Unofficial community research project, unaffiliated with Sony or Alibaba/Qwen.
 

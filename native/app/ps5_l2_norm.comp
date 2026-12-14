@@ -1,0 +1,159 @@
+// SPDX-License-Identifier: MIT
+// PS5 gfx1013 Wave64 0-ULP L2-norm compute shader (l2_norm_f32) for Gated DeltaNet Q/K heads.
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+#include "generic_unary_head.glsl"
+#include "types.glsl"
+
+#define BLOCK_SIZE 512u
+
+layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
+
+shared FLOAT_TYPE sumsh[BLOCK_SIZE];
+
+void main() {
+    const uint row   = gl_WorkGroupID.z * 262144u + gl_WorkGroupID.y * 512u + gl_WorkGroupID.x;
+    const uint tid   = gl_LocalInvocationID.x;
+    const uint ncols = p.ne00;
+
+    const uint a_base = get_aoffset() + src0_idx(row * ncols);
+    const uint d_base = get_doffset() + dst_idx(row * p.ne10);
+
+    if (ncols <= 128u) {
+        FLOAT_TYPE xi  = FLOAT_TYPE(0.0f);
+        FLOAT_TYPE acc = FLOAT_TYPE(0.0f);
+        if (tid < ncols) {
+            xi = FLOAT_TYPE(data_a[a_base + tid * p.nb00]);
+            acc += xi * xi;
+        }
+
+        if (gl_SubgroupSize == 64u) {
+            if (ncols <= 64u) {
+                if (tid < 64u) {
+                    [[unroll]] for (uint s = 32u; s > 0u; s >>= 1u) {
+                        acc += subgroupShuffleXor(acc, s);
+                    }
+                    if (tid == 0u) {
+                        sumsh[0] = acc;
+                    }
+                }
+                barrier();
+                acc = sumsh[0];
+            } else {
+                if (tid >= 64u && tid < 128u) {
+                    sumsh[tid] = acc;
+                }
+                barrier();
+                if (tid < 64u) {
+                    if (tid + 64u < ncols) {
+                        acc += sumsh[tid + 64u];
+                    }
+                    [[unroll]] for (uint s = 32u; s > 0u; s >>= 1u) {
+                        acc += subgroupShuffleXor(acc, s);
+                    }
+                    if (tid == 0u) {
+                        sumsh[0] = acc;
+                    }
+                }
+                barrier();
+                acc = sumsh[0];
+            }
+        } else {
+            if (tid < 128u) {
+                sumsh[tid] = acc;
+            }
+            barrier();
+            if (tid < 64u) {
+                if (tid + 64u < ncols) {
+                    acc += sumsh[tid + 64u];
+                }
+                if (tid >= 32u) {
+                    sumsh[tid] = acc;
+                }
+            }
+            barrier();
+            if (tid < 32u) {
+                acc += sumsh[tid + 32u];
+                [[unroll]] for (uint s = 16u; s > 0u; s >>= 1u) {
+                    acc += subgroupShuffleXor(acc, s);
+                }
+                if (tid == 0u) {
+                    sumsh[0] = acc;
+                }
+            }
+            barrier();
+            acc = sumsh[0];
+        }
+
+        if (tid < ncols) {
+            const FLOAT_TYPE scale = 1.0f / max(sqrt(acc), FLOAT_TYPE(p.param1));
+            data_d[d_base + tid * p.nb10] = D_TYPE(scale * xi);
+        }
+        return;
+    }
+
+    FLOAT_TYPE acc = FLOAT_TYPE(0.0f);
+    for (uint i0 = tid; i0 < ncols; i0 += BLOCK_SIZE) {
+        const FLOAT_TYPE xi = FLOAT_TYPE(data_a[a_base + i0 * p.nb00]);
+        acc += xi * xi;
+    }
+
+    sumsh[tid] = acc;
+    barrier();
+    if (tid < 256u) {
+        acc += sumsh[tid + 256u];
+        sumsh[tid] = acc;
+    }
+    barrier();
+    if (gl_SubgroupSize == 64u) {
+        if (tid < 128u) {
+            acc += sumsh[tid + 128u];
+            if (tid >= 64u) {
+                sumsh[tid] = acc;
+            }
+        }
+        barrier();
+        if (tid < 64u) {
+            acc += sumsh[tid + 64u];
+            [[unroll]] for (uint s = 32u; s > 0u; s >>= 1u) {
+                acc += subgroupShuffleXor(acc, s);
+            }
+            if (tid == 0u) {
+                sumsh[0] = acc;
+            }
+        }
+        barrier();
+    } else {
+        if (tid < 128u) {
+            acc += sumsh[tid + 128u];
+            sumsh[tid] = acc;
+        }
+        barrier();
+        if (tid < 64u) {
+            acc += sumsh[tid + 64u];
+            if (tid >= 32u) {
+                sumsh[tid] = acc;
+            }
+        }
+        barrier();
+        if (tid < 32u) {
+            acc += sumsh[tid + 32u];
+            [[unroll]] for (uint s = 16u; s > 0u; s >>= 1u) {
+                acc += subgroupShuffleXor(acc, s);
+            }
+            if (tid == 0u) {
+                sumsh[0] = acc;
+            }
+        }
+        barrier();
+    }
+
+    const FLOAT_TYPE scale = 1.0f / max(sqrt(sumsh[0]), FLOAT_TYPE(p.param1));
+    for (uint i0 = tid; i0 < ncols; i0 += BLOCK_SIZE) {
+        data_d[d_base + i0 * p.nb10] = D_TYPE(scale * FLOAT_TYPE(data_a[a_base + i0 * p.nb00]));
+    }
+}

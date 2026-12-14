@@ -1,0 +1,344 @@
+// SPDX-License-Identifier: MIT
+// PS5 gfx1013 Wave64 0-ULP RMSNorm compute shader (rms_norm_f32 and rms_norm_mul_add_f32).
+// Specializes ncols <= 128 (2 barriers vs 11) and ncols == 2560 (exact 5-block unroll, 4 barriers,
+// VGPR reuse eliminating second VRAM pass, 24 KB SPIR-V fitting RDNA2 32 KB SQC I-cache).
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+#include "generic_binary_head.glsl"
+#include "types.glsl"
+
+#if RMS_NORM_ADD_FUSION
+layout (binding = 3) readonly buffer C {float data_c[];};
+layout (binding = 4) readonly buffer E {float data_e[];};
+#endif
+
+#define BLOCK_SIZE 512u
+
+layout (constant_id = 1) const bool do_multiply = false;
+#if RMS_NORM_ADD_FUSION
+layout (constant_id = 2) const bool do_post_multiply = false;
+#endif
+
+layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
+
+shared FLOAT_TYPE sumsh[BLOCK_SIZE];
+
+FLOAT_TYPE reduce_full_512_exact(FLOAT_TYPE sum, const uint tid) {
+    sumsh[tid] = sum;
+    barrier();
+    if (tid < 256u) {
+        sum += sumsh[tid + 256u];
+        sumsh[tid] = sum;
+    }
+    barrier();
+    if (gl_SubgroupSize == 64u) {
+        if (tid < 128u) {
+            sum += sumsh[tid + 128u];
+            if (tid >= 64u) {
+                sumsh[tid] = sum;
+            }
+        }
+        barrier();
+        if (tid < 64u) {
+            sum += sumsh[tid + 64u];
+            [[unroll]] for (uint s = 32u; s > 0u; s >>= 1u) {
+                sum += subgroupShuffleXor(sum, s);
+            }
+            if (tid == 0u) {
+                sumsh[0] = sum;
+            }
+        }
+        barrier();
+        return sumsh[0];
+    } else {
+        if (tid < 128u) {
+            sum += sumsh[tid + 128u];
+            sumsh[tid] = sum;
+        }
+        barrier();
+        if (tid < 64u) {
+            sum += sumsh[tid + 64u];
+            if (tid >= 32u) {
+                sumsh[tid] = sum;
+            }
+        }
+        barrier();
+        if (tid < 32u) {
+            sum += sumsh[tid + 32u];
+            [[unroll]] for (uint s = 16u; s > 0u; s >>= 1u) {
+                sum += subgroupShuffleXor(sum, s);
+            }
+            if (tid == 0u) {
+                sumsh[0] = sum;
+            }
+        }
+        barrier();
+        return sumsh[0];
+    }
+}
+
+void rms_norm_le128() {
+    const uint ncols     = p.ne00;
+    const uint nrows     = gl_NumWorkGroups.x;
+    const uint nchannels = p.ne02;
+    const uint nsamples  = p.ne03;
+
+    const uint row = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationID.x;
+
+    const uint stride_row     = p.nb01;
+    const uint stride_channel = p.nb02;
+    const uint stride_sample  = p.nb03;
+
+    for (uint samp = gl_WorkGroupID.z; samp < nsamples; samp += gl_NumWorkGroups.z) {
+        for (uint channel = gl_WorkGroupID.y; channel < nchannels; channel += gl_NumWorkGroups.y) {
+            if (samp != gl_WorkGroupID.z || channel != gl_WorkGroupID.y) {
+                barrier();
+            }
+
+            const uint32_t a_offset = samp * stride_sample + channel * stride_channel + row * stride_row + get_aoffset();
+            const uint32_t b_offset = src1_idx(0, row, channel, samp) + get_boffset();
+            const uint32_t d_offset = ((samp * nchannels + channel) * nrows + row) * ncols + get_doffset();
+
+            FLOAT_TYPE xi = FLOAT_TYPE(0.0f);
+            FLOAT_TYPE sum = FLOAT_TYPE(0.0f);
+            if (tid < ncols) {
+                xi = FLOAT_TYPE(data_a[a_offset + tid]);
+                sum += xi * xi;
+            }
+
+            if (gl_SubgroupSize == 64u) {
+                if (ncols <= 64u) {
+                    if (tid < 64u) {
+                        [[unroll]] for (uint s = 32u; s > 0u; s >>= 1u) {
+                            sum += subgroupShuffleXor(sum, s);
+                        }
+                        if (tid == 0u) {
+                            sumsh[0] = sum;
+                        }
+                    }
+                    barrier();
+                    sum = sumsh[0];
+                } else {
+                    if (tid >= 64u && tid < 128u) {
+                        sumsh[tid] = sum;
+                    }
+                    barrier();
+                    if (tid < 64u) {
+                        if (tid + 64u < ncols) {
+                            sum += sumsh[tid + 64u];
+                        }
+                        [[unroll]] for (uint s = 32u; s > 0u; s >>= 1u) {
+                            sum += subgroupShuffleXor(sum, s);
+                        }
+                        if (tid == 0u) {
+                            sumsh[0] = sum;
+                        }
+                    }
+                    barrier();
+                    sum = sumsh[0];
+                }
+            } else {
+                if (tid < 128u) {
+                    sumsh[tid] = sum;
+                }
+                barrier();
+                if (tid < 64u) {
+                    if (tid + 64u < ncols) {
+                        sum += sumsh[tid + 64u];
+                    }
+                    if (tid >= 32u) {
+                        sumsh[tid] = sum;
+                    }
+                }
+                barrier();
+                if (tid < 32u) {
+                    sum += sumsh[tid + 32u];
+                    [[unroll]] for (uint s = 16u; s > 0u; s >>= 1u) {
+                        sum += subgroupShuffleXor(sum, s);
+                    }
+                    if (tid == 0u) {
+                        sumsh[0] = sum;
+                    }
+                }
+                barrier();
+                sum = sumsh[0];
+            }
+
+            if (tid < ncols) {
+                const FLOAT_TYPE mean = sum / FLOAT_TYPE(ncols);
+                const FLOAT_TYPE scale = inversesqrt(mean + FLOAT_TYPE(p.param1));
+                if (do_multiply) {
+                    const uint bcol = (ncols > p.ne10) ? fastmod(tid, p.ne10) : tid;
+                    FLOAT_TYPE value = scale * xi * FLOAT_TYPE(data_b[b_offset + bcol]);
+#if RMS_NORM_ADD_FUSION
+                    value += FLOAT_TYPE(data_c[d_offset + tid]);
+                    if (do_post_multiply) {
+                        value *= FLOAT_TYPE(data_e[0]);
+                    }
+#endif
+                    data_d[d_offset + tid] = D_TYPE(value);
+                } else {
+                    data_d[d_offset + tid] = D_TYPE(scale * xi);
+                }
+            }
+        }
+    }
+}
+
+void rms_norm_eq2560() {
+    const uint ncols     = 2560u;
+    const uint nrows     = gl_NumWorkGroups.x;
+    const uint nchannels = p.ne02;
+    const uint nsamples  = p.ne03;
+
+    const uint row = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationID.x;
+
+    const uint stride_row     = p.nb01;
+    const uint stride_channel = p.nb02;
+    const uint stride_sample  = p.nb03;
+
+    for (uint samp = gl_WorkGroupID.z; samp < nsamples; samp += gl_NumWorkGroups.z) {
+        for (uint channel = gl_WorkGroupID.y; channel < nchannels; channel += gl_NumWorkGroups.y) {
+            if (samp != gl_WorkGroupID.z || channel != gl_WorkGroupID.y) {
+                barrier();
+            }
+
+            const uint32_t a_offset = samp * stride_sample + channel * stride_channel + row * stride_row + get_aoffset();
+            const uint32_t b_offset = src1_idx(0, row, channel, samp) + get_boffset();
+            const uint32_t d_offset = ((samp * nchannels + channel) * nrows + row) * ncols + get_doffset();
+
+            FLOAT_TYPE x_reg[5];
+            FLOAT_TYPE sum = FLOAT_TYPE(0.0f);
+            [[unroll]] for (uint idx = 0u; idx < 5u; ++idx) {
+                const uint col = tid + idx * BLOCK_SIZE;
+                const FLOAT_TYPE xi = FLOAT_TYPE(data_a[a_offset + col]);
+                x_reg[idx] = xi;
+                sum += xi * xi;
+            }
+
+            sum = reduce_full_512_exact(sum, tid);
+
+            const FLOAT_TYPE mean = sum / FLOAT_TYPE(2560u);
+            const FLOAT_TYPE scale = inversesqrt(mean + FLOAT_TYPE(p.param1));
+
+            if (do_multiply) {
+                if (ncols > p.ne10) {
+                    [[unroll]] for (uint idx = 0u; idx < 5u; ++idx) {
+                        const uint col = tid + idx * BLOCK_SIZE;
+                        FLOAT_TYPE value = scale * x_reg[idx] * FLOAT_TYPE(data_b[b_offset + fastmod(col, p.ne10)]);
+#if RMS_NORM_ADD_FUSION
+                        value += FLOAT_TYPE(data_c[d_offset + col]);
+                        if (do_post_multiply) {
+                            value *= FLOAT_TYPE(data_e[0]);
+                        }
+#endif
+                        data_d[d_offset + col] = D_TYPE(value);
+                    }
+                } else {
+                    [[unroll]] for (uint idx = 0u; idx < 5u; ++idx) {
+                        const uint col = tid + idx * BLOCK_SIZE;
+                        FLOAT_TYPE value = scale * x_reg[idx] * FLOAT_TYPE(data_b[b_offset + col]);
+#if RMS_NORM_ADD_FUSION
+                        value += FLOAT_TYPE(data_c[d_offset + col]);
+                        if (do_post_multiply) {
+                            value *= FLOAT_TYPE(data_e[0]);
+                        }
+#endif
+                        data_d[d_offset + col] = D_TYPE(value);
+                    }
+                }
+            } else {
+                [[unroll]] for (uint idx = 0u; idx < 5u; ++idx) {
+                    const uint col = tid + idx * BLOCK_SIZE;
+                    data_d[d_offset + col] = D_TYPE(scale * x_reg[idx]);
+                }
+            }
+        }
+    }
+}
+
+void rms_norm_generic(uint num_iters) {
+    const uint ncols     = p.ne00;
+    const uint nrows     = gl_NumWorkGroups.x;
+    const uint nchannels = p.ne02;
+    const uint nsamples  = p.ne03;
+
+    const uint row = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationID.x;
+
+    const uint stride_row     = p.nb01;
+    const uint stride_channel = p.nb02;
+    const uint stride_sample  = p.nb03;
+
+    for (uint samp = gl_WorkGroupID.z; samp < nsamples; samp += gl_NumWorkGroups.z) {
+        for (uint channel = gl_WorkGroupID.y; channel < nchannels; channel += gl_NumWorkGroups.y) {
+            if (samp != gl_WorkGroupID.z || channel != gl_WorkGroupID.y) {
+                barrier();
+            }
+
+            const uint32_t a_offset = samp * stride_sample + channel * stride_channel + row * stride_row + get_aoffset();
+            const uint32_t b_offset = src1_idx(0, row, channel, samp) + get_boffset();
+            const uint32_t d_offset = ((samp * nchannels + channel) * nrows + row) * ncols + get_doffset();
+
+            FLOAT_TYPE sum = FLOAT_TYPE(0.0f);
+            for (uint col = tid, idx = 0u; idx < num_iters; col += BLOCK_SIZE, ++idx) {
+                FLOAT_TYPE xi = FLOAT_TYPE(0.0f);
+                if (col < ncols) {
+                    xi = FLOAT_TYPE(data_a[a_offset + col]);
+                }
+                sum += xi * xi;
+            }
+
+            sum = reduce_full_512_exact(sum, tid);
+
+            const FLOAT_TYPE mean = sum / FLOAT_TYPE(ncols);
+            const FLOAT_TYPE scale = inversesqrt(mean + FLOAT_TYPE(p.param1));
+
+            if (do_multiply) {
+                if (ncols > p.ne10) {
+                    for (uint col = tid; col < ncols; col += BLOCK_SIZE) {
+                        FLOAT_TYPE value = scale * FLOAT_TYPE(data_a[a_offset + col]) * FLOAT_TYPE(data_b[b_offset + fastmod(col, p.ne10)]);
+#if RMS_NORM_ADD_FUSION
+                        value += FLOAT_TYPE(data_c[d_offset + col]);
+                        if (do_post_multiply) {
+                            value *= FLOAT_TYPE(data_e[0]);
+                        }
+#endif
+                        data_d[d_offset + col] = D_TYPE(value);
+                    }
+                } else {
+                    for (uint col = tid; col < ncols; col += BLOCK_SIZE) {
+                        FLOAT_TYPE value = scale * FLOAT_TYPE(data_a[a_offset + col]) * FLOAT_TYPE(data_b[b_offset + col]);
+#if RMS_NORM_ADD_FUSION
+                        value += FLOAT_TYPE(data_c[d_offset + col]);
+                        if (do_post_multiply) {
+                            value *= FLOAT_TYPE(data_e[0]);
+                        }
+#endif
+                        data_d[d_offset + col] = D_TYPE(value);
+                    }
+                }
+            } else {
+                for (uint col = tid; col < ncols; col += BLOCK_SIZE) {
+                    data_d[d_offset + col] = D_TYPE(scale * FLOAT_TYPE(data_a[a_offset + col]));
+                }
+            }
+        }
+    }
+}
+
+void main() {
+    if (p.ne00 <= 128u) {
+        rms_norm_le128();
+    } else if (p.ne00 == 2560u) {
+        rms_norm_eq2560();
+    } else {
+        rms_norm_generic((p.ne00 + BLOCK_SIZE - 1u) / BLOCK_SIZE);
+    }
+}

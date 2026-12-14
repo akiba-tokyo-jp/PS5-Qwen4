@@ -15,6 +15,9 @@ class Qwen4ContractTest(unittest.TestCase):
             (ROOT / "native/qwen4/dependencies.lock.json").read_text(encoding="utf-8")
         )
 
+    def test_no_ci_workflows_exist(self):
+        self.assertFalse((ROOT / ".github/workflows").exists())
+
     def test_title_and_cache_namespaces_do_not_collide_with_flash_next(self):
         self.assertNotEqual(self.app["title_id"], "PPSA99191")
         self.assertEqual(self.app["title_id"], "PPSA99194")

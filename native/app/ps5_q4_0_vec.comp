@@ -1,0 +1,91 @@
+// SPDX-License-Identifier: MIT
+// PS5 gfx1013 Wave64 0-ULP Q4_0 vector-matrix compute shader (LM-head output.weight + 108 GDN matrices).
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+
+#include "mul_mat_vec_base.glsl"
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+#define K_PER_ITER 8u
+
+uint a_offset, b_offset, d_offset;
+
+void iter_q4_0(
+    inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS],
+    const uint first_row,
+    const uint num_rows,
+    const uint num_blocks_per_row,
+    const uint col)
+{
+    const uint iqs = (col & 31u) >> 1u;      // 0, 4, 8, 12
+    const uint iqs_u16 = iqs >> 1u;          // 0, 2, 4, 6
+    const uint iybs = col & ~31u;
+    const uint b_blk = col >> 5u;
+
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        const uint b_base4 = (j * p.batch_stride_b + b_offset + iybs + iqs) >> 2u;
+        const vec4 bv02 = vec4(data_b_v4[b_base4]);
+        const vec4 bv13 = vec4(data_b_v4[b_base4 + 4u]); // + 16 floats = + 4 vec4s
+        const vec4 bv0 = vec4(bv02.x, bv13.x, bv02.y, bv13.y);
+        const vec4 bv1 = vec4(bv02.z, bv13.z, bv02.w, bv13.w);
+
+        [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+            const uint ib = a_offset + (first_row + n) * num_blocks_per_row + b_blk;
+            const uint vui0 = uint(data_a_packed16[ib].qs[iqs_u16]);
+            const uint vui1 = uint(data_a_packed16[ib].qs[iqs_u16 + 1u]);
+            const float d = float(data_a_packed16[ib].d);
+
+            const vec4 v  = vec4(vui0 & 0xFu, (vui0 >> 4u) & 0xFu, (vui0 >> 8u) & 0xFu, vui0 >> 12u) - 8.0f;
+            const vec4 v2 = vec4(vui1 & 0xFu, (vui1 >> 4u) & 0xFu, (vui1 >> 8u) & 0xFu, vui1 >> 12u) - 8.0f;
+
+            FLOAT_TYPE rowtmp = dot(bv0, v);
+            rowtmp += dot(bv1, v2);
+            rowtmp *= d;
+            temp[j][n] += rowtmp;
+        }
+    }
+}
+
+void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
+    const uint tid = gl_LocalInvocationID.x;
+
+    get_offsets(a_offset, b_offset, d_offset);
+
+    FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        [[unroll]] for (uint i = 0; i < NUM_ROWS; ++i) {
+            temp[j][i] = FLOAT_TYPE(0);
+        }
+    }
+
+    const uint num_blocks_per_row = p.ncols >> 5u;
+    const uint stride_col = K_PER_ITER * BLOCK_SIZE;
+    const uint full_iters = p.ncols / stride_col;
+
+    for (uint step = 0u; step < full_iters; ++step) {
+        iter_q4_0(temp, first_row, num_rows, num_blocks_per_row, step * stride_col + K_PER_ITER * tid);
+    }
+
+    const uint tail_col = full_iters * stride_col + K_PER_ITER * tid;
+    if (tail_col < p.ncols) {
+        iter_q4_0(temp, first_row, num_rows, num_blocks_per_row, tail_col);
+    }
+
+    reduce_result(temp, d_offset, first_row, num_rows, tid);
+}
+
+void main() {
+    const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
+
+    if (first_row + NUM_ROWS <= p.stride_d) {
+        compute_outputs(first_row, NUM_ROWS);
+    } else {
+        if (first_row >= p.stride_d) {
+            return;
+        }
+        compute_outputs(first_row, min(NUM_ROWS, p.stride_d - first_row));
+    }
+}

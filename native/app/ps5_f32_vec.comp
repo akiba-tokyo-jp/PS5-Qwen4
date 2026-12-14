@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: MIT
+// PS5 gfx1013 Wave64 0-ULP F32 vector-matrix compute shader (48x ffn_gate_inp + 48x ffn_gate_inp_shexp).
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+
+#include "mul_mat_vec_base.glsl"
+#include "dequant_funcs.glsl"
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+#define K_PER_ITER 4u
+
+uint a_offset, b_offset, d_offset;
+
+void iter_f32_aligned(
+    inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS],
+    const uint first_row,
+    const uint num_rows,
+    const uint col)
+{
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        const vec4 b = vec4(data_b_v4[(j * p.batch_stride_b + b_offset + col) >> 2u]);
+        uint ibi = first_row * p.ncols + col;
+        [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+            const uint a_idx2 = (a_offset + ibi) >> 1u;
+            const vec4 v = vec4(data_a_packed64[a_idx2], data_a_packed64[a_idx2 + 1u]);
+            temp[j][n] += dot(v, b);
+            ibi += p.ncols;
+        }
+    }
+}
+
+void iter_f32_generic(
+    inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS],
+    const uint first_row,
+    const uint num_rows,
+    const uint col)
+{
+    const bool oob_y = (col + 1u >= p.ncols);
+    const bool oob_z = (col + 2u >= p.ncols);
+    const bool oob_w = (col + 3u >= p.ncols);
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        const uint b_idx = j * p.batch_stride_b + b_offset + col;
+        const vec4 b = vec4(
+            FLOAT_TYPE(data_b[b_idx]),
+            oob_y ? 0.0f : FLOAT_TYPE(data_b[b_idx + 1u]),
+            oob_z ? 0.0f : FLOAT_TYPE(data_b[b_idx + 2u]),
+            oob_w ? 0.0f : FLOAT_TYPE(data_b[b_idx + 3u]));
+        uint ibi = first_row * p.ncols + col;
+        [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+            if (!oob_w) {
+                const vec4 v = dequantize4(ibi, 0u, a_offset);
+                temp[j][n] += dot(v, b);
+            } else if (!oob_z) {
+                const vec3 v = vec3(data_a[a_offset + ibi], data_a[a_offset + ibi + 1u], data_a[a_offset + ibi + 2u]);
+                temp[j][n] += dot(v, b.xyz);
+            } else if (!oob_y) {
+                const vec2 v = vec2(data_a[a_offset + ibi], data_a[a_offset + ibi + 1u]);
+                temp[j][n] += dot(v, b.xy);
+            } else {
+                temp[j][n] = fma(FLOAT_TYPE(data_a[a_offset + ibi]), b.x, temp[j][n]);
+            }
+            ibi += p.ncols;
+        }
+    }
+}
+
+void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
+    const uint tid = gl_LocalInvocationID.x;
+    get_offsets(a_offset, b_offset, d_offset);
+
+    FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        [[unroll]] for (uint i = 0; i < NUM_ROWS; ++i) {
+            temp[j][i] = FLOAT_TYPE(0);
+        }
+    }
+
+    const uint stride_col = K_PER_ITER * BLOCK_SIZE;
+    const uint full_iters = p.ncols / stride_col;
+    const bool aligned = ((p.batch_stride_b | p.ncols | a_offset | b_offset) & 3u) == 0u;
+
+    if (aligned) {
+        for (uint step = 0u; step < full_iters; ++step) {
+            iter_f32_aligned(temp, first_row, num_rows, step * stride_col + K_PER_ITER * tid);
+        }
+        const uint tail_col = full_iters * stride_col + K_PER_ITER * tid;
+        if (tail_col < p.ncols) {
+            iter_f32_aligned(temp, first_row, num_rows, tail_col);
+        }
+    } else {
+        for (uint step = 0u; step < full_iters; ++step) {
+            iter_f32_generic(temp, first_row, num_rows, step * stride_col + K_PER_ITER * tid);
+        }
+        const uint tail_col = full_iters * stride_col + K_PER_ITER * tid;
+        if (tail_col < p.ncols) {
+            iter_f32_generic(temp, first_row, num_rows, tail_col);
+        }
+    }
+
+    reduce_result(temp, d_offset, first_row, num_rows, tid);
+}
+
+void main() {
+    const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
+    if (first_row + NUM_ROWS <= p.stride_d) {
+        compute_outputs(first_row, NUM_ROWS);
+    } else {
+        if (first_row >= p.stride_d) return;
+        compute_outputs(first_row, min(NUM_ROWS, p.stride_d - first_row));
+    }
+}
