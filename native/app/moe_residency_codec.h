@@ -21,14 +21,16 @@
 namespace qwen_app {
 
 struct QwenMoeResidencyHeader {
-    char magic[8];          // "QWMOER01"
+    char magic[8];          // "Q4MOER01"
     std::uint32_t version;  // 1
-    std::uint32_t count;    // number of packed entries (1..4096)
-    std::uint32_t n_layers; // 48
-    std::uint32_t n_expert; // 512
+    std::uint32_t count;    // number of packed entries (1..10240)
+    std::uint32_t n_layers; // 40 (Qwen4-35B-A3B)
+    std::uint32_t n_expert; // 256 (Qwen4-35B-A3B)
     std::uint64_t checksum; // FNV-1a 64-bit over payload bytes
 };
 
+inline constexpr char kQwenMoeResidencyMagic[8] = {'Q', '4', 'M', 'O', 'E', 'R', '0', '1'};
+inline constexpr std::uint32_t kMaxMoeResidencyEntries = 10240u;
 inline constexpr std::uint32_t kMoeResidencyProtectedBit = 0x40000000u;
 inline constexpr std::uint32_t kMoeResidencyKeyMask = 0x3fffffffu;
 
@@ -55,11 +57,11 @@ inline bool qwen_moe_residency_write_entries_with(
     CloseFn close_fn) noexcept
 {
     try {
-        if (!path || !*path || !entries || count < min_entries || count > 4096u) {
+        if (!path || !*path || !entries || count < min_entries || count > kMaxMoeResidencyEntries) {
             return false;
         }
         QwenMoeResidencyHeader hdr{};
-        std::memcpy(hdr.magic, "QWMOER01", 8);
+        std::memcpy(hdr.magic, kQwenMoeResidencyMagic, 8);
         hdr.version = 1u;
         hdr.count = static_cast<std::uint32_t>(count);
         hdr.n_layers = n_layers;
@@ -138,11 +140,11 @@ inline bool qwen_moe_residency_read_entries_with(
 
         QwenMoeResidencyHeader hdr{};
         if (!read_all(&hdr, sizeof(hdr)) ||
-            std::memcmp(hdr.magic, "QWMOER01", 8) != 0 ||
+            std::memcmp(hdr.magic, kQwenMoeResidencyMagic, 8) != 0 ||
             hdr.version != 1u ||
             hdr.n_layers != expected_layers ||
             hdr.n_expert != expected_expert ||
-            hdr.count == 0u || hdr.count > 4096u) {
+            hdr.count == 0u || hdr.count > kMaxMoeResidencyEntries) {
             close_fn(fd);
             return false;
         }

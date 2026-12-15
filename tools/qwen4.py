@@ -433,6 +433,7 @@ def _download(
         hf_cache_root = str((cache / ".hf_cache").resolve())
         os.environ.setdefault("HF_HOME", hf_cache_root)
         os.environ.setdefault("HF_XET_CACHE", str((cache / ".hf_cache/xet").resolve()))
+        os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
         from huggingface_hub import hf_hub_download
     manifest = json.loads((cache / "metadata/checkpoint.json").read_text(encoding="utf-8"))
     if manifest["revision"] != REVISION or manifest["quantization"]:

@@ -515,10 +515,10 @@ class OpenAiApiServerBuilderTests(unittest.TestCase):
                     "    capped_buf.set_large_sizing(124u << 20);",
                     "    if (capped_buf.ensure(125u << 20)) return 14;",
                     "    qwen_app::PrefixCacheHelper cache;",
-                    "    if (cache.slots_[0].state_buf.large_floor() != (166u << 20)) return 15;",
-                    "    if (cache.slots_[1].state_buf.large_floor() != (140u << 20)) return 16;",
-                    "    if (cache.slots_[2].state_buf.large_floor() != (132u << 20)) return 17;",
-                    "    if (cache.slots_[3].state_buf.large_floor() != (124u << 20)) return 18;",
+                    "    if (cache.slots_[0].state_buf.large_floor() != (152u << 20)) return 15;",
+                    "    if (cache.slots_[1].state_buf.large_floor() != (112u << 20)) return 16;",
+                    "    if (cache.slots_[2].state_buf.large_floor() != (92u << 20)) return 17;",
+                    "    if (cache.slots_[3].state_buf.large_floor() != (80u << 20)) return 18;",
                     "    cache.slots_[0].valid = true; cache.slots_[0].kind = 1; cache.slots_[0].last_used = 10; cache.slots_[0].tokens = {1, 2, 3, 4};",
                     "    cache.slots_[1].valid = true; cache.slots_[1].kind = 1; cache.slots_[1].last_used = 25; cache.slots_[1].tokens = {1, 2, 3, 4, 5, 6, 7, 8};",
                     "    cache.slots_[2].valid = true; cache.slots_[2].kind = 3; cache.slots_[2].last_used = 30; cache.slots_[2].tokens.resize(40, 7);",
@@ -2348,7 +2348,7 @@ class OpenAiApiServerBuilderTests(unittest.TestCase):
         self.assertIn("groups[0].n_slots<3072||groups[0].n_slots>3968", out_slots)
         self.assertIn("slots<3072||slots>3968", out_slots)
         with self.assertRaises(ValueError):
-            builder.transform_cache_expanded_moe_slots(synth_cache_slots, max_active_slots=4096)
+            builder.transform_cache_expanded_moe_slots(synth_cache_slots, max_active_slots=6145)
         with self.assertRaises(ValueError):
             builder.transform_cache_expanded_moe_slots(synth_cache_slots.replace("3712", "2048", 1))
 

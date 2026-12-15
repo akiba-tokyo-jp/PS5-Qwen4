@@ -368,10 +368,12 @@ struct PrefixCacheHelper {
 
     std::array<qwen_api_opt::PrefixSlot, kMaxSlots> slots_{};
     PrefixCacheHelper() noexcept {
-        slots_[0].state_buf.set_large_sizing(166u << 20, 2u << 20);
-        slots_[1].state_buf.set_large_sizing(140u << 20, 2u << 20);
-        slots_[2].state_buf.set_large_sizing(132u << 20, 2u << 20);
-        slots_[3].state_buf.set_large_sizing(124u << 20, 2u << 20);
+        // Re-tiered for Qwen4-35B-A3B (-44.4% GDN state: 62.9 MiB base + ~21.25 KiB/tok across 10 QSA layers):
+        // 152 MiB covers full 4,096-token context + inline FP32 logits; total 436 MiB saves 126 MiB Direct-RAM.
+        slots_[0].state_buf.set_large_sizing(152u << 20, 2u << 20);
+        slots_[1].state_buf.set_large_sizing(112u << 20, 2u << 20);
+        slots_[2].state_buf.set_large_sizing(92u << 20, 2u << 20);
+        slots_[3].state_buf.set_large_sizing(80u << 20, 2u << 20);
     }
     static bool relocate_slot_contents(qwen_api_opt::PrefixSlot & src, qwen_api_opt::PrefixSlot & dst) noexcept {
         if (!src.valid || src.state_size == 0 || !src.state_buf.data()) return false;
@@ -406,6 +408,7 @@ struct PrefixCacheHelper {
     int active_turn_idx_ = -1;
 
     static constexpr std::size_t kMaxSsdSlots = 12;
+    static constexpr char kSsdPrefixMagic[8] = {'Q', '4', 'P', 'X', 'S', 'S', 'D', '1'};
 
     struct SsdPrefixFileHeader {
         char magic[8];
@@ -576,7 +579,7 @@ struct PrefixCacheHelper {
             if (fd < 0) continue;
             SsdPrefixFileHeader hdr{};
             if (!read_all_fd(fd, &hdr, sizeof(hdr)) ||
-                std::memcmp(hdr.magic, "QWPXSSD1", 8) != 0 ||
+                std::memcmp(hdr.magic, kSsdPrefixMagic, 8) != 0 ||
                 hdr.version != 1u ||
                 hdr.n_ctx != ssd_n_ctx_ ||
                 hdr.canon_chunk != ssd_canon_chunk_ ||
@@ -654,7 +657,7 @@ struct PrefixCacheHelper {
         const std::uint8_t * lg_ptr = (lg_bytes > 0 && slot.logits_data()) ? slot.logits_data() : nullptr;
 
         SsdPrefixFileHeader hdr{};
-        std::memcpy(hdr.magic, "QWPXSSD1", 8);
+        std::memcpy(hdr.magic, kSsdPrefixMagic, 8);
         hdr.version = 1u;
         hdr.kind = slot.kind;
         hdr.has_logits = (lg_ptr != nullptr) ? 1u : 0u;

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
-// Layer-wide 8-core zero-copy O_DIRECT preadv scatter-DMA engine for full Q2 expert bundles
-// (part-000..065 + 3 primary hot-expert probe files, selective worker wakeup, contiguous-LBA striping).
+// Layer-wide 8-core zero-copy O_DIRECT preadv scatter-DMA engine for Qwen4 Q4_0 ("Q4EXQ401",
+// 1,769,472 B stride, 40 parts) and Q2 ("Q4EXQ201", 983,040 B stride, 40 parts) expert bundles,
+// plus backward-compatible support for 66-part Q2 bundles.
 
 #include "direct_gpu_bundle_io.h"
 #include <algorithm>
@@ -10,6 +11,7 @@
 #include <cstdarg>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <errno.h>
 #include <memory>
@@ -24,6 +26,7 @@
 using qwen_io_off_t = off_t;
 #else
 #include <fcntl.h>
+#include <malloc.h>
 #include <sys/types.h>
 #ifndef O_DIRECT
 #define O_DIRECT 0x00010000
@@ -46,9 +49,11 @@ extern "C" ssize_t __wrap_pread(int fd, void * buf, std::size_t nbyte, qwen_io_o
 
 namespace {
 
-static constexpr int kCapturedBundleSlotCount = 69; // 0..65 = part-000..065, 66..68 = primary Q2 bundle probes
+static constexpr int kCapturedBundleSlotCount = 69; // 0..39 = Qwen4 part-000..039 (or 0..65 legacy), 66..68 = probes
 static std::atomic<int> g_direct_bundle_part_fd_plus1[kCapturedBundleSlotCount]{}; // 0 = unset, otherwise fd + 1
 static std::atomic<void *> g_direct_bundle_shared_window{nullptr};
+static std::mutex g_direct_bundle_alloc_win_mtx;
+static void * g_direct_bundle_owned_window = nullptr;
 static std::atomic<std::uint64_t> g_direct_bundle_batches{0};
 static std::atomic<std::uint64_t> g_direct_bundle_preadv_ok{0};
 static std::atomic<std::uint64_t> g_direct_bundle_worker_parallel_ok{0};
@@ -57,6 +62,30 @@ static std::atomic<std::int32_t> g_direct_bundle_first_preadv_errno{0};
 // 0 = untested, 1 = preadv works for all slots, 2 = preadv only works on 16K-aligned slots, 3 = preadv rejected
 static std::atomic<int> g_direct_bundle_preadv_mode{0};
 static std::atomic<bool> g_direct_bundle_bank_ptrs_verified{false};
+
+static inline std::uint8_t * qwen_get_or_alloc_direct_bundle_window() noexcept {
+    if (auto * existing = static_cast<std::uint8_t *>(g_direct_bundle_shared_window.load(std::memory_order_acquire))) {
+        return existing;
+    }
+    std::lock_guard<std::mutex> lk(g_direct_bundle_alloc_win_mtx);
+    if (auto * existing = static_cast<std::uint8_t *>(g_direct_bundle_shared_window.load(std::memory_order_relaxed))) {
+        return existing;
+    }
+    constexpr std::size_t kScratchBytes = 8u << 20; // 4 fallback worker leases * 2 MiB (>= 1,769,472 B Q4_0 stride)
+    void * mem = nullptr;
+#if defined(_WIN32)
+    mem = _aligned_malloc(kScratchBytes, 16384u);
+#else
+    if (posix_memalign(&mem, 16384u, kScratchBytes) != 0) {
+        mem = nullptr;
+    }
+#endif
+    if (!mem) return nullptr;
+    std::memset(mem, 0, 16384u);
+    g_direct_bundle_owned_window = mem;
+    g_direct_bundle_shared_window.store(mem, std::memory_order_release);
+    return static_cast<std::uint8_t *>(mem);
+}
 
 static inline ssize_t call_preadv_scatter(int fd, const struct iovec * iov, int iovcnt, qwen_io_off_t offset) noexcept {
 #if defined(__unix__) || defined(__APPLE__)
@@ -159,8 +188,13 @@ static std::uint8_t * resolve_vk_direct_bank_base(ggml_tensor * tensor, std::siz
 
 static int parse_full_bundle_part_index(const char * path) noexcept {
     if (!path) return -1;
-    if (std::strstr(path, "qwen-full-bundles-")) {
+    if (std::strstr(path, "qwen4-expert-bundles") ||
+        std::strstr(path, "expert-bundles") ||
+        std::strstr(path, "bundles-q4_0") ||
+        std::strstr(path, "bundles-q2") ||
+        std::strstr(path, "qwen-full-bundles-")) {
         const char * p = std::strstr(path, "/part-");
+        if (!p) p = std::strstr(path, "\\part-");
         if (!p) return -1;
         p += 6;
         if (p[0] < '0' || p[0] > '9' || p[1] < '0' || p[1] > '9' || p[2] < '0' || p[2] > '9') return -1;
@@ -172,6 +206,21 @@ static int parse_full_bundle_part_index(const char * path) noexcept {
     if (std::strstr(path, "qwen-Q2-bundle-probe-62617875aad303f053170624d1b54e3b.bin")) return 67;
     if (std::strstr(path, "qwen-Q2-bundle-probe-6f33936aafe0aba2f2b8298c05e7f705.bin")) return 68;
     return -1;
+}
+
+static inline bool qwen_resolve_qwen4_bundle_fd_and_offset(
+    unsigned il,
+    unsigned ex,
+    std::size_t bundle_stride,
+    int * out_fd,
+    std::uint64_t * out_offset) noexcept
+{
+    if (!out_fd || !out_offset || il >= 40u || ex >= 256u || bundle_stride == 0u) return false;
+    const int fd_p1 = g_direct_bundle_part_fd_plus1[il].load(std::memory_order_relaxed);
+    if (fd_p1 <= 0) return false;
+    *out_fd = fd_p1 - 1;
+    *out_offset = static_cast<std::uint64_t>(ex) * static_cast<std::uint64_t>(bundle_stride);
+    return true;
 }
 
 static inline bool qwen_resolve_bundle_fd_and_offset(int bidx, int * out_fd, std::uint64_t * out_offset) noexcept {
@@ -210,17 +259,16 @@ struct DirectBundleJob {
     std::uint8_t * dst0;
     std::uint8_t * dst1;
     std::uint8_t * dst2;
+    std::size_t gate_bytes = 537600u;
+    std::size_t up_bytes = 537600u;
+    std::size_t down_bytes = 460800u;
+    std::size_t bundle_stride = 1540096u;
 };
 
 class DirectGpuBundlePool {
     static constexpr unsigned kWorkers = 7;   // 1 calling main thread + up to 7 workers = 8 physical PS5 Zen 2 cores
     static constexpr unsigned kMaxLanes = 8;
-    static constexpr std::size_t kBundleStride = 1540096;
-    static constexpr std::size_t kBundlePayload = 1536000;
-    static constexpr std::size_t kGateBytes = 537600;
-    static constexpr std::size_t kUpBytes = 537600;
-    static constexpr std::size_t kDownBytes = 460800;
-    static constexpr std::size_t kLeaseStride = 2u << 20;
+    static constexpr std::size_t kLeaseStride = 2u << 20; // 2 MiB >= 1,769,472 B Qwen4 Q4_0 stride
 
     struct alignas(64) LaneStripe {
         std::atomic<unsigned> cursor{0};
@@ -245,6 +293,10 @@ class DirectGpuBundlePool {
     std::atomic<bool> batch_error_{false};
 
     static bool execute_one_job(const DirectBundleJob & j, std::uint8_t * lease) noexcept {
+        const std::size_t payload = j.gate_bytes + j.up_bytes + j.down_bytes;
+        if (payload == 0u || j.bundle_stride < payload || j.bundle_stride > kLeaseStride) {
+            return false;
+        }
         const int pmode = g_direct_bundle_preadv_mode.load(std::memory_order_relaxed);
         const bool aligned_16k =
             ((reinterpret_cast<std::uintptr_t>(j.dst0) & 16383u) == 0u) &&
@@ -252,12 +304,12 @@ class DirectGpuBundlePool {
             ((reinterpret_cast<std::uintptr_t>(j.dst2) & 16383u) == 0u);
         if (pmode == 0 || pmode == 1 || (pmode == 2 && aligned_16k)) {
             struct iovec iov[3] = {
-                { j.dst0, kGateBytes },
-                { j.dst1, kUpBytes },
-                { j.dst2, kDownBytes },
+                { j.dst0, j.gate_bytes },
+                { j.dst1, j.up_bytes },
+                { j.dst2, j.down_bytes },
             };
             const ssize_t got_v = call_preadv_scatter(j.fd, iov, 3, static_cast<qwen_io_off_t>(j.file_offset));
-            if (got_v == static_cast<ssize_t>(kBundlePayload)) {
+            if (got_v == static_cast<ssize_t>(payload)) {
                 if (pmode == 0 && !aligned_16k) {
                     g_direct_bundle_preadv_mode.store(1, std::memory_order_relaxed);
                 }
@@ -274,11 +326,11 @@ class DirectGpuBundlePool {
             }
         }
         if (!lease) return false;
-        const ssize_t got = __real_pread(j.fd, lease, kBundleStride, static_cast<qwen_io_off_t>(j.file_offset));
-        if (got != static_cast<ssize_t>(kBundleStride)) return false;
-        std::memcpy(j.dst0, lease, kGateBytes);
-        std::memcpy(j.dst1, lease + kGateBytes, kUpBytes);
-        std::memcpy(j.dst2, lease + kGateBytes + kUpBytes, kDownBytes);
+        const ssize_t got = __real_pread(j.fd, lease, j.bundle_stride, static_cast<qwen_io_off_t>(j.file_offset));
+        if (got != static_cast<ssize_t>(j.bundle_stride)) return false;
+        std::memcpy(j.dst0, lease, j.gate_bytes);
+        std::memcpy(j.dst1, lease + j.gate_bytes, j.up_bytes);
+        std::memcpy(j.dst2, lease + j.gate_bytes + j.up_bytes, j.down_bytes);
         g_direct_bundle_worker_parallel_ok.fetch_add(1, std::memory_order_relaxed);
         return true;
     }
@@ -321,7 +373,7 @@ class DirectGpuBundlePool {
                 win = window_base_;
             }
 
-            std::uint8_t * lease = (lane < 4u) ? (win + static_cast<std::size_t>(lane) * kLeaseStride) : nullptr;
+            std::uint8_t * lease = (win && lane < 4u) ? (win + static_cast<std::size_t>(lane) * kLeaseStride) : nullptr;
             run_lane(lane, lease, total_lanes);
 
             if (finished_workers_.fetch_add(1u, std::memory_order_acq_rel) + 1u == target_workers) {
@@ -356,7 +408,11 @@ public:
     }
 
     bool execute_batch(const DirectBundleJob * jobs, unsigned count, std::uint8_t * shared_window) {
-        if (!jobs || count == 0 || !shared_window) return false;
+        if (!jobs || count == 0) return false;
+        if (!shared_window) {
+            shared_window = qwen_get_or_alloc_direct_bundle_window();
+            if (!shared_window) return false;
+        }
         if (count == 1) {
             if (!execute_one_job(jobs[0], shared_window)) return false;
             g_direct_bundle_batches.fetch_add(1, std::memory_order_relaxed);

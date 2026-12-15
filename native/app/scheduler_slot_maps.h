@@ -33,31 +33,46 @@ inline std::atomic<bool> scheduler_slot_map_reuse{false};
 inline std::array<std::uint64_t, 10> scheduler_slot_map_counts{};
 
 class SchedulerSlotMaps {
-    static constexpr std::size_t experts = 512, guard = 64, stride = experts + 2 * guard;
+    static constexpr std::size_t kMaxExperts = 512, guard = 64;
     static constexpr std::int32_t sentinel = 0x13579bdf;
     ggml_backend_t backend_;
     std::size_t capacity_;
+    std::size_t experts_ = 256;
+    std::size_t stride_ = 256 + 2 * guard;
     ggml_context * context_ = nullptr;
     ggml_backend_buffer_t buffer_ = nullptr;
     ggml_tensor * storage_ = nullptr;
     std::vector<ggml_tensor *> maps_;
     std::vector<const ggml_tensor *> sources_;
-    std::vector<std::array<std::int32_t, experts>> sent_;
+    std::vector<std::array<std::int32_t, kMaxExperts>> sent_;
     std::vector<bool> valid_;
 
     static void need(bool value, const char * message) {
         if (!value) throw std::runtime_error(message);
     }
-    static bool geometry(const ggml_tensor * tensor) {
+    bool geometry(const ggml_tensor * tensor) const {
         return tensor && tensor->type == GGML_TYPE_I32 &&
-            ggml_nelements(tensor) == experts && ggml_is_contiguous(tensor) &&
+            static_cast<std::size_t>(ggml_nelements(tensor)) == experts_ &&
+            ggml_is_contiguous(tensor) &&
             !tensor->view_src && !tensor->view_offs;
+    }
+    static std::size_t detect_experts(const std::vector<const ggml_tensor *> & sources) {
+        for (const auto * src : sources) {
+            if (src) {
+                const auto n = ggml_nelements(src);
+                need(n == 256 || n == 512, "Scheduler slot-map expert count must be 256 or 512");
+                return static_cast<std::size_t>(n);
+            }
+        }
+        throw std::runtime_error("At least one non-null CPU slot-map source required");
     }
 public:
     SchedulerSlotMaps(ggml_backend_t backend,
                      std::vector<const ggml_tensor *> sources, std::size_t capacity):
-        backend_(backend), capacity_(capacity), maps_(sources.size()),
-        sources_(std::move(sources)), sent_(maps_.size()), valid_(maps_.size(), false) {
+        backend_(backend), capacity_(capacity),
+        experts_(detect_experts(sources)), stride_(experts_ + 2 * guard),
+        maps_(sources.size()), sources_(std::move(sources)),
+        sent_(maps_.size()), valid_(maps_.size(), false) {
         need(!scheduler_slot_map_owner && backend && !maps_.empty() &&
              maps_.size() <= 64 && capacity && capacity <= INT32_MAX,
              "One serialized bounded scheduler slot-map owner required");
@@ -73,18 +88,18 @@ public:
         params.mem_size = (maps_.size() + 1) * ggml_tensor_overhead() + 256;
         context_ = ggml_init(params);
         need(context_ != nullptr, "Scheduler slot-map metadata allocation failed");
-        storage_ = ggml_new_tensor_1d(context_, GGML_TYPE_I32, maps_.size() * stride);
+        storage_ = ggml_new_tensor_1d(context_, GGML_TYPE_I32, maps_.size() * stride_);
         for (std::size_t layer = 0; layer < maps_.size(); ++layer)
-            maps_[layer] = ggml_view_1d(context_, storage_, experts,
-                                      (layer * stride + guard) * sizeof(std::int32_t));
+            maps_[layer] = ggml_view_1d(context_, storage_, experts_,
+                                      (layer * stride_ + guard) * sizeof(std::int32_t));
         buffer_ = ggml_backend_alloc_ctx_tensors(context_, backend_);
         if (!buffer_) {
             ggml_free(context_); context_ = nullptr;
             throw std::runtime_error("Scheduler slot-map device allocation failed");
         }
-        std::vector<std::int32_t> initial(maps_.size() * stride, sentinel);
+        std::vector<std::int32_t> initial(maps_.size() * stride_, sentinel);
         for (std::size_t layer = 0; layer < maps_.size(); ++layer)
-            std::fill_n(initial.begin() + layer * stride + guard, experts, -1);
+            std::fill_n(initial.begin() + layer * stride_ + guard, experts_, -1);
         ggml_backend_tensor_set(storage_, initial.data(), 0, initial.size() * sizeof(std::int32_t));
         ++scheduler_slot_map_counts[6];
         scheduler_slot_map_counts[7] += ggml_backend_buffer_get_size(buffer_);
@@ -97,6 +112,7 @@ public:
         if (buffer_) ggml_backend_buffer_free(buffer_);
         if (context_) ggml_free(context_);
     }
+    std::size_t expert_count() const noexcept { return experts_; }
     bool bind_before_allocation(ggml_backend_t backend, const ggml_tensor * source,
                                 ggml_tensor * destination, int copy) {
         const auto found = std::find(sources_.begin(), sources_.end(), source);
@@ -106,8 +122,6 @@ public:
         need(!destination->buffer && !destination->data,
              "Scheduler slot maps must bind before any allocation");
         const auto layer = std::size_t(found - sources_.begin());
-        // The public allocation API initializes the backend descriptor now.
-        // The graph allocator and all descendant views see this storage first.
         need(ggml_backend_tensor_alloc(buffer_, destination, maps_[layer]->data) == GGML_STATUS_SUCCESS,
              "Scheduler slot-map tensor initialization failed");
         ++scheduler_slot_map_counts[3];
@@ -122,7 +136,7 @@ public:
              "Scheduler slot-map storage changed after graph allocation");
         ++scheduler_slot_map_counts[8];
         ++scheduler_slot_map_counts[0]; ++scheduler_slot_map_counts[9];
-        ++scheduler_slot_map_counts[2]; scheduler_slot_map_counts[5] += experts * sizeof(std::int32_t);
+        ++scheduler_slot_map_counts[2]; scheduler_slot_map_counts[5] += experts_ * sizeof(std::int32_t);
         return true;
     }
     bool publish(ggml_backend_t backend, unsigned layer, const ggml_tensor * source,
@@ -133,11 +147,11 @@ public:
              destination->buffer == buffer_ && destination->data == maps_[layer]->data,
              "Scheduler slot-map storage changed after graph allocation");
         const auto * values = static_cast<const std::int32_t *>(source->data);
-        for (std::size_t i = 0; i < experts; ++i)
+        for (std::size_t i = 0; i < experts_; ++i)
             need(values[i] >= -1 && (values[i] < 0 || std::size_t(values[i]) < capacity_),
                  "Scheduler slot map contains an unowned Expert slot");
         ++scheduler_slot_map_counts[0]; ++scheduler_slot_map_counts[9];
-        const bool same = valid_[layer] && !std::memcmp(values, sent_[layer].data(), experts * sizeof(*values));
+        const bool same = valid_[layer] && !std::memcmp(values, sent_[layer].data(), experts_ * sizeof(*values));
         if (!scheduler_slot_map_reuse.load(std::memory_order_relaxed) || !same) {
 #if defined(__ELF__)
             if (!qwen_vk_backend_is_gpu_idle || !qwen_vk_backend_is_gpu_idle(backend_)) {
@@ -146,49 +160,47 @@ public:
 #else
             ggml_backend_synchronize(backend_);
 #endif
-            ggml_backend_tensor_set(destination, values, 0, experts * sizeof(*values));
-            std::memcpy(sent_[layer].data(), values, experts * sizeof(*values)); valid_[layer] = true;
-            ++scheduler_slot_map_counts[1]; scheduler_slot_map_counts[4] += experts * sizeof(*values);
+            ggml_backend_tensor_set(destination, values, 0, experts_ * sizeof(*values));
+            std::memcpy(sent_[layer].data(), values, experts_ * sizeof(*values)); valid_[layer] = true;
+            ++scheduler_slot_map_counts[1]; scheduler_slot_map_counts[4] += experts_ * sizeof(*values);
         } else {
-            ++scheduler_slot_map_counts[2]; scheduler_slot_map_counts[5] += experts * sizeof(*values);
+            ++scheduler_slot_map_counts[2]; scheduler_slot_map_counts[5] += experts_ * sizeof(*values);
         }
-        // No address, buffer, view or descriptor is changed by publication.
         return true;
     }
     void prime_from_sources() {
-        std::vector<std::int32_t> packed(maps_.size() * stride, sentinel);
+        std::vector<std::int32_t> packed(maps_.size() * stride_, sentinel);
         for (std::size_t layer = 0; layer < maps_.size(); ++layer) {
             if (!sources_[layer]) {
-                std::fill_n(packed.begin() + layer * stride + guard, experts, -1);
+                std::fill_n(packed.begin() + layer * stride_ + guard, experts_, -1);
                 valid_[layer] = false;
                 continue;
             }
             const auto * values = static_cast<const std::int32_t *>(sources_[layer]->data);
-            for (std::size_t i = 0; i < experts; ++i) {
+            for (std::size_t i = 0; i < experts_; ++i) {
                 need(values[i] >= -1 && (values[i] < 0 || std::size_t(values[i]) < capacity_),
                      "Scheduler slot map contains an unowned Expert slot");
             }
-            std::memcpy(&packed[layer * stride + guard], values, experts * sizeof(*values));
-            std::memcpy(sent_[layer].data(), values, experts * sizeof(*values));
+            std::memcpy(&packed[layer * stride_ + guard], values, experts_ * sizeof(*values));
+            std::memcpy(sent_[layer].data(), values, experts_ * sizeof(*values));
             valid_[layer] = true;
         }
         ggml_backend_synchronize(backend_);
         ggml_backend_tensor_set(storage_, packed.data(), 0, packed.size() * sizeof(std::int32_t));
         ++scheduler_slot_map_counts[1];
-        scheduler_slot_map_counts[4] += maps_.size() * experts * sizeof(std::int32_t);
+        scheduler_slot_map_counts[4] += maps_.size() * experts_ * sizeof(std::int32_t);
     }
     ggml_backend_t backend() const noexcept { return backend_; }
     void verify_completed() const {
-        // The caller must first prove backend completion.
-        std::vector<std::int32_t> actual(maps_.size() * stride);
+        std::vector<std::int32_t> actual(maps_.size() * stride_);
         ggml_backend_tensor_get(storage_, actual.data(), 0, actual.size() * sizeof(std::int32_t));
         for (std::size_t layer = 0; layer < maps_.size(); ++layer) {
             for (std::size_t i = 0; i < guard; ++i)
-                need(actual[layer * stride + i] == sentinel &&
-                     actual[layer * stride + guard + experts + i] == sentinel,
+                need(actual[layer * stride_ + i] == sentinel &&
+                     actual[layer * stride_ + guard + experts_ + i] == sentinel,
                      "Scheduler slot-map guard differs");
-            for (std::size_t i = 0; i < experts; ++i)
-                need(actual[layer * stride + guard + i] == (valid_[layer] ? sent_[layer][i] : -1),
+            for (std::size_t i = 0; i < experts_; ++i)
+                need(actual[layer * stride_ + guard + i] == (valid_[layer] ? sent_[layer][i] : -1),
                      "Scheduler slot-map GPU bytes differ from the published CPU map");
         }
     }
