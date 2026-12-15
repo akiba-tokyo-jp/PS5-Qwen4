@@ -1,9 +1,9 @@
 <!-- SPDX-License-Identifier: MIT -->
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>PS5 Qwen · Inference monitor</title><link rel="stylesheet" href="/style.css"><script src="/app.js" defer></script></head>
+<title>PS5 Qwen 4 · Inference monitor</title><link rel="stylesheet" href="/style.css"><script src="/app.js" defer></script></head>
 <body><main>
-<header><div><span class="eyebrow">PS5 QWEN / FLASH NEXT</span><h1>Inference monitor</h1><p>Original BF16 · live information · read-only display</p></div><div class="clock"><time id="clock">—</time><span id="timezone">Synchronizing time</span></div></header>
+<header><div><span class="eyebrow">PS5 QWEN 4 / 35B-A3B · PPSA99194</span><h1>Inference monitor</h1><p id="subtitle">Qwen4-35B-A3B · OpenAI API :8087 · read-only telemetry</p></div><div class="clock"><time id="clock">—</time><span id="timezone">Synchronizing time</span></div></header>
 <div class="notice" id="backend">Connecting to telemetry…</div>
 <section class="metrics" aria-label="Inference metrics">
 <article class="hero"><span class="label" id="rate-label">Generation rate</span><div class="value"><strong id="rate">—</strong><span>tokens/s</span></div><p>All generated tokens, including reasoning</p><canvas id="chart" height="90" aria-label="Generation rate over time"></canvas></article>

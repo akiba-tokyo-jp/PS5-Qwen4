@@ -22,7 +22,7 @@ bool upload_small_rows(const std::array<std::uintptr_t,8>&addresses,
         end[i]=begin[i]+rounded(offset[i]-begin[i]+bytes);order[i]=i;
         if(end[i]>files_[files[i]].bytes)return false;
 #ifdef QWEN_IMMUTABLE_ROW_CACHE
-        if(row_cache_selected_&&(bytes==320||bytes==5120))cached[i]=row_cache_.get(files[i],offset[i],bytes);
+        if(row_cache_selected_&&(bytes==256||bytes==320||bytes==4096||bytes==5120))cached[i]=row_cache_.get(files[i],offset[i],bytes);
 #endif
     }
     std::sort(order.begin(),order.begin()+count,[&](auto a,auto b){
@@ -77,7 +77,7 @@ bool upload_small_rows(const std::array<std::uintptr_t,8>&addresses,
                  const void*row=static_cast<const unsigned char*>(target)+(offset[i]-requests[g].offset);
                  consume(i,row);++used;
 #ifdef QWEN_IMMUTABLE_ROW_CACHE
-                 if(row_cache_selected_&&(bytes==320||bytes==5120))row_cache_.put(files[i],offset[i],bytes,row);
+                 if(row_cache_selected_&&(bytes==256||bytes==320||bytes==4096||bytes==5120))row_cache_.put(files[i],offset[i],bytes,row);
 #endif
              }}
             ++returned;++stats_.physical_read_calls;stats_.physical_read_bytes+=requests[g].bytes;

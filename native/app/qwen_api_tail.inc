@@ -9,13 +9,22 @@
         resident_sample("original_model_context_completed");
         qwen_native_stage("openai_api_model_ready");
 
+#if defined(QWEN4_NATIVE_TITLE)
+        std::string api_model_id = "qwen4-35b-a3b";
+        std::string api_bind = "0.0.0.0";
+        int api_port = startup.port > 0 ? startup.port : 8087;
+        const std::string qwen_default_runtime_dir = "/app0/qwen4-runtime";
+#else
         std::string api_model_id = "qwen3.8-flash-next";
         std::string api_bind = "0.0.0.0";
         int api_port = startup.port > 0 ? startup.port : 8086;
+        const std::string qwen_default_runtime_dir = "/app0/qwen-runtime";
+#endif
         bool qwen_p3_ssd_prefix_enabled = true;
         bool qwen_p4_prewarm_enabled = true;
+        std::string qwen4_custom_bundles_dir;
         const std::string qwen_active_runtime_dir =
-            qwen_runtime_dir.empty() ? std::string("/app0/qwen-runtime") : qwen_runtime_dir;
+            qwen_runtime_dir.empty() ? qwen_default_runtime_dir : qwen_runtime_dir;
         const std::string qwen_p3_ssd_prefix_dir = qwen_active_runtime_dir + "/prefix-cache";
         const std::string qwen_p4_residency_path = qwen_active_runtime_dir + "/moe-residency.bin";
         try {
@@ -34,8 +43,55 @@
                 if (cfg_j.contains("expert_cache_prewarm_enabled") && cfg_j.at("expert_cache_prewarm_enabled").is_boolean()) {
                     qwen_p4_prewarm_enabled = cfg_j.at("expert_cache_prewarm_enabled").get<bool>();
                 }
+                if (cfg_j.contains("expert_bundles_dir") && cfg_j.at("expert_bundles_dir").is_string()) {
+                    qwen4_custom_bundles_dir = cfg_j.at("expert_bundles_dir").get<std::string>();
+                }
             }
         } catch (...) {}
+
+#if defined(QWEN4_NATIVE_TITLE)
+        struct Qwen4DirectBundleFdOwner {
+            std::array<int, 40> fds;
+            std::uint32_t opened_count = 0;
+            Qwen4DirectBundleFdOwner() noexcept { fds.fill(-1); }
+            ~Qwen4DirectBundleFdOwner() {
+                for (int & fd : fds) {
+                    if (fd >= 0) {
+                        (void)close(fd);
+                        fd = -1;
+                    }
+                }
+            }
+            void open_from_candidates(const std::vector<std::string> & dirs) noexcept {
+                for (const auto & dir : dirs) {
+                    if (dir.empty()) continue;
+                    std::uint32_t got = 0;
+                    for (unsigned il = 0; il < 40u; ++il) {
+                        if (fds[il] >= 0) { ++got; continue; }
+                        char rel[32];
+                        std::snprintf(rel, sizeof(rel), "/part-%03u.bin", il);
+                        const std::string p = dir + rel;
+                        int fd = open(p.c_str(), O_RDONLY | O_DIRECT);
+                        if (fd >= 0) {
+                            fds[il] = fd;
+                            ++got;
+                        }
+                    }
+                    if (got > opened_count) opened_count = got;
+                    if (opened_count == 40u) break;
+                }
+            }
+        } qwen4_bundle_fds;
+        {
+            std::vector<std::string> bundle_candidates;
+            if (!qwen4_custom_bundles_dir.empty()) bundle_candidates.push_back(qwen4_custom_bundles_dir);
+            bundle_candidates.push_back(model_directory + "/expert-bundles");
+            bundle_candidates.push_back(model_directory + "/qwen4-expert-bundles");
+            bundle_candidates.push_back(qwen_active_runtime_dir + "/expert-bundles");
+            bundle_candidates.push_back(qwen_active_runtime_dir + "/qwen4-expert-bundles");
+            qwen4_bundle_fds.open_from_candidates(bundle_candidates);
+        }
+#endif
 
         const std::uint32_t n_ctx_live = llama_n_ctx(context);
         std::uint64_t req_ordinal = 0;
@@ -47,10 +103,15 @@
 
         {
             qwen_app_select_Q2_reader(1);
+#if defined(QWEN4_NATIVE_TITLE)
+            qwen_app_select_Q2_bundle(false);
+            qwen_app_select_Q2_normal_IO(5);
+#else
             qwen_app_select_Q2_bundle(true);
             qwen_app_select_Q2_normal_IO(5);
             qwen_app_select_current_bundle(true);
             qwen_app_io_trial_select(true);
+#endif
             qwen_app_complete_predictive_expert();
 
             qwen_native_driver_begin();
@@ -63,11 +124,19 @@
             qwen_app_select_Q2_temporal(0);
             qwen_app_row_cache_select(true, true);
             qwen_app_protection_begin(true, true);
+#if defined(QWEN4_NATIVE_TITLE)
+            qwen_app_select_output_Q8_slots(qwen_app_moe_actual_slots ? qwen_app_moe_actual_slots() : 3456u);
+#else
             qwen_app_select_output_Q8_slots(qwen_app_moe_actual_slots ? qwen_app_moe_actual_slots() : 3712u);
+#endif
             llama_memory_clear(llama_get_memory(context), true);
             qwen_resident_cache_reset_stats reset_st{};
             qwen_app_reset_resident_expert_cache(&reset_st);
+#if defined(QWEN4_NATIVE_TITLE)
+            qwen_app_route_begin(1u);
+#else
             qwen_app_route_begin(14);
+#endif
             engine = std::make_unique<qwen_app::LlamaEngine>(model, context, prefill_tokens);
             qwen_app::PrefixCacheHelper::set_engine_prefill_tokens(
                 *engine, std::max<std::uint32_t>(configured_prefill_tokens, 256u));
@@ -99,6 +168,12 @@
                 {"llama_n_batch", llama_n_batch(context)},
                 {"llama_n_ubatch", llama_n_ubatch(context)}
             };
+#if defined(QWEN4_NATIVE_TITLE)
+            ex["title_id"] = "PPSA99194";
+            ex["moe_residency_magic"] = "Q4MOER01";
+            ex["prefix_ssd_magic"] = "Q4PXSSD1";
+            ex["qwen4_bundle_parts_opened"] = qwen4_bundle_fds.opened_count;
+#endif
             ex["prefix_cache"] = {
                 {"exact_hits", prefix_cache.stats.exact_hits},
                 {"partial_hits", prefix_cache.stats.partial_hits},
@@ -309,10 +384,15 @@
                 return;
             }
             qwen_app_select_Q2_reader(1);
+#if defined(QWEN4_NATIVE_TITLE)
+            qwen_app_select_Q2_bundle(false);
+            qwen_app_select_Q2_normal_IO(5);
+#else
             qwen_app_select_Q2_bundle(true);
             qwen_app_select_Q2_normal_IO(5);
             qwen_app_select_current_bundle(true);
             qwen_app_io_trial_select(first_request_pending);
+#endif
             qwen_app_complete_predictive_expert();
 
             if (!engine_initialized) {
@@ -326,11 +406,19 @@
                 qwen_app_select_Q2_temporal(0);
                 qwen_app_row_cache_select(true, true);
                 qwen_app_protection_begin(true, true);
+#if defined(QWEN4_NATIVE_TITLE)
+                qwen_app_select_output_Q8_slots(qwen_app_moe_actual_slots ? qwen_app_moe_actual_slots() : 3456u);
+#else
                 qwen_app_select_output_Q8_slots(qwen_app_moe_actual_slots ? qwen_app_moe_actual_slots() : 3712u);
+#endif
                 llama_memory_clear(llama_get_memory(context), true);
                 qwen_resident_cache_reset_stats reset_st{};
                 qwen_app_reset_resident_expert_cache(&reset_st);
+#if defined(QWEN4_NATIVE_TITLE)
+                qwen_app_route_begin(1u);
+#else
                 qwen_app_route_begin(14);
+#endif
                 engine = std::make_unique<qwen_app::LlamaEngine>(model, context, prefill_tokens);
                 qwen_app::PrefixCacheHelper::set_engine_prefill_tokens(
                     *engine, std::max<std::uint32_t>(configured_prefill_tokens, 256u));
@@ -454,7 +542,7 @@
 
         auto on_api_ready = [&](const Json & info) {
             try {
-                write_fresh_report("/app0/qwen-runtime/openai-api-ready.json", info);
+                write_fresh_report(qwen_active_runtime_dir + "/openai-api-ready.json", info);
             } catch (...) {}
         };
 
@@ -501,14 +589,24 @@
         return 0;
     } catch (const std::exception & e) {
         try {
-            write_fresh_report("/app0/qwen-runtime/openai-api-error.json",
+#if defined(QWEN4_NATIVE_TITLE)
+            const std::string err_dir = qwen_runtime_dir.empty() ? std::string("/app0/qwen4-runtime") : qwen_runtime_dir;
+#else
+            const std::string err_dir = qwen_runtime_dir.empty() ? std::string("/app0/qwen-runtime") : qwen_runtime_dir;
+#endif
+            write_fresh_report(err_dir + "/openai-api-error.json",
                 {{"error", e.what()}, {"pid", qwen_api::current_process_id()}, {"faulted", qwen_native_faulted()}});
         } catch (...) {}
         qwen_native_stage(e.what());
         for (;;) (void)usleep(1000000);
     } catch (...) {
         try {
-            write_fresh_report("/app0/qwen-runtime/openai-api-error.json",
+#if defined(QWEN4_NATIVE_TITLE)
+            const std::string err_dir = qwen_runtime_dir.empty() ? std::string("/app0/qwen4-runtime") : qwen_runtime_dir;
+#else
+            const std::string err_dir = qwen_runtime_dir.empty() ? std::string("/app0/qwen-runtime") : qwen_runtime_dir;
+#endif
+            write_fresh_report(err_dir + "/openai-api-error.json",
                 {{"error", "unknown exception"}, {"pid", qwen_api::current_process_id()}, {"faulted", qwen_native_faulted()}});
         } catch (...) {}
         for (;;) (void)usleep(1000000);

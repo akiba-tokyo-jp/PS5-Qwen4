@@ -6,14 +6,14 @@
 
 ## English
 
-Experimental **Qwen4-35B-A3B** (`Qwen/Qwen4-35B-A3B` `@ c93e56b88723044caa5fb44d752795e41f7a0cc8`, Apache-2.0) native inference runtime and standalone headless **OpenAI-compatible HTTP/SSE server** targeting a dedicated **PlayStation 5** title (`PPSA99194`, default port `8087`).
+Experimental **Qwen4-35B-A3B** (`Qwen/Qwen4-35B-A3B` `@ c93e56b88723044caa5fb44d752795e41f7a0cc8`, Apache-2.0) native inference runtime and standalone headless **OpenAI-compatible HTTP/SSE server** targeting a dedicated **PlayStation 5** title (`PPSA99194`, default port `8087`, model ID `qwen4-35b-a3b`).
 
 Built directly on the qualified PS5 runtime and static Vulkan/RADV driver assets developed in:
 
-* **[`akiba-tokyo-jp/PS5-Vulkan-Inference`](https://github.com/akiba-tokyo-jp/PS5-Vulkan-Inference)** (`9c4bcc0e56b4473007485488831e12e3cc5ac7d3`, profile `cumulative-compute-gl2-cache-fastwait`, Mesa 26.2.0 `1ba9874f478657ccf6da72ce55f0260164cc0bd0`, Blake3-isolated `RADV_PS5_PROFILE_CACHE_ID`)
-* **[`akiba-tokyo-jp/PS5-Qwen-Flash-Next`](https://github.com/akiba-tokyo-jp/PS5-Qwen-Flash-Next)** (`33121b844490304ec308f8e9d62b0cdb009335ec`, selected runtime arm `qw1_qw3_ub256_wave64_gdn_conv_l2` for `llama.cpp` `qwen4exp`)
+* **[`akiba-tokyo-jp/PS5-Vulkan-Inference`](https://github.com/akiba-tokyo-jp/PS5-Vulkan-Inference)** (`9c4bcc0e56b4473007485488831e12e3cc5ac7d3`, profile `cumulative-compute-gl2-cache-fastwait`, Mesa 26.2.0 `1ba9874f478657ccf6da72ce55f0260164cc0bd0`, dedicated Blake3-isolated `RADV_PS5_PROFILE_CACHE_ID`)
+* **[`akiba-tokyo-jp/PS5-Qwen-Flash-Next`](https://github.com/akiba-tokyo-jp/PS5-Qwen-Flash-Next)** (`33121b844490304ec308f8e9d62b0cdb009335ec`, selected runtime lineage `qw1_qw3_ub256_wave64_gdn_conv_l2` for `llama.cpp` `qwen4exp`)
 
-Model weights, native binaries, SDKs, and private provenance inputs are supplied separately. Committed console execution and deployment flags in [`config/development.json`](config/development.json) remain disabled (`false`), and automated CI / GitHub Actions remain disabled. Start with the [documentation index](docs/README.md) and [migration plan](docs/migration-plan.md).
+Model weights, native binaries, SDKs, and private provenance inputs are supplied separately. Committed console execution and deployment flags in [`config/development.json`](config/development.json) remain disabled (`false`), and automated CI / GitHub Actions remain disabled. Start with the [documentation index](docs/README.md), [project status](docs/project-status.md), and [getting started guide](docs/getting-started.md).
 
 ### Why `Qwen4-35B-A3B` Maps Directly onto `PS5-Qwen-Flash-Next`
 
@@ -22,29 +22,38 @@ Both `Qwen3.8-Flash-Next` (`Qwen4ExpForConditionalGeneration`) and `Qwen4-35B-A3
 | Architectural dimension | `PS5-Qwen-Flash-Next` (`Qwen3.8-Flash-Next`) | `PS5-Qwen4` (`Qwen4-35B-A3B`) | Impact on PS5 hardware budget |
 | --- | --- | --- | --- |
 | Layers (`GDN` + `QSA`) | `48` (`36` GDN + `12` QSA) | **`40` (`30` GDN + `10` QSA)** | `-16.7%` layer barriers & QSA KV footprint |
-| Hidden size (`n_embd`) & HC (`hc_count x lowrank`) | `2560` (`4 x 320`, `hc_dim = 10240`) | **`2048` (`4 x 256`, `hc_dim = 8192`)** | Specialized `ncols == 2048` Wave64 `rms_norm` |
-| Routed experts (`layers x experts`, `interm`) | `48 x 512 = 24,576` (`640`), top-`10` | **`40 x 256 = 10,240` (`512`), top-`8`** | `3.15M` vs `4.92M` params/expert (`960 KiB` slot in `Q2_K`/`Q2_0`) |
-| 3-bank Direct-RAM MoE residency (`<= 1.987 GiB`/bank) | `3,968 / 24,576` slots (**`16.1%`**) | **`6,144 / 10,240` slots (`60.0%`+)** | **3.7x higher GDDR6 expert residency**, drastic SSD miss reduction |
-| GDN value heads (`d_inner`) & F32 recurrent state | `48` (`6144`), `108.0 MiB`/slot | **`32` (`4096`), `60.0 MiB`/slot** | **`-44.4%` Direct-RAM `PrefixSlot` state**, unlocking more slots or larger `n_ctx` |
-| Layer-2 PLE table (`ngram_vocab_size_base`, align) | `20,000,000` (`div 128`, `dim 2560`) | **`10,000,000` (`div 512`, `dim 2048`)** | **2.5x smaller NVMe SSD PLE footprint** (`~20.5B` vs `~51.2B` params) |
+| Hidden size (`n_embd`) & HC (`hc_count x lowrank`) | `2560` (`4 x 320`, `hc_dim = 10240`) | **`2048` (`4 x 256`, `hc_dim = 8192`)** | Unified `ncols == 2048/2560` Wave64 `rms_norm` (`< 30 KiB` SPIR-V) |
+| Routed experts (`layers x experts`, `interm`) | `48 x 512 = 24,576` (`640`), top-`10` | **`40 x 256 = 10,240` (`512`), top-`8`** | 0-ULP Wave64 `topk_moe_f32` (`4` logits/lane) & unmodified `Top-8` |
+| Direct-RAM MoE residency (`<= 1.987 GiB`/bank) | `3,968 / 24,576` (`16.1%`, `Q2`) | **Profile A (`Q4_0`): `3,456 / 10,240` (`33.75%`)**<br>**Profile B (`Q2_K`/`Q2_0`): `6,144 / 10,240` (`60.00%`)** | Zero-padding `16 KiB` `O_DIRECT` aligned slots (`1,769,472 B` / `983,040 B`) |
+| GDN value heads (`d_inner`) & `PrefixSlot` tiers | `48` (`6144`), `108.0 MiB` base (`562 MiB` 4-slot) | **`32` (`4096`), `60.0 MiB` base (`436 MiB` 4-slot)** | **`-126 MiB` Direct-RAM saved** (`{152, 112, 92, 80} MiB`, full `4,096` ctx) |
+| Layer-2 PLE table (`ngram_vocab_size_base`, align) | `20,000,000` (`div 128`, `dim 2560`) | **`10,000,000` (`div 512`, `dim 2048`)** | **2.5x smaller NVMe SSD PLE footprint** (`38.15 GiB` exact `BF16`) |
 
-### Offline Host Verification
+### Precision & Cache Profiles (`tools/convert_qwen4.py` & `tools/build_qwen4_openai_server.py`)
 
-Run host policy, driver-input, OpenAI server builder (including C++20 contract probes when `clang++` is available), and `Qwen4-35B-A3B` geometry checks with Python 3.11+ (zero PS5 traffic):
+* **Profile 0 (Numerical Reference)**: Unquantized `BF16` weights + `35` exact `I64` PLE hash constants (`convert-bf16`).
+* **Profile A (`profile_a_q4_0` — Primary Production Target)**: `Q4_0` routed experts (`589,824 B`/role, `1,769,472 B` stride = `108 x 16 KiB`, `0` padding, 40 bundle parts `"Q4EXQ401"`, `16.875 GiB`) + all-`Q8_0` resident GPU matrices (`2.35 GiB`) + unmodified `BF16` Layer-2 PLE & `token_embd` + unmodified `Top-8` routing (`3,456` Direct-RAM slots = `33.75%`, `1.898 GiB`/bank).
+* **Profile B (`profile_b_q2` — High-Residency Comparison Arm)**: `Gate/Up Q2_K` (`344,064 B`) + `Down Q2_0 MSE` (`294,912 B`) routed experts (`983,040 B` stride = `60 x 16 KiB`, `0` padding, 40 bundle parts `"Q4EXQ201"`, `9.375 GiB`) + all-`Q8_0` resident + unmodified `BF16` PLE & `token_embd` + unmodified `Top-8` routing (`6,144` Direct-RAM slots = `60.00%`, `1.875 GiB`/bank).
+
+### Offline Host Verification (8 Suites, Zero PS5 Traffic)
 
 ```powershell
-python -B -m unittest discover -s tests -p test_development_policy.py -v
-python -B -m unittest discover -s tests -p test_driver_inputs.py -v
-python -B -m unittest discover -s tests -p test_openai_api_server.py -v
-python -B -m unittest discover -s tests -p test_qwen4_contracts.py -v
+python -B -m unittest -v `
+  tests/test_development_policy.py `
+  tests/test_driver_inputs.py `
+  tests/test_qwen4_contracts.py `
+  tests/test_qwen4_phase1.py `
+  tests/test_qwen4_phase2_shaders.py `
+  tests/test_qwen4_phase3_cache.py `
+  tests/test_qwen4_phase4_self_and_server.py `
+  tests/test_openai_api_server.py
 ```
 
 ### Repository Map & License
 
-* [`native/app/`](native/app/) & [`native/driver/`](native/driver/) — Headless OpenAI server, inference engine, 30 Wave64 compute shaders (`ps5_*.comp`), tiered prefix/expert caches, zero-copy `O_DIRECT preadv` bundle I/O, PLE fusion, and static RADV platform bindings imported from `PS5-Qwen-Flash-Next`
-* [`native/qwen4/`](native/qwen4/), [`native/qwen_flash_next/`](native/qwen_flash_next/) & [`patches/`](patches/) — `Qwen4-35B-A3B` dependency pins ([`dependencies.lock.json`](native/qwen4/dependencies.lock.json)), baseline lock metadata, and `llama.cpp` / GGML Vulkan patches
-* [`cmake/`](cmake/), [`tools/`](tools/) & [`tests/`](tests/) — PS5 cross-toolchain CMake definitions, `build.py` / `build_openai_api_server.py` builders, guarded console tools, and Python + C++20 host unit tests
-* [`config/`](config/), [`web/`](web/) & [`docs/`](docs/README.md) — Guarded policy (`development.json`), title configuration (`PPSA99194`, port `8087`), `Qwen4-35B-A3B` geometry manifest, browser monitor, and technical documentation
+* [`native/app/`](native/app/) & [`native/driver/`](native/driver/) — Headless OpenAI server (`:8087`), inference engine, 35 Wave64 SPIR-V shaders (`< 32 KiB` each), tiered `"Q4PXSSD1"` prefix & `"Q4MOER01"` MoE caches, 8-core zero-copy `O_DIRECT preadv` 40-part bundle DMA, PLE precast fusion, and static RADV platform bindings
+* [`native/qwen4/`](native/qwen4/), [`native/qwen_flash_next/`](native/qwen_flash_next/) & [`patches/`](patches/) — `Qwen4-35B-A3B` dependency lock ([`dependencies.lock.json`](native/qwen4/dependencies.lock.json)), `"Q4EXQ401"`/`"Q4EXQ201"` bundle layout contract, and `llama.cpp` (`0006-qwen4-moe-vocab-and-hc-norm.patch`) / GGML Vulkan patches
+* [`cmake/`](cmake/), [`tools/`](tools/) & [`tests/`](tests/) — `qwen4.py`, `convert_qwen4.py`, `build_qwen4_openai_server.py` (`PPSA99194` SELF builder), `build_openai_api_server.py`, guarded console tools, and 8 Python + C++20 + PS5 ELF/SELF host verification suites
+* [`config/`](config/), [`web/`](web/) & [`docs/`](docs/README.md) — Guarded policy (`development.json`), title configuration (`PPSA99194`, port `8087`), `Qwen4-35B-A3B` geometry manifest, `PS5 Qwen 4` browser monitor, and technical documentation
 
 Project-authored code is [MIT licensed](LICENSE); `Qwen/Qwen4-35B-A3B` model weights are released by Qwen under Apache-2.0, and `PS5-Vulkan-Inference` retains its upstream GPL-3.0-or-later / Mesa MIT / LGPL-2.1-or-later terms. Unofficial community research project, unaffiliated with Sony or Alibaba/Qwen.
 
@@ -52,20 +61,20 @@ Project-authored code is [MIT licensed](LICENSE); `Qwen/Qwen4-35B-A3B` model wei
 
 ## 日本語
 
-1台の **PlayStation 5** 上で **Qwen4-35B-A3B**（`Qwen/Qwen4-35B-A3B` `@ c93e56b88723044caa5fb44d752795e41f7a0cc8`、Apache-2.0）をネイティブ実行するための実験的推論ランタイムおよびヘッドレス **OpenAI互換 HTTP/SSE APIサーバー**（専用Title `PPSA99194`、デフォルトポート `8087`）です。
+1台の **PlayStation 5** 上で **Qwen4-35B-A3B**（`Qwen/Qwen4-35B-A3B` `@ c93e56b88723044caa5fb44d752795e41f7a0cc8`、Apache-2.0）をネイティブ実行するための実験的推論ランタイムおよびヘッドレス **OpenAI互換 HTTP/SSE APIサーバー**（専用Title `PPSA99194`、デフォルトポート `8087`、モデルID `qwen4-35b-a3b`）です。
 
-既存のPS5実機検証済み資産である以下2プロジェクトを直接継承して構築します：
+既存のPS5実機検証済み資産である以下2プロジェクトを直接継承して構築されています：
 
-* **[`akiba-tokyo-jp/PS5-Vulkan-Inference`](https://github.com/akiba-tokyo-jp/PS5-Vulkan-Inference)**（`9c4bcc0e56b4473007485488831e12e3cc5ac7d3`、プロファイル `cumulative-compute-gl2-cache-fastwait`、Blake3 `RADV_PS5_PROFILE_CACHE_ID` 分離シェーダキャッシュ）
-* **[`akiba-tokyo-jp/PS5-Qwen-Flash-Next`](https://github.com/akiba-tokyo-jp/PS5-Qwen-Flash-Next)**（`33121b844490304ec308f8e9d62b0cdb009335ec`、現行ランタイム構成 `qw1_qw3_ub256_wave64_gdn_conv_l2`）
+* **[`akiba-tokyo-jp/PS5-Vulkan-Inference`](https://github.com/akiba-tokyo-jp/PS5-Vulkan-Inference)**（`9c4bcc0e56b4473007485488831e12e3cc5ac7d3`、プロファイル `cumulative-compute-gl2-cache-fastwait`、専用Blake3 `RADV_PS5_PROFILE_CACHE_ID` 分離シェーダキャッシュ）
+* **[`akiba-tokyo-jp/PS5-Qwen-Flash-Next`](https://github.com/akiba-tokyo-jp/PS5-Qwen-Flash-Next)**（`33121b844490304ec308f8e9d62b0cdb009335ec`、現行ランタイム系統 `qw1_qw3_ub256_wave64_gdn_conv_l2`）
 
-モデル重み・ネイティブバイナリ・SDK・非公開provenance入力はリポジトリに含まれず、[`config/development.json`](config/development.json) の実機通信・デプロイフラグおよびCIはすべて無効（`false`）に固定されています。詳細は [ドキュメント案内](docs/README.md) と [移行・構築計画](docs/migration-plan.md) を参照してください。
+モデル重み・ネイティブバイナリ・SDK・非公開provenance入力はリポジトリに含まれず、[`config/development.json`](config/development.json) の実機通信・デプロイフラグおよびCIはすべて無効（`false`）に固定されています。詳細は [ドキュメント案内](docs/README.md)・[プロジェクトステータス](docs/project-status.md)・[セットアップ手順](docs/getting-started.md) を参照してください。
 
-### `PS5-Qwen-Flash-Next` から `Qwen4-35B-A3B` への継承優位性
+### `PS5-Qwen4` 実装済みアーキテクチャ要点（Phase 1〜4 完了）
 
-`Qwen3.8-Flash-Next` と `Qwen4-35B-A3B` はどちらも `llama.cpp` 上で同一の **`qwen4exp` グラフ構造**（3:1 Gated DeltaNet ＋ QSAスパースアテンション、4ストリーム Hyper-Connections、Layer 2 PLE n-gram辞書＋膨張Depthwise畳み込み）を共有しつつ、モデル規模がPS5の16 GB GDDR6統合メモリに劇的にフィットします：
-
-* **GDDR6 MoE常駐率 16.1% -> 60.0%超へ向上**：総Routed Expert数が `24,576` 個（48層×512）から **`10,240` 個（40層×256）** に半減し、1 Expertあたりのサイズも `960 KiB`（Gate/Up `Q2_K` + Down `Q2_0`）へ縮小するため、同じ3バンクDirect-RAM枠（各 `<= 1.987 GiB`）に **6,144スロット以上（全Expertの60%以上）** を常駐可能。ゼロコピー `O_DIRECT preadv` ストリーミングのSSDミス頻度が激減します。
-* **GDN再帰状態 `-44.4%` 縮小**：GDN層が `36 -> 30` 層、Value Headが `48 -> 32` に縮小することで、F32再帰状態が `108 MiB -> 60 MiB`/スロットへ軽量化し、Direct-RAM Prefixキャッシュの多スロット化または `n_ctx` 拡張（`2048 -> 4096+`）の余地が生まれます。
-* **Wave64専用シェーダ資産の直結**：30本のSPIR-V検証済みWave64パイプライン（5種融合GDNシェーダ、256-expert 4要素/レーン化 `ps5_topk_moe_exact.comp`、`ncols == 2048` 特化 `ps5_rms_norm.comp` 等）を寸法適応のみで再利用できます。
-* **既存環境との完全分離**：専用Title `PPSA99194`・ポート `8087`・専用キャッシュ識別子（`Q4MOER01` / `Q4PXSSD1`）により、稼働中の `PPSA99191`（`PS5-Qwen-Flash-Next`）の資産やキャッシュを一切汚染しません。
+* **2つの量子化・Direct-RAM常駐プロファイル（無変更 `Top-8` ルーティング維持）**：
+  * **Profile A（`profile_a_q4_0` / 推奨本番ターゲット）**：Routed Experts `Q4_0`（1スロット `1,769,472 B` = `108 × 16 KiB`、パディング `0`、40パート `"Q4EXQ401"`、計 `16.875 GiB`）＋ GPU常駐重み全 `Q8_0`（`2.35 GiB`）＋ Layer 2 PLE / `token_embd` 無変更 `BF16`。3バンク合計 **`3,456 / 10,240` スロット（常駐率 `33.75%`、各バンク `1.898 GiB < 1.987 GiB`）**。
+  * **Profile B（`profile_b_q2` / 高常駐比較アーム）**：Routed Experts `Gate/Up Q2_K + Down Q2_0 MSE`（1スロット `983,040 B` = `60 × 16 KiB`、パディング `0`、40パート `"Q4EXQ201"`、計 `9.375 GiB`）＋ GPU常駐重み全 `Q8_0` ＋ PLE / `token_embd` 無変更 `BF16`。3バンク合計 **`6,144 / 10,240` スロット（常駐率 `60.00%`、各バンク `1.875 GiB`）**。
+* **35本の `gfx1013` Wave64 専用シェーダ（全バイナリ `< 32 KiB` RDNA 2 SQC I-cache収容）**：`ncols == 2048/2560` 統合 `ps5_rms_norm.comp`、`Q4_0` indexed matvec（`ps5_q4_0_vec.comp`）、256-expert 0-ULP単一splitルータ（`ps5_topk_moe_exact.comp`）、32 V-head対応5種融合GDNシェーダ、QSA 3射影ゼロコピー `wq+wk+wv` 結合。
+* **Direct-RAM `PrefixSlot` 再階層化（`-126 MiB` 節約）**：GDN再帰状態 `-44.4%`（`60.0 MiB`）に合わせ、4スロットを `{152, 112, 92, 80} MiB`（計 `436 MiB`）へ最適化し、`slots_[0]` で `4,096` トークン全文脈＋インラインFP32 logitsを収容。
+* **既存タイトル（`PPSA99191`）との完全分離**：専用Title `PPSA99194`・ポート `8087`・ランタイムパス `/app0/qwen4-runtime`・マジック `"Q4MOER01"` / `"Q4PXSSD1"` / `"Q4EXQ401"` / `"Q4EXQ201"` により完全分離されています。

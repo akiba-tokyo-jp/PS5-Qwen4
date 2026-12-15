@@ -28,6 +28,25 @@ from shader_storage import elf_objects
 DEFAULT_PROFILE_CACHE_ID = "cumulative-compute-gl2-cache-fastwait-d60e61b0912be4415c6a2574"
 DEFAULT_ARM = "qw1_qw3_ub256_wave64_gdn_conv_l2"
 
+QWEN4_TITLE_ID = "PPSA99194"
+QWEN4_MODEL_ID = "qwen4-35b-a3b"
+QWEN4_DEFAULT_PORT = 8087
+QWEN4_DEFAULT_PROFILE_CACHE_ID = "ps5-qwen4-cumulative-compute-gl2-cache-fastwait-d60e61b0912be441"
+QWEN4_PROFILES: dict[str, dict[str, int | str]] = {
+    "profile_a_q4_0": {
+        "arm": "qwen4_q4_0_q8_top8_ub256_wave64",
+        "max_active_slots": 3456,
+        "slot_stride_bytes": 1769472,
+        "bundle_magic": "Q4EXQ401",
+    },
+    "profile_b_q2": {
+        "arm": "qwen4_q2_q8_top8_ub256_wave64",
+        "max_active_slots": 6144,
+        "slot_stride_bytes": 983040,
+        "bundle_magic": "Q4EXQ201",
+    },
+}
+
 IMPORT_STUBS = (
     "libSceAgc.so",
     "libSceAgcDriver.so",
@@ -332,6 +351,205 @@ def transform_candidate_entry(
     return head + "\n" + tail_text.lstrip("\n")
 
 
+def transform_qwen4_candidate_entry(
+    candidate_text: str,
+    tail_text: str,
+    profile_name: str = "profile_a_q4_0",
+    arm_name: str | None = None,
+    profile_cache_id: str = QWEN4_DEFAULT_PROFILE_CACHE_ID,
+) -> str:
+    """Transform the retained native entry into the isolated PS5-Qwen4 (PPSA99194, :8087) OpenAI API server entry."""
+    if profile_name not in QWEN4_PROFILES:
+        raise ValueError(f"Unsupported Qwen4 profile: {profile_name}")
+    prof = QWEN4_PROFILES[profile_name]
+    resolved_arm = arm_name or str(prof["arm"])
+    default_slots = int(prof["max_active_slots"])
+    slot_stride_bytes = int(prof["slot_stride_bytes"])
+
+    out = transform_candidate_entry(
+        candidate_text,
+        tail_text,
+        arm_name=resolved_arm,
+        profile_cache_id=profile_cache_id,
+    )
+    out = _require_replace(
+        out,
+        "#define QWEN_API_ARM_NAME ",
+        "#define QWEN4_NATIVE_TITLE 1\n#define QWEN_API_ARM_NAME ",
+        "qwen4_define_native_title",
+    )
+    out = _require_replace(
+        out,
+        '        const char * cfg_arg = "/app0/qwen-runtime/app.json";',
+        '        const char * cfg_arg = "/app0/qwen4-runtime/app.json";',
+        "qwen4_default_cfg_path",
+    )
+    out = _require_replace(
+        out,
+        '                : std::string("/app0/qwen-runtime");',
+        '                : std::string("/app0/qwen4-runtime");',
+        "qwen4_default_runtime_dir",
+    )
+    out = _require_replace(
+        out,
+        "        std::uint32_t target_moe_slots = 3968u;",
+        f"        std::uint32_t target_moe_slots = {default_slots}u;",
+        "qwen4_default_target_moe_slots",
+    )
+    out = _require_replace(
+        out,
+        "                    if (sv >= 3072u && sv <= 3968u) target_moe_slots = sv;",
+        "                    if (sv >= 2048u && sv <= 6144u) target_moe_slots = sv;",
+        "qwen4_configurable_moe_slots_range",
+    )
+    out = _require_replace(
+        out,
+        "        if (target_moe_slots > 3712u) {\n"
+        "            const std::size_t req_bytes = std::size_t(target_moe_slots + 1u) * 1536000ull + (4ull << 20);",
+        "        if (target_moe_slots >= 2048u) {\n"
+        f"            const std::size_t req_bytes = std::size_t(target_moe_slots + 1u) * {slot_stride_bytes}ull + (4ull << 20);",
+        "qwen4_moe_cache_budget_pricing",
+    )
+
+    if "        if (true && startup.port != 8086)" in out:
+        out = _require_replace(
+            out,
+            "        if (true && startup.port != 8086)",
+            f"        if (true && startup.port != {QWEN4_DEFAULT_PORT})",
+            "qwen4_admitted_port_8087",
+        )
+
+    old_inspect = "\n".join([
+        '        for(const auto & requirement : {std::pair<const char *,std::uint32_t>{"qwen4exp.expert_count",512},',
+        '             {"qwen4exp.expert_used_count",10},{"qwen4exp.embedding_length",2560},',
+        '             {"qwen4exp.ple.ngram_size",3},{"qwen4exp.ple.heads_per_ngram",8},',
+        '             {"qwen4exp.embedding_length_per_layer_input",160}}) {',
+        "            const auto key=gguf_find_key(metadata.get(),requirement.first);",
+        "            if(key<0||gguf_get_kv_type(metadata.get(),key)!=GGUF_TYPE_UINT32||",
+        "               gguf_get_val_u32(metadata.get(),key)!=requirement.second)",
+        '                throw std::runtime_error("Original model dimensions and expert routing must be retained");',
+        "        }",
+        '        if(footprint.trunk_layers!=48) throw std::runtime_error("The original 48-layer text trunk is required");',
+        "    }",
+        "    for (std::int64_t i = 0; i < gguf_get_n_tensors(metadata.get()); ++i) {",
+        "        const auto type = gguf_get_tensor_type(metadata.get(), i);",
+        "        const auto * name=gguf_get_tensor_name(metadata.get(),i);",
+        "        if (type != GGML_TYPE_BF16 && type != GGML_TYPE_F32 && type != GGML_TYPE_Q2_K && type != GGML_TYPE_Q2_0 &&",
+        "            !(name&&((type==GGML_TYPE_Q8_0&&qwen_app::resident_all_Q8_name(name))||qwen_app::precision_selected_type(name,int(type)))))",
+        '            throw std::runtime_error("Only unchanged Expert Q2, resident Q8 and original nonresident/F32 types are accepted");',
+        "        const auto bytes=gguf_get_tensor_size(metadata.get(),i);",
+        "        const auto end=qwen_app::checked_memory_sum(gguf_get_data_offset(metadata.get()),",
+        "            qwen_app::checked_memory_sum(gguf_get_tensor_offset(metadata.get(),i),bytes));",
+        "        if(!name||!names.insert(name).second||names.size()>8192||end>expected_bytes)",
+        '            throw std::runtime_error("Invalid or duplicate GGUF tensor span");',
+        '        if(!Expert_Q2_manifest)throw std::runtime_error("Complete Q2 tensor manifest required before inspection");',
+        '        Expert_Q2_manifest->tensor_ne(name,type==GGML_TYPE_Q4_0?"Q4_0":type==GGML_TYPE_Q8_0?"Q8_0":type==GGML_TYPE_Q2_K?"Q2_K":type==GGML_TYPE_Q2_0?"Q2_0":type==GGML_TYPE_BF16?"BF16":"F32",',
+        "            gguf_get_tensor_ne(metadata.get(),i),bytes);",
+        "        footprint.tensor(name,bytes);",
+        '        if ((std::string(name) == "token_embd.weight" && gguf_get_tensor_ne(metadata.get(), i)[0] != 2560) ||',
+        '            (std::string(name) == "per_layer_token_embd.weight" && gguf_get_tensor_ne(metadata.get(), i)[0] != 160))',
+        '            throw std::runtime_error("The original CPU row-access dimensions differ from their admitted budget");',
+        '        if(std::strstr(name,".ffn_")&&std::strstr(name,"_exps.weight")&&gguf_get_tensor_ne(metadata.get(),i)[2]!=512)',
+        '            throw std::runtime_error("Every original expert must remain present");',
+        "    }",
+    ])
+    if old_inspect in out:
+        new_inspect = "\n".join([
+            '        for(const auto & requirement : {std::pair<const char *,std::uint32_t>{"qwen4exp.expert_count",256},',
+            '             {"qwen4exp.expert_used_count",8},{"qwen4exp.embedding_length",2048},',
+            '             {"qwen4exp.ple.ngram_size",3},{"qwen4exp.ple.heads_per_ngram",8},',
+            '             {"qwen4exp.embedding_length_per_layer_input",128}}) {',
+            "            const auto key=gguf_find_key(metadata.get(),requirement.first);",
+            "            if(key<0||gguf_get_kv_type(metadata.get(),key)!=GGUF_TYPE_UINT32||",
+            "               gguf_get_val_u32(metadata.get(),key)!=requirement.second)",
+            '                throw std::runtime_error("Qwen4-35B-A3B model dimensions and top-8 expert routing must be retained");',
+            "        }",
+            '        if(footprint.trunk_layers!=40) throw std::runtime_error("The Qwen4-35B-A3B 40-layer text trunk is required");',
+            "    }",
+            "    for (std::int64_t i = 0; i < gguf_get_n_tensors(metadata.get()); ++i) {",
+            "        const auto type = gguf_get_tensor_type(metadata.get(), i);",
+            "        const auto * name=gguf_get_tensor_name(metadata.get(),i);",
+            "        if (type != GGML_TYPE_BF16 && type != GGML_TYPE_F32 && type != GGML_TYPE_Q8_0 &&",
+            "            type != GGML_TYPE_Q4_0 && type != GGML_TYPE_Q2_K && type != GGML_TYPE_Q2_0 && type != GGML_TYPE_I64)",
+            '            throw std::runtime_error("Only admitted Qwen4 BF16, F32, Q8_0, Q4_0, Q2_K, Q2_0, and I64 tensor types are accepted");',
+            "        const auto bytes=gguf_get_tensor_size(metadata.get(),i);",
+            "        const auto end=qwen_app::checked_memory_sum(gguf_get_data_offset(metadata.get()),",
+            "            qwen_app::checked_memory_sum(gguf_get_tensor_offset(metadata.get(),i),bytes));",
+            "        if(!name||!names.insert(name).second||names.size()>8192||end>expected_bytes)",
+            '            throw std::runtime_error("Invalid or duplicate GGUF tensor span");',
+            "        footprint.tensor(name,bytes);",
+            '        if ((std::string(name) == "token_embd.weight" && gguf_get_tensor_ne(metadata.get(), i)[0] != 2048) ||',
+            '            (std::string(name) == "per_layer_token_embd.weight" && gguf_get_tensor_ne(metadata.get(), i)[0] != 128))',
+            '            throw std::runtime_error("Qwen4 CPU row-access dimensions differ from their admitted budget");',
+            '        if(std::strstr(name,".ffn_")&&std::strstr(name,"_exps.weight")&&gguf_get_tensor_ne(metadata.get(),i)[2]!=256)',
+            '            throw std::runtime_error("Every Qwen4 layer must retain all 256 routed experts");',
+            "    }",
+        ])
+        out = _require_replace(out, old_inspect, new_inspect, "qwen4_inspect_container_geometry")
+
+    old_receipt_block = "\n".join([
+        "        const auto receipt = qwen_app::read_model_receipt(startup.model_receipt);",
+        "        Expert_Q2_manifest.emplace(receipt,all_Q8_parent_raw,shared_Q8_base_raw,output_Q8_parent_raw);Expert_Q2_receipt=receipt;",
+        "        Expert_Q2_root=startup.model_receipt.substr(0,startup.model_receipt.find_last_of('/'));",
+        '        if(!qwen_app::expert_q2_source_root(Expert_Q2_root))throw std::runtime_error("Isolated Q2 task data directory required");',
+        "        const auto expected_mapped_files=Expert_Q2_manifest->mapped_bytes;",
+        "        const auto split_integrity = true ?",
+        '            std::optional<qwen_app::SplitModelIntegrity>(qwen_app::precision_source_integrity(policy.at("native_first_generation_validation"),receipt,Json::parse(all_Q8_parent_raw),Json::parse(shared_Q8_base_raw),Json::parse(output_Q8_parent_raw),"/app0/expert-q2-07f574937f4a9197361a1afb90eef86c","/app0/expert-q2-17b2aba8c41844c84be0500971730e8b",Expert_Q2_root,expected_mapped_files)) :',
+        "            std::optional<qwen_app::SplitModelIntegrity>{};",
+        "        const auto prior_integrity = split_integrity ? std::optional<qwen_app::PriorModelIntegrity>(split_integrity->prior) :",
+        "            true ?",
+        '            qwen_app::prior_model_integrity(policy.at("native_first_generation_validation"), receipt, expected_mapped_files) :',
+        "            std::optional<qwen_app::PriorModelIntegrity>{};",
+    ])
+    if old_receipt_block in out:
+        new_receipt_block = "\n".join([
+            "        const auto receipt = qwen_app::read_model_receipt(startup.model_receipt);",
+            "        (void)qwen_app::validate_model_receipt(receipt);",
+            "        Expert_Q2_root=startup.model_receipt.substr(0,startup.model_receipt.find_last_of('/'));",
+            "        std::uint64_t expected_mapped_files = 0;",
+            '        for (const auto & rf : receipt.at("files")) {',
+            '            expected_mapped_files = qwen_app::checked_memory_sum(expected_mapped_files, rf.at("bytes").get<std::uint64_t>());',
+            "        }",
+            "        const std::optional<qwen_app::SplitModelIntegrity> split_integrity{};",
+            '        const auto prior_integrity = policy.at("native_first_generation_validation").contains("prior_model_integrity") ?',
+            '            qwen_app::prior_model_integrity(policy.at("native_first_generation_validation"), receipt, expected_mapped_files) :',
+            "            std::optional<qwen_app::PriorModelIntegrity>{};",
+        ])
+        out = _require_replace(out, old_receipt_block, new_receipt_block, "qwen4_standalone_receipt_loader")
+
+    for old_s, new_s, lbl in (
+        (
+            'report["app0_directory"] = model_directory_identity("/app0/qwen-runtime/model");',
+            'report["app0_directory"] = model_directory_identity("/app0/qwen4-runtime/model");',
+            "qwen4_app0_model_dir",
+        ),
+        (
+            'report["app0_receipt"] = model_file_identity("/app0/qwen-runtime/model/model-receipt.json",',
+            'report["app0_receipt"] = model_file_identity("/app0/qwen4-runtime/model/model-receipt.json",',
+            "qwen4_app0_model_receipt",
+        ),
+        (
+            'if(!allow_translation||!qwen_app::expert_q2_source_root(Expert_Q2_root))throw std::runtime_error("Q2 requires the existing exact title nullfs namespace");',
+            'if (Expert_Q2_root.empty()) throw std::runtime_error("Qwen4 model directory required");',
+            "qwen4_nullfs_translation_guard",
+        ),
+        (
+            "qwen_app::validate_precision_footprint(footprint,expected_mapped_files);",
+            'if (footprint.mapped_files != expected_mapped_files || !footprint.device_weights || !footprint.mapped_experts || !footprint.lazy_ple || !footprint.mapped_embeddings) throw std::runtime_error("Qwen4 model footprint differs from receipt");',
+            "qwen4_validate_footprint",
+        ),
+        (
+            'if(Expert_Q2_paths.size()!=76||Expert_Q2_paths.front()!=first_path)throw std::runtime_error("All ordered original logical splits are required");',
+            'if(Expert_Q2_paths.empty()||Expert_Q2_paths.size()>128||Expert_Q2_paths.size()!=receipt.at("files").size()||Expert_Q2_paths.front()!=first_path)throw std::runtime_error("All ordered Qwen4 logical GGUF splits are required");',
+            "qwen4_ordered_splits_guard",
+        ),
+    ):
+        if old_s in out:
+            out = _require_replace(out, old_s, new_s, lbl)
+
+    return out
+
+
 def rewrite_vfs_overlay(
     vfs_data: dict,
     app_include_dir: Path,
@@ -372,9 +590,15 @@ def rewrite_vfs_overlay(
             if isinstance(item, dict)
         }
         repo_priority_headers = {
+            "completed_expert_routes.h",
+            "decode_prefill_protection.h",
             "direct_gpu_bundle_io.h",
             "direct_gpu_bundle_io.inc",
+            "immutable_row_cache.h",
+            "moe_residency_codec.h",
+            "predictive_model_geometry.h",
             "resident_output_q8_cache_reset.h",
+            "resident_weight_retention.h",
             "scheduler_slot_maps.h",
             "uma_stream_read.h",
             "vk_prefill_pipeline.h",
@@ -3343,6 +3567,11 @@ def main() -> None:
         "qwen_api_optim.h",
         "llama_engine.h",
         "model_identity_namespace.h",
+        "completed_expert_routes.h",
+        "decode_prefill_protection.h",
+        "immutable_row_cache.h",
+        "predictive_model_geometry.h",
+        "resident_weight_retention.h",
         "scheduler_slot_maps.h",
         "uma_stream_read.h",
         "vk_prefill_pipeline.h",

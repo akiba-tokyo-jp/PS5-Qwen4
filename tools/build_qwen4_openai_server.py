@@ -1,0 +1,591 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Build standalone PS5-Qwen4 (Title PPSA99194, :8087, qwen4-35b-a3b) OpenAI HTTP/SSE server SELFs.
+
+Supports:
+  --profile profile_a_q4_0 : Primary production target (Q4_0 routed experts, 3,456 Direct-RAM slots, Top-8)
+  --profile profile_b_q2   : High-residency comparison arm (Gate/Up Q2_K + Down Q2_0, 6,144 slots, Top-8)
+  --profile all            : Build and sign both Profile A and Profile B SELFs in one pass
+
+Zero PS5 console network connections or deployments occur in this module.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT / "tools") not in sys.path:
+    sys.path.insert(0, str(ROOT / "tools"))
+
+import build_openai_api_server as base
+from driver_inputs import validate_driver
+from driver_table_storage import audit_linked_storage
+from native_driver import overlay_cold_tables_archive
+
+API_OVERLAY_HEADERS = (
+    "openai_server.h",
+    "qwen_api_optim.h",
+    "llama_engine.h",
+    "model_identity_namespace.h",
+    "completed_expert_routes.h",
+    "decode_prefill_protection.h",
+    "immutable_row_cache.h",
+    "predictive_model_geometry.h",
+    "resident_weight_retention.h",
+    "scheduler_slot_maps.h",
+    "uma_stream_read.h",
+    "vk_prefill_pipeline.h",
+    "direct_gpu_bundle_io.h",
+    "direct_gpu_bundle_io.inc",
+    "ple_precast_fusion.h",
+    "ple_precast_fusion.inc",
+    "moe_residency_codec.h",
+    "resident_output_q8_cache_reset.h",
+    "qwen_vk_fused_hooks.inc",
+)
+
+
+def validate_qwen4_repo_isolation_contracts() -> tuple[dict, dict, dict]:
+    """Verify committed PS5-Qwen4 config and dependency lock isolation before building."""
+    app_cfg = json.loads((ROOT / "config/app.json").read_text(encoding="utf-8"))
+    geom_cfg = json.loads((ROOT / "config/qwen4_geometry.json").read_text(encoding="utf-8"))
+    lock_cfg = json.loads((ROOT / "native/qwen4/dependencies.lock.json").read_text(encoding="utf-8"))
+    dev_cfg = json.loads((ROOT / "config/development.json").read_text(encoding="utf-8"))
+
+    if app_cfg.get("title_id") != base.QWEN4_TITLE_ID or app_cfg.get("title_id") == "PPSA99191":
+        raise ValueError(f"Expected isolated Title ID {base.QWEN4_TITLE_ID}, got {app_cfg.get('title_id')}")
+    if app_cfg.get("port") != base.QWEN4_DEFAULT_PORT or app_cfg.get("port") == 8086:
+        raise ValueError(f"Expected isolated port {base.QWEN4_DEFAULT_PORT}, got {app_cfg.get('port')}")
+    if app_cfg.get("model_id") != base.QWEN4_MODEL_ID:
+        raise ValueError(f"Expected model_id {base.QWEN4_MODEL_ID}, got {app_cfg.get('model_id')}")
+
+    layout = geom_cfg.get("ps5_cache_layout_targets", {})
+    if layout.get("moe_residency_magic") != "Q4MOER01" or layout.get("ssd_prefix_magic") != "Q4PXSSD1":
+        raise ValueError("Qwen4 cache magic headers must remain isolated (Q4MOER01 / Q4PXSSD1)")
+
+    for flag in (
+        "console_operations_enabled",
+        "deployment_enabled",
+        "console_validation_enabled",
+        "validation_deployment_enabled",
+    ):
+        if dev_cfg.get(flag) is not False:
+            raise ValueError(f"Committed config/development.json flag {flag} must remain False")
+
+    return app_cfg, geom_cfg, lock_cfg
+
+
+def build_qwen4_selfs(
+    *,
+    provenance_dir: Path,
+    workspace_dir: Path,
+    llama_src_dir: Path,
+    out_dir: Path,
+    profiles: list[str],
+    app_include_dir: Path | None = None,
+    cache_provenance_dir: Path | None = None,
+    graph_provenance_dir: Path | None = None,
+    driver_root: Path | None = None,
+    driver_manifest: Path | None = None,
+    driver_archive: Path | None = None,
+    owner_object: Path | None = None,
+    identities_object: Path | None = None,
+    arm_override: str | None = None,
+) -> list[dict]:
+    """Compile, link, audit 673 driver tables, and sign PS5-Qwen4 eboot.bin SELFs on the host."""
+    if not profiles:
+        raise ValueError("At least one Qwen4 profile must be requested")
+    for p in profiles:
+        if p not in base.QWEN4_PROFILES:
+            raise ValueError(f"Unknown Qwen4 profile: {p}")
+    if arm_override and len(profiles) != 1:
+        raise ValueError("--arm override requires a single --profile target")
+
+    app_cfg, geom_cfg, lock_cfg = validate_qwen4_repo_isolation_contracts()
+    locked_profile_cache_id = (
+        lock_cfg.get("ps5_vulkan_inference", {}).get("profile_cache_id") or base.QWEN4_DEFAULT_PROFILE_CACHE_ID
+    )
+    if locked_profile_cache_id == base.DEFAULT_PROFILE_CACHE_ID:
+        raise ValueError("PS5-Qwen4 profile_cache_id must not collide with PS5-Qwen-Flash-Next")
+
+    prov = provenance_dir.resolve()
+    workspace = workspace_dir.resolve()
+    llama_src = llama_src_dir.resolve()
+    out_dir = out_dir.resolve()
+    if ROOT in out_dir.parents or out_dir == ROOT:
+        raise ValueError("Build output directory must reside outside the Git repository")
+    app_inc = (app_include_dir or (ROOT / "native/app")).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    msys_bin = workspace / "toolchain/msys-clang64/clang64/bin"
+    shaderc_bin = workspace / "toolchain/shaderc-clang64/clang64/bin"
+    llvm_bin = workspace / "toolchain/llvm-mingw-20261006-ucrt-x86_64/bin"
+    env = os.environ.copy()
+    env["PATH"] = os.pathsep.join([str(msys_bin), str(shaderc_bin), str(llvm_bin), env.get("PATH", "")])
+
+    seb = json.loads((prov / "selected-entry-build.private.json").read_text(encoding="utf-8"))
+    reb = json.loads((prov / "current-native-rebuild.private.json").read_text(encoding="utf-8"))
+    ret = json.loads((prov / "retained-relink-inputs.private.json").read_text(encoding="utf-8"))
+    orig_link_rec = json.loads((prov / "native-link.receipt.private.json").read_text(encoding="utf-8"))
+
+    remap: dict[str, str] = {}
+    for item in ret:
+        if isinstance(item, dict) and "original_path" in item and "path" in item:
+            remap[item["original_path"]] = item["path"]
+            remap[item["original_path"].replace("\\", "/")] = item["path"]
+
+    api_overlay = out_dir / "api_headers"
+    if api_overlay.exists():
+        shutil.rmtree(api_overlay)
+    api_overlay.mkdir(parents=True, exist_ok=True)
+    for header_name in API_OVERLAY_HEADERS:
+        shutil.copy2(app_inc / header_name, api_overlay / header_name)
+
+    p1_dir = prov / "P1-entry-source-65235"
+    vfs_src = p1_dir / "selected-view.private.json"
+    vfs_out: Path | None = None
+    if vfs_src.is_file():
+        vfs_rewritten = base.rewrite_vfs_overlay(
+            json.loads(vfs_src.read_text(encoding="utf-8")),
+            app_inc,
+            p1_dir,
+        )
+        vfs_out = out_dir / "selected-view.overlay.json"
+        vfs_out.write_text(json.dumps(vfs_rewritten, indent=2) + "\n", encoding="utf-8")
+
+    nm_exe = llvm_bin / "llvm-nm.exe"
+
+    # 1. Shared Qwen4 route-capture object (auto-detects 40-layer / top-8 / 256-expert geometry).
+    capture_cpp = app_inc / "completed_expert_routes.cpp"
+    capture_obj = out_dir / "qwen4_api_capture.o"
+    cc_cap = base.build_route_capture_compile_command(seb["commands"][1], capture_cpp, capture_obj, app_inc, llama_src)
+    res_cap = subprocess.run(cc_cap, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=180)
+    if res_cap.returncode != 0:
+        raise RuntimeError(f"Route-capture compile failed ({res_cap.returncode}):\n{res_cap.stderr[-4000:]}")
+    orig_cap_path = Path(
+        next(v for k, v in remap.items() if "58b802f609c8221b-capture.o" in v or "58b802f609c8221b-capture.o" in k)
+    )
+    miss_cap = base._defined_external_symbols(nm_exe, orig_cap_path, env) - base._defined_external_symbols(
+        nm_exe, capture_obj, env
+    )
+    if miss_cap:
+        raise RuntimeError(f"Route-capture object missing required symbols: {sorted(miss_cap)}")
+
+    # 2. Shared Qwen4 40-layer model_graph.o (LLM_TYPE_35B_A3B, #34461 HC norm, 32-V-head Wave64 GDN, 3-way QKV join).
+    p1_model_dir = prov / "P1-model-source-65225"
+    p1_providers = json.loads(next(p1_model_dir.glob("canonical-P1-providers*.json")).read_text(encoding="utf-8"))
+    p1_post_trunk_src = next((p1_model_dir / "graph").glob("*-qwen4exp.post-trunk.cpp"))
+    p1_source_view_json = next((p1_model_dir / "graph").glob("source-view*.json"))
+    post_trunk_out = out_dir / "qwen4_api_qwen4exp.post-trunk.cpp"
+    post_trunk_out.write_text(
+        base.transform_model_graph_skip_zero_output_head(
+            base.transform_model_graph_wave64_gdn_fusion(
+                base.transform_model_graph_zero_copy_decode_views(
+                    base.transform_model_graph_qsa_and_decode_pairs(
+                        base.transform_model_graph_ple_fusion(
+                            base.transform_model_graph_qwen4_geometry_and_hc_norm(
+                                p1_post_trunk_src.read_text(encoding="utf-8")
+                            )
+                        )
+                    )
+                )
+            )
+        ),
+        encoding="utf-8",
+        newline="\n",
+    )
+    mg_vfs = base.rewrite_vfs_overlay(
+        json.loads(p1_source_view_json.read_text(encoding="utf-8")),
+        app_inc,
+        p1_model_dir / "graph",
+    )
+    for root_entry in mg_vfs.get("roots", []):
+        if "qwen4exp.post-trunk.cpp" in root_entry.get("name", ""):
+            root_entry["external-contents"] = post_trunk_out.resolve().as_posix()
+    mg_vfs_out = out_dir / "model-graph-source-view.overlay.json"
+    mg_vfs_out.write_text(json.dumps(mg_vfs, indent=2) + "\n", encoding="utf-8")
+    model_graph_obj = out_dir / "qwen4_api_model_graph.o"
+    cc_mg = base.build_model_graph_compile_command(
+        p1_providers["graph_command"], model_graph_obj, app_inc, api_overlay, mg_vfs_out
+    )
+    res_mg = subprocess.run(cc_mg, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=180)
+    if res_mg.returncode != 0:
+        raise RuntimeError(f"Model graph compile failed ({res_mg.returncode}):\n{res_mg.stderr[-4000:]}")
+    orig_mg_path = Path(
+        next(v for k, v in remap.items() if "P1-bd7f0537af692d66-model_graph.o" in v or "P1-bd7f0537af692d66-model_graph.o" in k)
+    )
+    miss_mg = base._defined_external_symbols(nm_exe, orig_mg_path, env) - base._defined_external_symbols(
+        nm_exe, model_graph_obj, env
+    )
+    if miss_mg:
+        raise RuntimeError(f"Model graph object missing required symbols: {sorted(miss_mg)}")
+
+    # 3. Shared PS5 gfx1013 Wave64 compute shaders (30 main + 5 fused GDN, all < 32 KiB SQC I-cache).
+    shader_loc_path = Path(
+        next(
+            item["path"]
+            for item in ret
+            if isinstance(item, dict) and Path(item.get("original_path", "")).name == "shader-locations.o"
+        )
+    )
+    ps5_shader_objs = base.build_ps5_compute_shader_objects(
+        workspace, llama_src, app_inc, shader_loc_path, out_dir, env
+    )
+    base.build_ps5_gdn_fused_spv_header(workspace, app_inc, out_dir, env)
+
+    # 4. Shared Vulkan buffers & UMA 64 MiB stream-read + 16,384 persistent VkDescriptorSet cache object.
+    vk_override = next(
+        x
+        for x in orig_link_rec["bounded_model_source_overrides"]["objects"]
+        if x.get("source") == "ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp"
+    )
+    vk_buf_base = base.reconstruct_completed_upload_vk_buffers_source(
+        llama_src,
+        ROOT / "patches/native-model-io/0003-ggml-vulkan-buffers.patch",
+        vk_override["actual_source"]["sha256"],
+    )
+    vk_buffers_cpp_out = out_dir / "qwen4_api_vulkan_buffers.private.cpp"
+    vk_buffers_cpp_out.write_text(
+        base.transform_vk_buffers_uma_stream_read(vk_buf_base),
+        encoding="utf-8",
+        newline="\n",
+    )
+    (out_dir / "ggml-vulkan-shaders.hpp").write_text("#pragma once\n", encoding="utf-8", newline="\n")
+    vk_buffers_obj = out_dir / "qwen4_api_vulkan_buffers.o"
+    cc_vk_buf = base.build_vk_buffers_compile_command(
+        vk_override["command"], vk_buffers_cpp_out, vk_buffers_obj, app_inc, api_overlay, out_dir
+    )
+    res_vk_buf = subprocess.run(
+        cc_vk_buf, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=180
+    )
+    if res_vk_buf.returncode != 0:
+        raise RuntimeError(f"Vulkan buffers compile failed ({res_vk_buf.returncode}):\n{res_vk_buf.stderr[-4000:]}")
+    orig_vk_buf_path = Path(
+        next(
+            v
+            for k, v in remap.items()
+            if "c740a85da42629f1-vulkan-completed-upload.o" in v or "c740a85da42629f1-vulkan-completed-upload.o" in k
+        )
+    )
+    miss_vk_buf = base._defined_external_symbols(nm_exe, orig_vk_buf_path, env) - base._defined_external_symbols(
+        nm_exe, vk_buffers_obj, env
+    )
+    if miss_vk_buf:
+        raise RuntimeError(f"Vulkan buffers object missing required symbols: {sorted(miss_vk_buf)}")
+
+    # 5. Shared 256-expert single-split 0-ULP decode router + in-place recurrent state llama-graph.o.
+    graph_prov = (
+        graph_provenance_dir.resolve()
+        if graph_provenance_dir
+        else (prov.parent.parent / "performance-20261102/G1-current-graph-64020").resolve()
+    )
+    graph_rec = json.loads((graph_prov / "result.private.json").read_text(encoding="utf-8"))
+    graph_src_bytes = (graph_prov / "graph.private.cpp").read_bytes()
+    graph_src_sha = hashlib.sha256(graph_src_bytes).hexdigest()
+    if graph_src_sha != graph_rec["source"]["sha256"]:
+        raise RuntimeError(
+            f"Retained llama-graph source SHA-256 mismatch: expected {graph_rec['source']['sha256']}, got {graph_src_sha}"
+        )
+    llama_graph_cpp_out = out_dir / "qwen4_api_llama_graph.private.cpp"
+    llama_graph_cpp_out.write_text(
+        base.transform_graph_inplace_recurrent_state_view(
+            base.transform_graph_single_split_decode_router(graph_src_bytes.decode("utf-8"))
+        ),
+        encoding="utf-8",
+        newline="\n",
+    )
+    llama_graph_obj = out_dir / "qwen4_api_graph.o"
+    cc_lg = base.build_llama_graph_compile_command(
+        graph_rec["command"], llama_graph_cpp_out, llama_graph_obj, app_inc, api_overlay
+    )
+    res_lg = subprocess.run(cc_lg, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=180)
+    if res_lg.returncode != 0:
+        raise RuntimeError(f"Llama graph compile failed ({res_lg.returncode}):\n{res_lg.stderr[-4000:]}")
+    orig_lg_path = Path(
+        next(v for k, v in remap.items() if "e8152b929e539b9c-graph.o" in v or "e8152b929e539b9c-graph.o" in k)
+    )
+    miss_lg = base._defined_external_symbols(nm_exe, orig_lg_path, env) - base._defined_external_symbols(
+        nm_exe, llama_graph_obj, env
+    )
+    if miss_lg:
+        raise RuntimeError(f"Llama graph object missing required symbols: {sorted(miss_lg)}")
+
+    # 6. Shared pinned PS5-Vulkan-Inference (9c4bcc0e..., cumulative-compute-gl2-cache-fastwait) driver overlay.
+    driver_archive_override: Path | None = None
+    changed_driver_members: list[str] = []
+    if (driver_root is None) != (driver_manifest is None):
+        raise ValueError("--driver-root and --driver-manifest must be supplied together")
+    if driver_archive is not None and driver_root is not None:
+        raise ValueError("--driver-archive cannot be combined with --driver-root/--driver-manifest")
+    if driver_archive is not None:
+        driver_archive_override = driver_archive.resolve()
+        if not driver_archive_override.is_file():
+            raise FileNotFoundError(f"Driver archive not found: {driver_archive_override}")
+    if driver_root is not None and driver_manifest is not None:
+        drv_root = driver_root.resolve()
+        selected_drv = validate_driver(drv_root, driver_manifest.resolve(), lock_cfg["ps5_vulkan_inference"])
+        orig_cold_tables = Path(
+            next(
+                v
+                for k, v in remap.items()
+                if "b427b2134d4e447a-libvulkan-cold-tables.a" in v or "b427b2134d4e447a-libvulkan-cold-tables.a" in k
+            )
+        )
+        platform_obj: Path | None = None
+        npr_path = prov / "native-platform.receipt.private.json"
+        mesa_src_dir = drv_root / "vendor/PS5_Mesa"
+        mesa_bld_dir = drv_root / "build/gpu_probe/radv-ps5-windows"
+        if npr_path.is_file() and mesa_src_dir.is_dir() and mesa_bld_dir.is_dir():
+            npr = json.loads(npr_path.read_text(encoding="utf-8"))
+            plat_cmd_raw = npr.get("compile_command") or npr.get("command")
+            if plat_cmd_raw:
+                platform_obj = out_dir / "radv_ps5_platform_native.o"
+                cc_plat = base.build_native_platform_compile_command(
+                    plat_cmd_raw,
+                    ROOT / "native/driver/radv_ps5_platform_native.c",
+                    platform_obj,
+                    ROOT / "native/driver",
+                    mesa_src_dir,
+                )
+                res_plat = subprocess.run(
+                    cc_plat,
+                    cwd=str(mesa_bld_dir),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    stdin=subprocess.DEVNULL,
+                    timeout=180,
+                )
+                if res_plat.returncode != 0:
+                    raise RuntimeError(
+                        f"Native platform compile failed ({res_plat.returncode}):\n{res_plat.stderr[-4000:]}"
+                    )
+        driver_archive_override, changed_driver_members = overlay_cold_tables_archive(
+            orig_cold_tables,
+            Path(selected_drv["archive_path"]),
+            selected_drv["changed_members"],
+            llvm_bin / "llvm-ar.exe",
+            out_dir,
+            native_platform_object=platform_obj,
+            env=env,
+        )
+
+    # 7. Prepare shared MoE cache base source + VFS overlay.
+    cache_prov = (
+        cache_provenance_dir.resolve()
+        if cache_provenance_dir
+        else (prov.parent.parent / "performance-20261102/selected-cache-original-overlay-object-65094").resolve()
+    )
+    cache_rec = json.loads((cache_prov / "result.private.json").read_text(encoding="utf-8"))
+    cache_vfs_rewritten = base.rewrite_vfs_overlay(
+        json.loads((cache_prov / "selected-view.private.json").read_text(encoding="utf-8")),
+        app_inc,
+        cache_prov,
+    )
+    cache_vfs_out = out_dir / "cache-selected-view.overlay.json"
+    cache_vfs_out.write_text(json.dumps(cache_vfs_rewritten, indent=2) + "\n", encoding="utf-8")
+    pre_slots_cache_cpp = base.transform_cache_wide_batch_and_hot_prewarm(
+        base.transform_cache_zero_submit_moe_sync(
+            base.transform_cache_direct_bundle_io(
+                base.transform_cache_all_hit_fastpath((cache_prov / "cache.private.cpp").read_text(encoding="utf-8"))
+            )
+        )
+    )
+    orig_cache_path = Path(
+        next(v for k, v in remap.items() if "9ff5e9628df23bea-cache.o" in v or "9ff5e9628df23bea-cache.o" in k)
+    )
+    orig_cache_syms = base._defined_external_symbols(nm_exe, orig_cache_path, env)
+
+    cand_cpp_text = (p1_dir / "candidate-entry.private.cpp").read_text(encoding="utf-8")
+    tail_inc_text = (ROOT / "native/app/qwen_api_tail.inc").read_text(encoding="utf-8")
+    objcopy = llvm_bin / "llvm-objcopy.exe"
+    native_tool = prov / "ps5-native-tool.exe"
+    stub_dir = prov / "import-stubs"
+
+    receipts: list[dict] = []
+    for idx, profile_name in enumerate(profiles):
+        prof = base.QWEN4_PROFILES[profile_name]
+        arm = arm_override or str(prof["arm"])
+        slot_cap = int(prof["max_active_slots"])
+        slot_stride = int(prof["slot_stride_bytes"])
+
+        entry_cpp = out_dir / f"qwen4_entry_{profile_name}.private.cpp"
+        entry_cpp.write_text(
+            base.transform_qwen4_candidate_entry(
+                cand_cpp_text,
+                tail_inc_text,
+                profile_name=profile_name,
+                arm_name=arm,
+                profile_cache_id=locked_profile_cache_id,
+            ),
+            encoding="utf-8",
+            newline="\n",
+        )
+        entry_obj = out_dir / f"qwen4_entry_{profile_name}.o"
+        cc_entry = base.build_compile_command(
+            seb["commands"][1], entry_cpp, entry_obj, app_inc, api_overlay, llama_src, vfs_out
+        )
+        res_entry = subprocess.run(
+            cc_entry, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=180
+        )
+        if res_entry.returncode != 0:
+            raise RuntimeError(
+                f"Entry compile failed for {profile_name} ({res_entry.returncode}):\n{res_entry.stderr[-4000:]}"
+            )
+
+        cache_cpp = out_dir / f"qwen4_cache_{profile_name}.private.cpp"
+        cache_cpp.write_text(
+            base.transform_cache_expanded_moe_slots(pre_slots_cache_cpp, max_active_slots=slot_cap),
+            encoding="utf-8",
+            newline="\n",
+        )
+        cache_obj = out_dir / f"qwen4_cache_{profile_name}.o"
+        cc_cache = base.build_cache_compile_command(
+            cache_rec["command"], cache_cpp, cache_obj, app_inc, api_overlay, cache_vfs_out
+        )
+        res_cache = subprocess.run(
+            cc_cache, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=180
+        )
+        if res_cache.returncode != 0:
+            raise RuntimeError(
+                f"MoE cache compile failed for {profile_name} ({res_cache.returncode}):\n{res_cache.stderr[-4000:]}"
+            )
+        miss_cache = orig_cache_syms - base._defined_external_symbols(nm_exe, cache_obj, env)
+        if miss_cache:
+            raise RuntimeError(f"MoE cache object missing required symbols ({profile_name}): {sorted(miss_cache)}")
+
+        pie_elf = out_dir / f"qwen4-native-{profile_name}.pie.elf"
+        ld = base.build_link_command(
+            reb["link_command"],
+            entry_obj,
+            pie_elf,
+            remap,
+            owner_obj=owner_object.resolve() if owner_object else None,
+            identities_obj=identities_object.resolve() if identities_object else None,
+            capture_obj=capture_obj,
+            cache_obj=cache_obj,
+            model_graph_obj=model_graph_obj,
+            driver_archive=driver_archive_override,
+            ps5_shader_objects=ps5_shader_objs,
+            vk_buffers_obj=vk_buffers_obj,
+            llama_graph_obj=llama_graph_obj,
+        )
+        res_ld = subprocess.run(ld, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=180)
+        if res_ld.returncode != 0:
+            raise RuntimeError(f"Link failed for {profile_name} ({res_ld.returncode}):\n{res_ld.stderr[-4000:]}")
+
+        drv_geom = audit_linked_storage(pie_elf, orig_link_rec["lossless_driver_tables"])
+        if not drv_geom.get("passed"):
+            raise RuntimeError(f"Driver table storage audit failed for {profile_name}: {drv_geom}")
+
+        app_elf = out_dir / f"application-{profile_name}.pie.elf"
+        eboot_elf = out_dir / f"eboot-{profile_name}.elf"
+        eboot_arm_bin = out_dir / f"eboot-{arm}.bin"
+        steps = [
+            ("strip", [str(objcopy), "--strip-debug", str(pie_elf), str(app_elf)]),
+            (
+                "convert",
+                [str(native_tool), "link", "--in", str(app_elf), "--out", str(eboot_elf)]
+                + [x for stub in base.IMPORT_STUBS for x in ("--stub", str(stub_dir / stub))],
+            ),
+            ("sign", [str(native_tool), "self", "--sign", "--in", str(eboot_elf), "--out", str(eboot_arm_bin)]),
+            ("inspect", [str(native_tool), "self", "--inspect", "--file", str(eboot_arm_bin)]),
+        ]
+        inspect_stdout = ""
+        for step_name, cmd in steps:
+            res = subprocess.run(cmd, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60)
+            if res.returncode != 0:
+                raise RuntimeError(
+                    f"SELF step {step_name} failed for {profile_name} ({res.returncode}):\n{res.stderr[-2000:]}"
+                )
+            if step_name == "inspect":
+                inspect_stdout = res.stdout.strip()
+
+        eboot_bytes = eboot_arm_bin.read_bytes()
+        sha256 = hashlib.sha256(eboot_bytes).hexdigest()
+        if idx == 0:
+            shutil.copy2(eboot_arm_bin, out_dir / "eboot.bin")
+
+        summary = {
+            "schema": "ps5-qwen4-openai-api-build-receipt-v1",
+            "title_id": app_cfg["title_id"],
+            "model_id": app_cfg["model_id"],
+            "port": app_cfg["port"],
+            "profile": profile_name,
+            "arm": arm,
+            "profile_cache_id": locked_profile_cache_id,
+            "max_active_moe_slots": slot_cap,
+            "expert_slot_stride_bytes": slot_stride,
+            "bundle_magic": prof["bundle_magic"],
+            "moe_residency_magic": "Q4MOER01",
+            "ssd_prefix_magic": "Q4PXSSD1",
+            "prefix_slot_large_floors_mib": [152, 112, 92, 80],
+            "pie_elf_bytes": pie_elf.stat().st_size,
+            "eboot_bytes": len(eboot_bytes),
+            "eboot_sha256": sha256,
+            "eboot_path": str(eboot_arm_bin),
+            "self_inspect_ok": bool(inspect_stdout),
+            "driver_tables": drv_geom["table_count"],
+            "driver_pool_sha256": drv_geom["actual_linked_pool_SHA256"],
+            "changed_driver_members": changed_driver_members,
+            "PS5_operations": 0,
+        }
+        (out_dir / f"receipt-{arm}.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+        receipts.append(summary)
+
+    return receipts
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--provenance", type=Path, required=True, help="Retained native build provenance directory")
+    parser.add_argument("--workspace", type=Path, required=True, help="PS5 toolchain workspace root")
+    parser.add_argument("--llama-src", type=Path, required=True, help="Pinned upstream llama.cpp directory")
+    parser.add_argument("--out", type=Path, required=True, help="Build output directory outside the Git repository")
+    parser.add_argument(
+        "--profile",
+        choices=("profile_a_q4_0", "profile_b_q2", "all"),
+        default="profile_a_q4_0",
+        help="Qwen4 precision/cache profile to build (default: profile_a_q4_0)",
+    )
+    parser.add_argument("--app-include", type=Path, default=ROOT / "native/app", help="native/app header directory")
+    parser.add_argument("--cache-provenance", type=Path, default=None, help="Optional cache provenance override")
+    parser.add_argument("--graph-provenance", type=Path, default=None, help="Optional llama-graph provenance override")
+    parser.add_argument("--driver-root", type=Path, default=None, help="Pinned PS5-Vulkan-Inference checkout root")
+    parser.add_argument("--driver-manifest", type=Path, default=None, help="Selected driver manifest.private.json")
+    parser.add_argument("--driver-archive", type=Path, default=None, help="Optional pre-overlaid driver archive")
+    parser.add_argument("--owner-object", type=Path, default=None, help="Optional override owner.o")
+    parser.add_argument("--identities-object", type=Path, default=None, help="Optional override identities.o")
+    parser.add_argument("--arm", default=None, help="Optional arm identifier override (single profile only)")
+    args = parser.parse_args()
+
+    profiles = ["profile_a_q4_0", "profile_b_q2"] if args.profile == "all" else [args.profile]
+    receipts = build_qwen4_selfs(
+        provenance_dir=args.provenance,
+        workspace_dir=args.workspace,
+        llama_src_dir=args.llama_src,
+        out_dir=args.out,
+        profiles=profiles,
+        app_include_dir=args.app_include,
+        cache_provenance_dir=args.cache_provenance,
+        graph_provenance_dir=args.graph_provenance,
+        driver_root=args.driver_root,
+        driver_manifest=args.driver_manifest,
+        driver_archive=args.driver_archive,
+        owner_object=args.owner_object,
+        identities_object=args.identities_object,
+        arm_override=args.arm,
+    )
+    for rec in receipts:
+        print(json.dumps(rec), flush=True)
+
+
+if __name__ == "__main__":
+    main()

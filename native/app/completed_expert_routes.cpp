@@ -249,6 +249,7 @@ extern "C" void __wrap_ggml_backend_synchronize(ggml_backend_t backend) {
         auto & row = observer->rows[observer->used];
         row.layer = std::uint8_t(observer->layer);
         row.tokens = std::uint8_t(observer->tokens);
+        row.experts = std::uint8_t(observer->active_top_k);
         const unsigned count = observer->active_top_k * observer->tokens;
         const int max_exp = static_cast<int>(observer->active_n_expert);
         for (unsigned i = 0; i < count; ++i) {

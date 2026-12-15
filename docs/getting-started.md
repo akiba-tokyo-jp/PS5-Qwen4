@@ -1,54 +1,87 @@
 # Getting started
 
-This repository is a research source release for `Qwen4-35B-A3B` on PS5. You
-can run offline policy, geometry, and Phase 1 conversion/packing contract tests
-on Windows with Python 3.11+ without contacting a PS5 or downloading full model
-weights.
+This repository is a research source release for `Qwen4-35B-A3B` (`PPSA99194`,
+port `8087`) on PlayStation 5. You can run all 8 offline policy, geometry,
+Wave64 shader, Direct-RAM cache, OpenAI HTTP/SSE server, and SELF builder test
+suites on Windows with Python 3.11+ without contacting a PS5 console.
 
-## 1. Run offline host checks
+## 1. Run all 8 offline host test suites
 
 ```powershell
-python -B -m unittest discover -s tests -p test_development_policy.py -v
-python -B -m unittest discover -s tests -p test_driver_inputs.py -v
-python -B -m unittest discover -s tests -p test_openai_api_server.py -v
-python -B -m unittest discover -s tests -p test_qwen4_contracts.py -v
-python -B -m unittest discover -s tests -p test_qwen4_phase1.py -v
+python -B -m unittest -v `
+  tests/test_development_policy.py `
+  tests/test_driver_inputs.py `
+  tests/test_qwen4_contracts.py `
+  tests/test_qwen4_phase1.py `
+  tests/test_qwen4_phase2_shaders.py `
+  tests/test_qwen4_phase3_cache.py `
+  tests/test_qwen4_phase4_self_and_server.py `
+  tests/test_openai_api_server.py
 ```
 
-## 2. Phase 1: Metadata inspection, layout audit, and conversion profiles
+## 2. Model inspection, conversion, and 40-part expert bundle packing
 
-Choose a spacious data directory outside Git (`$Qwen4Cache` below is a placeholder):
+Choose an external data directory outside Git (`$Qwen4Cache`, `$UpstreamLlama`,
+and `$Ps5Workspace` below are user-supplied paths outside the repository):
 
 ```powershell
-$Qwen4Cache = "D:/PS5-AI/qwen4-35b-a3b"
-$UpstreamLlama = "D:/PS5-AI/qwen-flash-next/upstream/llama.cpp-0a1ef309cdbb9f2024f58a38fb4c42352c5db569"
+$Qwen4Cache = "<path-to-qwen4-cache>"
+$UpstreamLlama = "<path-to-pinned-llama.cpp>"
 
-# 1. Inspect metadata, tokenizer-compat/, and all 33 safetensors shard headers (no full weight download)
+# 1. Inspect metadata, tokenizer-compat/, and all 33 safetensors shard headers
 python tools/qwen4.py prepare --cache $Qwen4Cache --jobs 4
 
-# 2. Zero-RAM GGUF tensor layout audit and Profile 0 / A / B memory pricing (range-reads 280 B of I64 PLE constants)
+# 2. Zero-RAM GGUF tensor layout audit and Profile 0 / A / B memory pricing
 python tools/convert_qwen4.py audit-plan --cache $Qwen4Cache --upstream $UpstreamLlama --fetch-i64-constants
 
-# 3. Build and self-test native C quantizers (Q4_0, Q8_0, Q2_K, Q2_0)
+# 3. Compile and self-test native C quantizers (Q4_0, Q8_0, Q2_K, Q2_0)
 python tools/convert_qwen4.py compile-encoders --out "$Qwen4Cache/host-encoders"
-```
 
-When you explicitly intend to download all 33 shards (`~113.65 GB`) and produce
-Profile 0 (`BF16` reference) and Profile A (`Q4_0` routed experts + `Q8_0`
-resident + `BF16` PLE/embeddings, unmodified `top-8`):
+# 4. Download all 33 shards (~113.65 GB; set HF_TOKEN for authenticated throughput)
+python tools/qwen4.py download --cache $Qwen4Cache --jobs 8
 
-```powershell
-python tools/qwen4.py download --cache $Qwen4Cache --jobs 4
+# 5. Convert Profile 0 (unquantized BF16 reference) and pack Profile A (Q4_0) / Profile B (Q2)
 python tools/convert_qwen4.py convert-bf16 --cache $Qwen4Cache --upstream $UpstreamLlama --out "$Qwen4Cache/converted-bf16"
+
 python tools/convert_qwen4.py pack-profile `
   --original-bf16 "$Qwen4Cache/converted-bf16" `
   --upstream $UpstreamLlama `
   --encoders-receipt "$Qwen4Cache/host-encoders/encoders-receipt.json" `
   --profile q4_0_q8_resident `
   --out "$Qwen4Cache/profile-a-q4-q8"
+
+python tools/convert_qwen4.py pack-profile `
+  --original-bf16 "$Qwen4Cache/converted-bf16" `
+  --upstream $UpstreamLlama `
+  --encoders-receipt "$Qwen4Cache/host-encoders/encoders-receipt.json" `
+  --profile q2_mixed_q8_resident `
+  --out "$Qwen4Cache/profile-b-q2-q8"
 ```
 
-## 3. Windows native cross-toolchain layout (shared with `PS5-Qwen-Flash-Next`)
+## 3. Build standalone signed PS5 `eboot.bin` SELFs (`PPSA99194`, `:8087`)
+
+```powershell
+$Ps5Workspace = "<path-to-ps5-toolchain-workspace>"
+$ProvenanceDir = "<path-to-retained-provenance>"
+$DriverRoot = "<path-to-PS5-Vulkan-Inference>"
+$DriverManifest = "<path-to-selected-driver-manifest.private.json>"
+
+python tools/build_qwen4_openai_server.py `
+  --provenance $ProvenanceDir `
+  --workspace $Ps5Workspace `
+  --llama-src $UpstreamLlama `
+  --driver-root $DriverRoot `
+  --driver-manifest $DriverManifest `
+  --profile all `
+  --out "$Qwen4Cache/build-selfs"
+```
+
+This produces signed `eboot.bin` SELFs and build receipts (`PS5_operations: 0`,
+673 lossless driver tables verified) for both Profile A (`3,456` slots,
+`qwen4_q4_0_q8_top8_ub256_wave64`) and Profile B (`6,144` slots,
+`qwen4_q2_q8_top8_ub256_wave64`).
+
+## 4. Windows native cross-toolchain layout
 
 | Input | Expected location under `$Ps5Workspace` |
 | --- | --- |

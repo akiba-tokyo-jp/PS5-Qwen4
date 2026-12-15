@@ -11,8 +11,8 @@ inline constexpr std::uint32_t expert_route_layers = 48;
 inline constexpr std::uint32_t qwen4_expert_route_layers = 40;
 inline constexpr std::uint32_t expert_route_capacity = 4608;
 struct CompletedExpertRoute {
-    std::uint8_t layer = 0, tokens = 0;
-    std::array<std::uint16_t, 40> ids{};
+    std::uint8_t layer = 0, tokens = 0, experts = 10;
+    std::array<std::uint16_t, 320> ids{};
 };
 class ExpertRouteCaptureError : public std::runtime_error {
 public:
