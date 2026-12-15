@@ -1232,7 +1232,7 @@ class OpenAiApiServerBuilderTests(unittest.TestCase):
 
     def test_ps5_compute_shader_cull_transform_and_provider_contracts(self) -> None:
         specs = builder.make_ps5_compute_shader_specs()
-        self.assertEqual(len(specs), 25)
+        self.assertEqual(len(specs), 30)
         names = [row[0] for row in specs]
         self.assertEqual(names[2], "matmul_id_quant_f32_f16acc")
         self.assertEqual(names[10], "mul_mat_vec_q8_0_f32_f32_subgroup_no_shmem")
@@ -1248,6 +1248,11 @@ class OpenAiApiServerBuilderTests(unittest.TestCase):
         self.assertEqual(names[22], "mul_mat_vec_id_q2_k_f32_f32_subgroup_no_shmem")
         self.assertEqual(names[23], "mul_mat_vec_f32_f32_f32_subgroup_no_shmem")
         self.assertEqual(names[24], "mul_mat_vec_f32_f32_f32_subgroup")
+        self.assertEqual(names[25], "mul_mat_vec_id_q4_0_f32_f32_subgroup_no_shmem")
+        self.assertEqual(names[26], "mul_mat_vec_id_q4_0_f32_f32_subgroup")
+        self.assertEqual(names[27], "mul_mat_vec_id_q8_0_f32_f32_subgroup")
+        self.assertEqual(names[28], "mul_mat_vec_id_q2_0_f32_f32_subgroup")
+        self.assertEqual(names[29], "mul_mat_vec_id_q2_k_f32_f32_subgroup")
         for comp_name in (
             "ps5_q8_0_vec.comp",
             "ps5_topk_moe_exact.comp",

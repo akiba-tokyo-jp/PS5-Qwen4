@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
-// PS5 gfx1013 Wave64 0-ULP Q4_0 vector-matrix compute shader (LM-head output.weight + 108 GDN matrices).
+// PS5 gfx1013 Wave64 0-ULP Q4_0 vector-matrix & MUL_MAT_ID routed-expert compute shader
+// (Qwen4-35B-A3B Profile A ncols=2048 & ncols=512 zero-divergence routed experts + resident Q4_0).
 #version 450
 #extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require

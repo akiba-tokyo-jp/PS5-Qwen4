@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // PS5 gfx1013 Wave64 0-ULP RMSNorm compute shader (rms_norm_f32 and rms_norm_mul_add_f32).
-// Specializes ncols <= 128 (2 barriers vs 11) and ncols == 2560 (exact 5-block unroll, 4 barriers,
-// VGPR reuse eliminating second VRAM pass, 24 KB SPIR-V fitting RDNA2 32 KB SQC I-cache).
+// Specializes ncols <= 256 (1-2 barriers on Wave64, VGPR reuse), ncols == 2048 (Qwen4-35B-A3B exact
+// 4-block unroll, 4 barriers, VGPR reuse), and ncols == 2560 (5-block unroll), <32 KB SQC I-cache.
 #version 450
 
 #extension GL_EXT_control_flow_attributes : enable
@@ -81,7 +81,7 @@ FLOAT_TYPE reduce_full_512_exact(FLOAT_TYPE sum, const uint tid) {
     }
 }
 
-void rms_norm_le128() {
+void rms_norm_le256() {
     const uint ncols     = p.ne00;
     const uint nrows     = gl_NumWorkGroups.x;
     const uint nchannels = p.ne02;
@@ -123,7 +123,7 @@ void rms_norm_le128() {
                     }
                     barrier();
                     sum = sumsh[0];
-                } else {
+                } else if (ncols <= 128u) {
                     if (tid >= 64u && tid < 128u) {
                         sumsh[tid] = sum;
                     }
@@ -141,12 +141,40 @@ void rms_norm_le128() {
                     }
                     barrier();
                     sum = sumsh[0];
+                } else {
+                    if (tid >= 64u && tid < 256u) {
+                        sumsh[tid] = sum;
+                    }
+                    barrier();
+                    if (tid < 64u) {
+                        const FLOAT_TYPE s0 = sum + ((tid + 128u < ncols) ? sumsh[tid + 128u] : FLOAT_TYPE(0.0f));
+                        const FLOAT_TYPE s1 = ((tid + 64u < ncols) ? sumsh[tid + 64u] : FLOAT_TYPE(0.0f))
+                                            + ((tid + 192u < ncols) ? sumsh[tid + 192u] : FLOAT_TYPE(0.0f));
+                        sum = s0 + s1;
+                        [[unroll]] for (uint s = 32u; s > 0u; s >>= 1u) {
+                            sum += subgroupShuffleXor(sum, s);
+                        }
+                        if (tid == 0u) {
+                            sumsh[0] = sum;
+                        }
+                    }
+                    barrier();
+                    sum = sumsh[0];
                 }
             } else {
-                if (tid < 128u) {
+                if (tid < 256u) {
                     sumsh[tid] = sum;
                 }
                 barrier();
+                if (ncols > 128u) {
+                    if (tid < 128u) {
+                        if (tid + 128u < ncols) {
+                            sum += sumsh[tid + 128u];
+                        }
+                        sumsh[tid] = sum;
+                    }
+                    barrier();
+                }
                 if (tid < 64u) {
                     if (tid + 64u < ncols) {
                         sum += sumsh[tid + 64u];
@@ -190,11 +218,11 @@ void rms_norm_le128() {
     }
 }
 
-void rms_norm_eq2560() {
-    const uint ncols     = 2560u;
+void rms_norm_eq2048_2560(const uint ncols) {
     const uint nrows     = gl_NumWorkGroups.x;
     const uint nchannels = p.ne02;
     const uint nsamples  = p.ne03;
+    const bool has_blk4  = (ncols == 2560u);
 
     const uint row = gl_WorkGroupID.x;
     const uint tid = gl_LocalInvocationID.x;
@@ -215,21 +243,28 @@ void rms_norm_eq2560() {
 
             FLOAT_TYPE x_reg[5];
             FLOAT_TYPE sum = FLOAT_TYPE(0.0f);
-            [[unroll]] for (uint idx = 0u; idx < 5u; ++idx) {
+            [[unroll]] for (uint idx = 0u; idx < 4u; ++idx) {
                 const uint col = tid + idx * BLOCK_SIZE;
                 const FLOAT_TYPE xi = FLOAT_TYPE(data_a[a_offset + col]);
                 x_reg[idx] = xi;
                 sum += xi * xi;
             }
+            x_reg[4] = FLOAT_TYPE(0.0f);
+            if (has_blk4) {
+                const uint col4 = tid + 4u * BLOCK_SIZE;
+                const FLOAT_TYPE xi4 = FLOAT_TYPE(data_a[a_offset + col4]);
+                x_reg[4] = xi4;
+                sum += xi4 * xi4;
+            }
 
             sum = reduce_full_512_exact(sum, tid);
 
-            const FLOAT_TYPE mean = sum / FLOAT_TYPE(2560u);
+            const FLOAT_TYPE mean = sum / FLOAT_TYPE(ncols);
             const FLOAT_TYPE scale = inversesqrt(mean + FLOAT_TYPE(p.param1));
 
             if (do_multiply) {
                 if (ncols > p.ne10) {
-                    [[unroll]] for (uint idx = 0u; idx < 5u; ++idx) {
+                    [[unroll]] for (uint idx = 0u; idx < 4u; ++idx) {
                         const uint col = tid + idx * BLOCK_SIZE;
                         FLOAT_TYPE value = scale * x_reg[idx] * FLOAT_TYPE(data_b[b_offset + fastmod(col, p.ne10)]);
 #if RMS_NORM_ADD_FUSION
@@ -240,8 +275,19 @@ void rms_norm_eq2560() {
 #endif
                         data_d[d_offset + col] = D_TYPE(value);
                     }
+                    if (has_blk4) {
+                        const uint col4 = tid + 4u * BLOCK_SIZE;
+                        FLOAT_TYPE value4 = scale * x_reg[4] * FLOAT_TYPE(data_b[b_offset + fastmod(col4, p.ne10)]);
+#if RMS_NORM_ADD_FUSION
+                        value4 += FLOAT_TYPE(data_c[d_offset + col4]);
+                        if (do_post_multiply) {
+                            value4 *= FLOAT_TYPE(data_e[0]);
+                        }
+#endif
+                        data_d[d_offset + col4] = D_TYPE(value4);
+                    }
                 } else {
-                    [[unroll]] for (uint idx = 0u; idx < 5u; ++idx) {
+                    [[unroll]] for (uint idx = 0u; idx < 4u; ++idx) {
                         const uint col = tid + idx * BLOCK_SIZE;
                         FLOAT_TYPE value = scale * x_reg[idx] * FLOAT_TYPE(data_b[b_offset + col]);
 #if RMS_NORM_ADD_FUSION
@@ -252,11 +298,26 @@ void rms_norm_eq2560() {
 #endif
                         data_d[d_offset + col] = D_TYPE(value);
                     }
+                    if (has_blk4) {
+                        const uint col4 = tid + 4u * BLOCK_SIZE;
+                        FLOAT_TYPE value4 = scale * x_reg[4] * FLOAT_TYPE(data_b[b_offset + col4]);
+#if RMS_NORM_ADD_FUSION
+                        value4 += FLOAT_TYPE(data_c[d_offset + col4]);
+                        if (do_post_multiply) {
+                            value4 *= FLOAT_TYPE(data_e[0]);
+                        }
+#endif
+                        data_d[d_offset + col4] = D_TYPE(value4);
+                    }
                 }
             } else {
-                [[unroll]] for (uint idx = 0u; idx < 5u; ++idx) {
+                [[unroll]] for (uint idx = 0u; idx < 4u; ++idx) {
                     const uint col = tid + idx * BLOCK_SIZE;
                     data_d[d_offset + col] = D_TYPE(scale * x_reg[idx]);
+                }
+                if (has_blk4) {
+                    const uint col4 = tid + 4u * BLOCK_SIZE;
+                    data_d[d_offset + col4] = D_TYPE(scale * x_reg[4]);
                 }
             }
         }
@@ -334,10 +395,10 @@ void rms_norm_generic(uint num_iters) {
 }
 
 void main() {
-    if (p.ne00 <= 128u) {
-        rms_norm_le128();
-    } else if (p.ne00 == 2560u) {
-        rms_norm_eq2560();
+    if (p.ne00 <= 256u) {
+        rms_norm_le256();
+    } else if (p.ne00 == 2048u || p.ne00 == 2560u) {
+        rms_norm_eq2048_2560(p.ne00);
     } else {
         rms_norm_generic((p.ne00 + BLOCK_SIZE - 1u) / BLOCK_SIZE);
     }

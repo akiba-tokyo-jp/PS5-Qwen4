@@ -1,0 +1,786 @@
+# SPDX-License-Identifier: MIT
+"""Phase 2 verification suite for PS5 gfx1013 Wave64 shaders and Qwen4-35B-A3B graph hooks."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+TOOLS = ROOT / "tools"
+if str(TOOLS) not in sys.path:
+    sys.path.insert(0, str(TOOLS))
+
+import build_openai_api_server as builder
+
+SQC_ICACHE_LIMIT_BYTES = 32768
+NL = "\n"
+
+
+def _load_local_host_paths() -> dict[str, str]:
+    cfg = ROOT / ".local/host-paths.private.json"
+    if cfg.is_file():
+        return json.loads(cfg.read_text(encoding="utf-8"))
+    return {}
+
+
+def _find_clangxx(host_paths: dict[str, str]) -> Path | None:
+    env_cc = os.environ.get("CXX")
+    if env_cc and Path(env_cc).is_file():
+        return Path(env_cc)
+    tc = host_paths.get("toolchain_dir")
+    if tc:
+        cand = Path(tc) / "llvm-mingw-20261006-ucrt-x86_64/bin/clang++.exe"
+        if cand.is_file():
+            return cand
+    found = shutil.which("clang++")
+    return Path(found) if found else None
+
+
+class Qwen4Phase2ShaderAndGraphTests(unittest.TestCase):
+    def test_qwen4_graph_transforms_router256_geometry40_and_3way_qkv(self) -> None:
+        # 1. Verify single-split 0-ULP router transform supports BOTH 256-expert Qwen4 and 512-expert Qwen3.8.
+        synth_graph = NL.join([
+            "// dedup helpers",
+            "void build_ffn(int n_expert, int n_tokens, int il) {",
+            "    if(n_expert==512&&n_tokens<=2&&qwen_app_route_is_decode()&&qwen_app::routing_policy(qwen_app_route_mode()).cache_rank){",
+            "        selection_probs=ggml_map_custom1(ctx0,selection_probs,qwen_app_route_rank,1,reinterpret_cast<void*>(std::uintptr_t(il)));",
+            '        cb(selection_probs,"qwen_cache_rank",il);',
+            "    }",
+            "        weights_sum = ggml_clamp(ctx0, weights_sum, 6.103515625e-5, INFINITY);",
+            "}",
+        ])
+        out_router = builder.transform_graph_single_split_decode_router(synth_graph)
+        self.assertIn("(n_expert==256||n_expert==512)&&n_tokens<=2&&qwen_app_route_is_decode()", out_router)
+        self.assertIn("qwen_unlatched_decode_exact_router ? 3.402823466e+38f : INFINITY", out_router)
+
+        # 2. Verify Qwen4 40-layer LLM_TYPE_35B_A3B, #34461 HC norm, and 32-V-head GDN L2 scheduling hint.
+        synth_pt = NL.join([
+            "void load_hparams() {",
+            "    switch (hparams.n_layer()) {",
+            "        case 48: type = LLM_TYPE_A3B; break;",
+            "        default: type = LLM_TYPE_UNKNOWN;",
+            "    }",
+            "}",
+            "void hc_mix() {",
+            "    ggml_tensor * xn = ggml_mul(ctx0, ggml_rms_norm(ctx0, x, hparams.f_norm_rms_eps), w_norm);",
+            "}",
+            "void gdn_linear() {",
+            "    if(n_seq_tokens==1&&n_seqs==1&&head_k_dim==128&&num_k_heads==16&&num_v_heads==48&&conv_kernel_size==4){",
+            "        ggml_build_forward_expand(gf,q_conv);",
+            "    }",
+            "}",
+        ])
+        out_geom = builder.transform_model_graph_qwen4_geometry_and_hc_norm(synth_pt)
+        self.assertIn("case 40: type = LLM_TYPE_35B_A3B; break;", out_geom)
+        self.assertIn('cb(norm, "norm", il);', out_geom)
+        self.assertIn("(num_v_heads==32||num_v_heads==48)", out_geom)
+        with self.assertRaises(ValueError):
+            builder.transform_model_graph_qwen4_geometry_and_hc_norm(synth_pt.replace("case 48:", "case 99:"))
+
+    def test_cpp20_zero_ulp_rms_norm_topk256_q4_0_matvec_id_and_3way_qkv(self) -> None:
+        host_paths = _load_local_host_paths()
+        clangxx = _find_clangxx(host_paths)
+        if clangxx is None:
+            self.skipTest("clang++ not found on host")
+
+        env = os.environ.copy()
+        env["PATH"] = str(clangxx.parent) + os.pathsep + env.get("PATH", "")
+
+        # Extract the exact C++ qwen_try_join_adjacent_2d_weights helper emitted by builder.
+        synth_pt = NL.join([
+            "#include <cinttypes>",
+            "void build_qkvz() {",
+            "    ggml_tensor * qkv_mixed = build_lora_mm(model.layers[il].wqkv, input, model.layers[il].wqkv_s);",
+            "    qkv_mixed = ggml_reshape_3d(ctx0, qkv_mixed, qkv_mixed->ne[0], n_seq_tokens, n_seqs);",
+            '    cb(qkv_mixed, "linear_attn_qkv_mixed", il);',
+            "",
+            "    ggml_tensor * z = build_lora_mm(model.layers[il].wqkv_gate, input, model.layers[il].wqkv_gate_s);",
+            "}",
+            "void build_linear() {",
+            "    ggml_tensor * beta = build_lora_mm(model.layers[il].ssm_beta, cur, model.layers[il].ssm_beta_s);",
+            "    beta = ggml_reshape_4d(ctx0, beta, 1, num_v_heads, n_seq_tokens, n_seqs);",
+            '    cb(beta, "beta", il);',
+            "",
+            "    beta = ggml_sigmoid(ctx0, beta);",
+            '    cb(beta, "beta_sigmoid", il);',
+            "",
+            "    ggml_tensor * alpha = build_lora_mm(model.layers[il].ssm_alpha, cur, model.layers[il].ssm_alpha_s);",
+            "}",
+            "void build_qsa() {",
+            "    ggml_tensor * k_raw = build_lora_mm(model.layers[il].index_k_proj, cur);",
+            "    ggml_tensor * q = build_lora_mm(model.layers[il].index_q_proj, cur);",
+            "    const int64_t n_kv = inp_kpool->n_kv;",
+            "",
+            "    ggml_tensor * mask_all = ggml_new_tensor_4d(ctx0, kq_mask->type, n_kv + n_sel, 1, 1, 1);",
+            "    mask_all = ggml_fill(ctx0, mask_all, -INFINITY);",
+            "    mask_all = ggml_repeat_4d(ctx0, mask_all, n_kv + n_sel, n_tokens, 1, 1);",
+            "    mask_all = ggml_reshape_3d(ctx0, mask_all, 1, n_kv + n_sel, n_tokens);",
+            "",
+            "    ggml_tensor * zeros = ggml_new_tensor_4d(ctx0, kq_mask->type, n_sel, 1, 1, 1);",
+            "    zeros = ggml_fill(ctx0, zeros, 0.0f);",
+            "    zeros = ggml_repeat_4d(ctx0, zeros, n_sel, n_tokens, 1, 1);",
+            "    zeros = ggml_reshape_3d(ctx0, zeros, 1, n_sel, n_tokens);",
+            "",
+            "    // live slots address disjoint cells, but padded pools and missing tail cells share the n_kv sentinel, and",
+            "    // top_k fills a short selection with invisible pools that can overlap the tail, so the scatter would write",
+            "    // some cells from several threads: map every dead slot to its own dump row, idx = dump + live*(idx - dump)",
+            "    // a picked pool is live when visible: a visible score is a rectified sum >= 0, an invisible one is -inf",
+            "    ggml_tensor * top_score = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, score, 1, n_pool, n_tokens), top_k); // [1, n_top_pool, n_tokens]",
+            "    ggml_tensor * live_pool = ggml_clamp(ctx0, ggml_scale_bias(ctx0, top_score, 1.0f, 1.0f), 0.0f, 1.0f);",
+            "    live_pool = ggml_reshape_2d(ctx0, ggml_repeat_4d(ctx0, live_pool, kpool, n_top_pool, n_tokens, 1), kpool*n_top_pool, n_tokens);",
+            "    // a tail cell is live unless it is the n_kv sentinel",
+            "    ggml_tensor * live_tail = ggml_cast(ctx0, inp_kpool->tail_idxs, GGML_TYPE_F32);",
+            "    live_tail = ggml_clamp(ctx0, ggml_scale_bias(ctx0, live_tail, -1.0f, (float) n_kv), 0.0f, 1.0f);",
+            "    ggml_tensor * live = ggml_concat(ctx0, live_pool, live_tail, 0); // [n_sel, n_tokens]",
+            "",
+            "    // dump rows n_kv + slot as a cumulative sum: the meta backend cannot split an arange, which has no source",
+            "    ggml_tensor * dump  = ggml_scale_bias(ctx0, ggml_cumsum(ctx0, ggml_fill(ctx0, live, 1.0f)), 1.0f, (float) (n_kv - 1));",
+            "    ggml_tensor * idx_f = ggml_cast(ctx0, sel_idx, GGML_TYPE_F32);",
+            "    idx_f   = ggml_add(ctx0, ggml_mul(ctx0, ggml_sub(ctx0, idx_f, dump), live), dump);",
+            "    sel_idx = ggml_cast(ctx0, idx_f, GGML_TYPE_I32);",
+            "",
+            "    ggml_tensor * sel = ggml_set_rows(ctx0, mask_all, zeros, ggml_reshape_3d(ctx0, sel_idx, n_sel, n_tokens, 1));",
+            "}",
+            "void build_attn() {",
+            "    ggml_tensor * Qcur_full = build_lora_mm(model.layers[il].wq, cur, model.layers[il].wq_s); // [ (n_embd_head * 2) * n_head, n_tokens ]",
+            "    ggml_tensor * Kcur = build_lora_mm(model.layers[il].wk, cur, model.layers[il].wk_s);",
+            "    ggml_tensor * Vcur = build_lora_mm(model.layers[il].wv, cur, model.layers[il].wv_s);",
+            "}",
+            "void build_ffn_layer() {",
+            "        ggml_tensor * ffn_shexp =",
+            "            build_ffn(cur,",
+            "                model.layers[il].ffn_up_shexp, NULL, model.layers[il].ffn_up_shexp_s,",
+            "                model.layers[il].ffn_gate_shexp, NULL, model.layers[il].ffn_gate_shexp_s,",
+            "                model.layers[il].ffn_down_shexp, NULL, model.layers[il].ffn_down_shexp_s,",
+            "                NULL,",
+            "                LLM_FFN_SILU, LLM_FFN_PAR, il);",
+            "}",
+            "ggml_tensor * llama_model_qwen4exp::graph::build_ple(",
+            "        llm_graph_input_rs * inp, ggml_tensor * emb, ggml_tensor * hidden, int il) {",
+            "    ggml_tensor * key   = build_lora_mm(model.layers[il].ple_key,   emb);",
+            "    ggml_tensor * value = build_lora_mm(model.layers[il].ple_value, emb);",
+            "        // column k of the [kern, hc_dim] kernel is one weight per channel",
+            "        ggml_tensor * wk = ggml_cont(ctx0,",
+            "                ggml_view_2d(ctx0, model.layers[il].ple_conv1d, 1, hc_dim,",
+            "                        model.layers[il].ple_conv1d->nb[1],",
+            "                        k * model.layers[il].ple_conv1d->nb[0]));",
+            "        // this kernel keeps the file type, so cast it before it multiplies an f32 activation",
+            "        wk = ggml_reshape_1d(ctx0, wk, hc_dim);",
+            "        if (wk->type != GGML_TYPE_F32) {",
+            "            wk = ggml_cast(ctx0, wk, GGML_TYPE_F32);",
+            "        }",
+            "}",
+        ])
+        out_pairs = builder.transform_model_graph_qsa_and_decode_pairs(
+            builder.transform_model_graph_ple_fusion(synth_pt)
+        )
+        self.assertIn("Kcur_prejoined ? Kcur_prejoined", out_pairs)
+        self.assertIn('"joined_qkv"', out_pairs)
+        helper_start = out_pairs.index("template <typename HdmdPtr>")
+        helper_end = out_pairs.index("\nvoid build_qkvz()")
+        helper_src = out_pairs[helper_start:helper_end]
+
+        cpp_src = r"""
+#include <algorithm>
+#include <array>
+#include <cassert>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <limits>
+#include <set>
+#include <vector>
+
+#define GGML_ASSERT(x) assert(x)
+enum ggml_type { GGML_TYPE_F32 = 0, GGML_TYPE_Q4_0 = 2, GGML_TYPE_Q8_0 = 8 };
+struct MockBuf { std::uint8_t * base; std::size_t size; };
+using ggml_backend_buffer_t = MockBuf *;
+struct ggml_tensor {
+    ggml_type type = GGML_TYPE_Q8_0;
+    std::int64_t ne[4]{32, 1, 1, 1};
+    bool contig = true;
+    ggml_backend_buffer_t buffer = nullptr;
+    void * data = nullptr;
+    std::uint32_t flags = 7u;
+    char name[64] = "w";
+};
+struct ggml_context {
+    std::vector<ggml_tensor *> created;
+    ~ggml_context() { for (auto * t : created) delete t; }
+};
+bool ggml_is_contiguous(const ggml_tensor * t) { return t->contig; }
+void * ggml_backend_buffer_get_base(ggml_backend_buffer_t b) { return b->base; }
+std::size_t ggml_backend_buffer_get_size(ggml_backend_buffer_t b) { return b->size; }
+std::size_t ggml_nbytes(const ggml_tensor * t) {
+    const std::size_t blk = (t->type == GGML_TYPE_Q4_0) ? 18u : 34u;
+    return (static_cast<std::size_t>(t->ne[0]) / 32u) * blk * static_cast<std::size_t>(t->ne[1]);
+}
+ggml_tensor * ggml_new_tensor_2d(ggml_context * c, ggml_type tp, std::int64_t n0, std::int64_t n1) {
+    auto * t = new ggml_tensor();
+    t->type = tp; t->ne[0] = n0; t->ne[1] = n1;
+    c->created.push_back(t);
+    return t;
+}
+void ggml_format_name(ggml_tensor * t, const char * fmt, const char * a, const char * b) {
+    std::snprintf(t->name, sizeof(t->name), fmt, a, b);
+}
+""" + helper_src + r"""
+struct MockHdmd { std::set<const ggml_tensor *> rot; };
+
+static std::uint32_t f2u(float v) {
+    std::uint32_t u = 0;
+    std::memcpy(&u, &v, sizeof(u));
+    return u;
+}
+
+static float fp16_to_fp32(std::uint16_t h) {
+    const std::uint32_t sign = static_cast<std::uint32_t>(h & 0x8000u) << 16;
+    const std::uint32_t exp  = (h >> 10) & 0x1Fu;
+    const std::uint32_t mant = h & 0x03FFu;
+    std::uint32_t out = 0;
+    if (exp == 0) {
+        if (mant == 0) out = sign;
+        else {
+            float f = std::ldexp(static_cast<float>(mant), -24);
+            return (h & 0x8000u) ? -f : f;
+        }
+    } else if (exp == 31) {
+        out = sign | 0x7F800000u | (mant << 13);
+    } else {
+        out = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+    float res = 0.0f;
+    std::memcpy(&res, &out, sizeof(res));
+    return res;
+}
+
+// 1. Reference reduce_full_512_exact (Wave64) vs rms_norm_le256 and rms_norm_eq2048_2560
+static float reduce_full_512_wave64(std::array<float, 512> sumsh) {
+    for (unsigned tid = 0; tid < 256; ++tid) sumsh[tid] += sumsh[tid + 256];
+    for (unsigned tid = 0; tid < 128; ++tid) sumsh[tid] += sumsh[tid + 128];
+    for (unsigned tid = 0; tid < 64; ++tid) sumsh[tid] += sumsh[tid + 64];
+    std::array<float, 64> sg{};
+    for (unsigned i = 0; i < 64; ++i) sg[i] = sumsh[i];
+    for (unsigned s = 32; s > 0; s >>= 1) {
+        std::array<float, 64> nxt{};
+        for (unsigned i = 0; i < 64; ++i) nxt[i] = sg[i] + sg[i ^ s];
+        sg = nxt;
+    }
+    return sg[0];
+}
+
+static bool verify_rms_norm_0ulp() {
+    for (unsigned ncols : {64u, 128u, 256u, 2048u, 2560u}) {
+        std::vector<float> x(ncols);
+        for (unsigned i = 0; i < ncols; ++i) {
+            x[i] = std::sin(static_cast<float>(i * 17 + 3) * 0.013f) * 2.75f;
+        }
+        // Generic reference 512-thread sum + reduce_full_512_wave64
+        std::array<float, 512> ref_partial{};
+        const unsigned num_iters = (ncols + 511u) / 512u;
+        for (unsigned tid = 0; tid < 512; ++tid) {
+            float s = 0.0f;
+            for (unsigned col = tid, idx = 0; idx < num_iters; col += 512u, ++idx) {
+                float xi = (col < ncols) ? x[col] : 0.0f;
+                s += xi * xi;
+            }
+            ref_partial[tid] = s;
+        }
+        const float ref_sum = reduce_full_512_wave64(ref_partial);
+
+        float fast_sum = 0.0f;
+        if (ncols <= 256u) {
+            std::array<float, 256> sh{};
+            for (unsigned tid = 0; tid < 256; ++tid) {
+                sh[tid] = (tid < ncols) ? (x[tid] * x[tid]) : 0.0f;
+            }
+            std::array<float, 64> sg{};
+            if (ncols <= 64u) {
+                for (unsigned tid = 0; tid < 64; ++tid) sg[tid] = sh[tid];
+            } else if (ncols <= 128u) {
+                for (unsigned tid = 0; tid < 64; ++tid) {
+                    sg[tid] = sh[tid] + ((tid + 64u < ncols) ? sh[tid + 64u] : 0.0f);
+                }
+            } else {
+                for (unsigned tid = 0; tid < 64; ++tid) {
+                    const float s0 = sh[tid] + ((tid + 128u < ncols) ? sh[tid + 128u] : 0.0f);
+                    const float s1 = ((tid + 64u < ncols) ? sh[tid + 64u] : 0.0f)
+                                   + ((tid + 192u < ncols) ? sh[tid + 192u] : 0.0f);
+                    sg[tid] = s0 + s1;
+                }
+            }
+            for (unsigned s = 32; s > 0; s >>= 1) {
+                std::array<float, 64> nxt{};
+                for (unsigned i = 0; i < 64; ++i) nxt[i] = sg[i] + sg[i ^ s];
+                sg = nxt;
+            }
+            fast_sum = sg[0];
+        } else {
+            std::array<float, 512> fast_partial{};
+            const bool has_blk4 = (ncols == 2560u);
+            for (unsigned tid = 0; tid < 512; ++tid) {
+                float s = 0.0f;
+                for (unsigned idx = 0; idx < 4; ++idx) {
+                    const float xi = x[tid + idx * 512u];
+                    s += xi * xi;
+                }
+                if (has_blk4) {
+                    const float xi4 = x[tid + 4u * 512u];
+                    s += xi4 * xi4;
+                }
+                fast_partial[tid] = s;
+            }
+            fast_sum = reduce_full_512_wave64(fast_partial);
+        }
+        if (f2u(ref_sum) != f2u(fast_sum)) return false;
+    }
+    return true;
+}
+
+// 2. 0-ULP Wave64 topk_moe_f32 parity for Qwen4-35B-A3B (n_experts=256, n_expert_used=8, WARP_SIZE=64)
+static bool verify_topk_moe_256_top8_0ulp() {
+    constexpr unsigned WARP_SIZE = 64;
+    constexpr unsigned N_EXP = 256;
+    constexpr unsigned K_USED = 8;
+    constexpr unsigned EPT = N_EXP / WARP_SIZE; // 4
+    constexpr float CLAMP_MIN = 6.103515625e-5f;
+    constexpr float CLAMP_MAX = 3.402823466e+38f;
+
+    for (unsigned trial = 0; trial < 32; ++trial) {
+        std::array<float, N_EXP> logits{};
+        for (unsigned e = 0; e < N_EXP; ++e) {
+            logits[e] = std::cos(static_cast<float>(trial * 257 + e * 19) * 0.07f) * 4.5f;
+        }
+        // Inject an exact tie on trial 0 to verify deterministic lowest-index tie-break.
+        if (trial == 0) {
+            logits[17] = 6.25f;
+            logits[145] = 6.25f;
+        }
+
+        // Unfused 6-op Wave64 reference: tree-shuffle max -> exp -> tree-shuffle sum -> rcp -> top-8 -> tree-shuffle sum -> clamp -> OpFDiv
+        std::array<float, WARP_SIZE> lane_max{};
+        lane_max.fill(-std::numeric_limits<float>::infinity());
+        for (unsigned lane = 0; lane < WARP_SIZE; ++lane) {
+            for (unsigned i = 0; i < EPT; ++i) {
+                lane_max[lane] = std::max(lane_max[lane], logits[lane + i * WARP_SIZE]);
+            }
+        }
+        for (unsigned s = WARP_SIZE / 2; s > 0; s >>= 1) {
+            auto prev = lane_max;
+            for (unsigned l = 0; l < WARP_SIZE; ++l) lane_max[l] = std::max(prev[l], prev[l ^ s]);
+        }
+        const float max_val = lane_max[0];
+
+        std::array<float, N_EXP> ref_probs{};
+        std::array<float, WARP_SIZE> lane_sum{};
+        for (unsigned lane = 0; lane < WARP_SIZE; ++lane) {
+            float s = 0.0f;
+            for (unsigned i = 0; i < EPT; ++i) {
+                const float v = std::exp(logits[lane + i * WARP_SIZE] - max_val);
+                ref_probs[lane + i * WARP_SIZE] = v;
+                s += v;
+            }
+            lane_sum[lane] = s;
+        }
+        for (unsigned s = WARP_SIZE / 2; s > 0; s >>= 1) {
+            auto prev = lane_sum;
+            for (unsigned l = 0; l < WARP_SIZE; ++l) lane_sum[l] = prev[l] + prev[l ^ s];
+        }
+        const float rcp_denom = 1.0f / lane_sum[0];
+        for (unsigned e = 0; e < N_EXP; ++e) ref_probs[e] *= rcp_denom;
+
+        // Reference argsort_top_k + get_rows + Wave64 tree sum_rows + clamp + div
+        std::array<bool, N_EXP> picked{};
+        std::array<unsigned, K_USED> ref_ids{};
+        std::array<float, K_USED> ref_w{};
+        for (unsigned k = 0; k < K_USED; ++k) {
+            float best_v = -std::numeric_limits<float>::infinity();
+            unsigned best_e = 0;
+            for (unsigned e = 0; e < N_EXP; ++e) {
+                if (!picked[e] && ref_probs[e] > best_v) {
+                    best_v = ref_probs[e];
+                    best_e = e;
+                }
+            }
+            picked[best_e] = true;
+            ref_ids[k] = best_e;
+            ref_w[k] = best_v;
+        }
+        std::array<float, WARP_SIZE> w_lane{};
+        for (unsigned l = 0; l < WARP_SIZE; ++l) w_lane[l] = (l < K_USED) ? ref_w[l] : 0.0f;
+        for (unsigned s = WARP_SIZE / 2; s > 0; s >>= 1) {
+            auto prev = w_lane;
+            for (unsigned l = 0; l < WARP_SIZE; ++l) w_lane[l] = prev[l] + prev[l ^ s];
+        }
+        float ref_wsum = std::min(CLAMP_MAX, std::max(CLAMP_MIN, w_lane[0]));
+        for (unsigned k = 0; k < K_USED; ++k) ref_w[k] = ref_w[k] / ref_wsum;
+
+        // Simulate ps5_topk_moe_exact.comp across 64 Wave64 lanes (n_experts_spec = 256, EPT = 4)
+        std::array<std::array<float, EPT>, WARP_SIZE> probs{};
+        std::array<std::array<float, EPT>, WARP_SIZE> sel_probs{};
+        for (unsigned l = 0; l < WARP_SIZE; ++l) {
+            for (unsigned i = 0; i < EPT; ++i) {
+                probs[l][i] = ref_probs[l + i * WARP_SIZE];
+                sel_probs[l][i] = probs[l][i];
+            }
+        }
+        std::array<float, WARP_SIZE> out_w0{};
+        std::array<unsigned, K_USED> sh_ids{};
+        for (unsigned k = 0; k < K_USED; ++k) {
+            std::array<float, WARP_SIZE> mv{}, mvs{};
+            std::array<unsigned, WARP_SIZE> me{};
+            for (unsigned l = 0; l < WARP_SIZE; ++l) {
+                mv[l] = probs[l][0];
+                mvs[l] = sel_probs[l][0];
+                me[l] = l;
+                for (unsigned i = 1; i < EPT; ++i) {
+                    const unsigned exp_id = l + i * WARP_SIZE;
+                    if (sel_probs[l][i] > mvs[l]) {
+                        mv[l] = probs[l][i];
+                        mvs[l] = sel_probs[l][i];
+                        me[l] = exp_id;
+                    }
+                }
+            }
+            for (unsigned mask = WARP_SIZE / 2; mask > 0; mask >>= 1) {
+                auto pmv = mv; auto pmvs = mvs; auto pme = me;
+                for (unsigned l = 0; l < WARP_SIZE; ++l) {
+                    const float v = pmv[l ^ mask];
+                    const float vs = pmvs[l ^ mask];
+                    const unsigned e = pme[l ^ mask];
+                    if (vs > mvs[l] || (vs == mvs[l] && e < me[l])) {
+                        mv[l] = v; mvs[l] = vs; me[l] = e;
+                    }
+                }
+            }
+            out_w0[k] = mv[k];
+            const unsigned win_e = me[0];
+            sel_probs[win_e & (WARP_SIZE - 1)][win_e / WARP_SIZE] = -std::numeric_limits<float>::infinity();
+            sh_ids[k] = win_e;
+        }
+        std::array<float, WARP_SIZE> lw = out_w0;
+        for (unsigned l = K_USED; l < WARP_SIZE; ++l) lw[l] = 0.0f;
+        for (unsigned s = WARP_SIZE / 2; s > 0; s >>= 1) {
+            auto prev = lw;
+            for (unsigned l = 0; l < WARP_SIZE; ++l) lw[l] = prev[l] + prev[l ^ s];
+        }
+        float exact_sum = lw[0] < CLAMP_MIN ? CLAMP_MIN : (lw[0] > CLAMP_MAX ? CLAMP_MAX : lw[0]);
+        for (unsigned k = 0; k < K_USED; ++k) {
+            const float shader_w = out_w0[k] / exact_sum;
+            if (sh_ids[k] != ref_ids[k]) return false;
+            if (f2u(shader_w) != f2u(ref_w[k])) return false;
+        }
+    }
+    return true;
+}
+
+// 3. Verify ps5_q4_0_vec.comp MUL_MAT_ID Wave64 iteration on Qwen4 ncols=2048 & ncols=512
+#pragma pack(push, 1)
+struct BlockQ4_0 {
+    std::uint16_t d;
+    std::uint16_t qs[8];
+};
+#pragma pack(pop)
+static_assert(sizeof(BlockQ4_0) == 18, "BlockQ4_0 must be 18 bytes");
+
+static bool verify_q4_0_mul_mat_id_wave64() {
+    for (unsigned ncols : {512u, 2048u}) {
+        const unsigned n_blocks = ncols / 32u;
+        constexpr unsigned N_EXP_TEST = 4;
+        constexpr unsigned N_ROWS = 4;
+        std::vector<BlockQ4_0> a(N_EXP_TEST * N_ROWS * n_blocks);
+        for (std::size_t idx = 0; idx < a.size(); ++idx) {
+            a[idx].d = 0x3800u; // 0.5f in FP16
+            for (unsigned q = 0; q < 8; ++q) {
+                const std::uint8_t lo = static_cast<std::uint8_t>((idx * 7 + q * 3) & 0xFu);
+                const std::uint8_t hi = static_cast<std::uint8_t>((idx * 11 + q * 5 + 1) & 0xFu);
+                a[idx].qs[q] = static_cast<std::uint16_t>(lo | ((idx + q) % 15 << 4) | (hi << 8) | (((idx * 3 + q) & 0xFu) << 12));
+            }
+        }
+        std::vector<float> b(ncols);
+        for (unsigned c = 0; c < ncols; ++c) b[c] = std::sin(static_cast<float>(c + 1) * 0.05f);
+
+        const std::array<unsigned, 2> ids{3u, 1u};
+        for (unsigned e_slot = 0; e_slot < ids.size(); ++e_slot) {
+            const unsigned exp_id = ids[e_slot];
+            const unsigned a_offset = exp_id * N_ROWS * n_blocks;
+            for (unsigned row = 0; row < N_ROWS; ++row) {
+                // Scalar Q4_0 reference (split low/high nibbles at +0 and +16)
+                double ref = 0.0;
+                for (unsigned blk = 0; blk < n_blocks; ++blk) {
+                    const auto & ab = a[a_offset + row * n_blocks + blk];
+                    const float d = fp16_to_fp32(ab.d);
+                    const std::uint8_t * bytes = reinterpret_cast<const std::uint8_t *>(ab.qs);
+                    float bsum = 0.0f;
+                    for (unsigned j = 0; j < 16; ++j) {
+                        const float q_lo = static_cast<float>(bytes[j] & 0xFu) - 8.0f;
+                        const float q_hi = static_cast<float>(bytes[j] >> 4u) - 8.0f;
+                        bsum += b[blk * 32u + j] * q_lo + b[blk * 32u + 16u + j] * q_hi;
+                    }
+                    ref += static_cast<double>(bsum * d);
+                }
+
+                // Wave64 ps5_q4_0_vec.comp simulation (BLOCK_SIZE=64, K_PER_ITER=8 -> stride_col=512)
+                constexpr unsigned BLOCK_SIZE = 64u;
+                constexpr unsigned K_PER_ITER = 8u;
+                const unsigned stride_col = K_PER_ITER * BLOCK_SIZE;
+                const unsigned full_iters = ncols / stride_col;
+                const unsigned tail_check = full_iters * stride_col;
+                if (tail_check != ncols) return false; // Qwen4 ncols=512 & 2048 must have ZERO tail divergence!
+
+                float wave_sum = 0.0f;
+                for (unsigned tid = 0; tid < BLOCK_SIZE; ++tid) {
+                    float lane_acc = 0.0f;
+                    for (unsigned step = 0; step < full_iters; ++step) {
+                        const unsigned col = step * stride_col + K_PER_ITER * tid;
+                        const unsigned iqs = (col & 31u) >> 1u;
+                        const unsigned iqs_u16 = iqs >> 1u;
+                        const unsigned iybs = col & ~31u;
+                        const unsigned b_blk = col >> 5u;
+                        const auto & ab = a[a_offset + row * n_blocks + b_blk];
+                        const std::uint32_t vui0 = ab.qs[iqs_u16];
+                        const std::uint32_t vui1 = ab.qs[iqs_u16 + 1u];
+                        const float d = fp16_to_fp32(ab.d);
+                        const float bv0[4] = {b[iybs + iqs + 0], b[iybs + iqs + 16], b[iybs + iqs + 1], b[iybs + iqs + 17]};
+                        const float bv1[4] = {b[iybs + iqs + 2], b[iybs + iqs + 18], b[iybs + iqs + 3], b[iybs + iqs + 19]};
+                        const float v0[4] = {
+                            float(vui0 & 0xFu) - 8.0f, float((vui0 >> 4u) & 0xFu) - 8.0f,
+                            float((vui0 >> 8u) & 0xFu) - 8.0f, float(vui0 >> 12u) - 8.0f
+                        };
+                        const float v1[4] = {
+                            float(vui1 & 0xFu) - 8.0f, float((vui1 >> 4u) & 0xFu) - 8.0f,
+                            float((vui1 >> 8u) & 0xFu) - 8.0f, float(vui1 >> 12u) - 8.0f
+                        };
+                        float rowtmp = (bv0[0]*v0[0] + bv0[1]*v0[1] + bv0[2]*v0[2] + bv0[3]*v0[3]);
+                        rowtmp += (bv1[0]*v1[0] + bv1[1]*v1[1] + bv1[2]*v1[2] + bv1[3]*v1[3]);
+                        lane_acc += rowtmp * d;
+                    }
+                    wave_sum += lane_acc;
+                }
+                if (std::fabs(static_cast<double>(wave_sum) - ref) > 1e-4) return false;
+            }
+        }
+    }
+    return true;
+}
+
+// 4. Verify 3-way QSA wq + wk + wv join on Qwen4-35B-A3B Q8_0 dimensions (2048 -> 8192 + 512 + 512 = 9216)
+static bool verify_3way_qsa_qkv_join() {
+    ggml_context ctx;
+    MockHdmd * no_hdmd = nullptr;
+    const std::size_t q_bytes = (2048u / 32u) * 34u * 8192u;
+    const std::size_t k_bytes = (2048u / 32u) * 34u * 512u;
+    const std::size_t v_bytes = (2048u / 32u) * 34u * 512u;
+    std::vector<std::uint8_t> arena(q_bytes + k_bytes + v_bytes + 256u, 0);
+    MockBuf buf{arena.data(), arena.size()};
+
+    ggml_tensor wq{}, wk{}, wv{};
+    wq.type = GGML_TYPE_Q8_0; wq.ne[0] = 2048; wq.ne[1] = 8192; wq.buffer = &buf; wq.data = arena.data() + 64;
+    wk.type = GGML_TYPE_Q8_0; wk.ne[0] = 2048; wk.ne[1] = 512;  wk.buffer = &buf; wk.data = arena.data() + 64 + q_bytes;
+    wv.type = GGML_TYPE_Q8_0; wv.ne[0] = 2048; wv.ne[1] = 512;  wv.buffer = &buf; wv.data = arena.data() + 64 + q_bytes + k_bytes;
+
+    ggml_tensor * jw_qk = qwen_try_join_adjacent_2d_weights(&ctx, &wq, &wk, true, no_hdmd, "joined_wk");
+    if (!jw_qk || jw_qk->ne[0] != 2048 || jw_qk->ne[1] != 8704) return false;
+    ggml_tensor * jw_qkv = qwen_try_join_adjacent_2d_weights(&ctx, jw_qk, &wv, true, no_hdmd, "joined_qkv");
+    if (!jw_qkv || jw_qkv->ne[0] != 2048 || jw_qkv->ne[1] != 9216 || jw_qkv->data != wq.data) return false;
+    return true;
+}
+
+int main() {
+    if (!verify_rms_norm_0ulp()) return 1;
+    if (!verify_topk_moe_256_top8_0ulp()) return 2;
+    if (!verify_q4_0_mul_mat_id_wave64()) return 3;
+    if (!verify_3way_qsa_qkv_join()) return 4;
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            src_file = tmp_path / "phase2_parity.cpp"
+            exe_file = tmp_path / "phase2_parity.exe"
+            src_file.write_text(cpp_src, encoding="utf-8", newline="\n")
+            cc_res = subprocess.run(
+                [str(clangxx), "-std=c++20", "-O2", str(src_file), "-o", str(exe_file)],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(cc_res.returncode, 0, cc_res.stderr)
+            run_res = subprocess.run([str(exe_file)], env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(run_res.returncode, 0, f"parity rc={run_res.returncode} stderr={run_res.stderr}")
+
+    def test_all_35_wave64_spirv_shaders_and_ps5_elf_graph_objects(self) -> None:
+        host_paths = _load_local_host_paths()
+        ws_str = host_paths.get("ps5_workspace")
+        fn_cache_str = host_paths.get("flash_next_cache_dir")
+        if not ws_str or not fn_cache_str:
+            self.skipTest("Local PS5 toolchain / provenance paths not configured")
+
+        ws = Path(ws_str)
+        fn_cache = Path(fn_cache_str)
+        llama_src = fn_cache / "upstream/llama.cpp-0a1ef309cdbb9f2024f58a38fb4c42352c5db569"
+        prov = fn_cache / "current/provenance"
+        graph_prov = fn_cache / "performance-20261102/G1-current-graph-64020"
+        if not (ws.is_dir() and llama_src.is_dir() and prov.is_dir() and graph_prov.is_dir()):
+            self.skipTest("Required toolchain or provenance directories not present")
+
+        msys_bin = ws / "toolchain/msys-clang64/clang64/bin"
+        shaderc_bin = ws / "toolchain/shaderc-clang64/clang64/bin"
+        llvm_bin = ws / "toolchain/llvm-mingw-20261006-ucrt-x86_64/bin"
+        env = os.environ.copy()
+        env["PATH"] = os.pathsep.join([str(msys_bin), str(shaderc_bin), str(llvm_bin), env.get("PATH", "")])
+
+        ret = json.loads((prov / "retained-relink-inputs.private.json").read_text(encoding="utf-8"))
+        remap: dict[str, str] = {}
+        for item in ret:
+            if isinstance(item, dict) and "original_path" in item and "path" in item:
+                remap[item["original_path"]] = item["path"]
+                remap[item["original_path"].replace("\\", "/")] = item["path"]
+
+        shader_loc_path = Path(
+            next(
+                item["path"]
+                for item in ret
+                if isinstance(item, dict) and Path(item.get("original_path", "")).name == "shader-locations.o"
+            )
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            app_inc = ROOT / "native/app"
+
+            # 1. Compile & spirv-val all 30 compute shader provider specs + PS5 ELF provider objects.
+            prov_obj, assets_obj = builder.build_ps5_compute_shader_objects(
+                ws, llama_src, app_inc, shader_loc_path, out_dir, env
+            )
+            self.assertTrue(prov_obj.is_file() and prov_obj.stat().st_size > 0)
+            self.assertTrue(assets_obj.is_file() and assets_obj.stat().st_size > 0)
+
+            spv_files = sorted((out_dir / "ps5_shaders").glob("*.spv"))
+            self.assertEqual(len(spv_files), 30)
+
+            # Audit every custom Wave64 shader against RDNA 2 32 KiB SQC I-cache budget (< 32,768 bytes).
+            specs_by_name = {name: src for name, src, _d, _v in builder.make_ps5_compute_shader_specs()}
+            for spv_path in spv_files:
+                src_comp = specs_by_name[spv_path.stem]
+                if src_comp.startswith("ps5_"):
+                    self.assertLess(
+                        spv_path.stat().st_size,
+                        SQC_ICACHE_LIMIT_BYTES,
+                        f"{spv_path.name} ({spv_path.stat().st_size} B) exceeds 32 KiB RDNA 2 SQC I-cache",
+                    )
+
+            # 2. Compile & spirv-val all 5 fused Wave64 GDN pipelines and verify < 32 KiB each.
+            gdn_hdr = builder.build_ps5_gdn_fused_spv_header(ws, app_inc, out_dir, env)
+            self.assertTrue(gdn_hdr.is_file())
+            gdn_spvs = sorted((out_dir / "ps5_gdn_shaders").glob("*.spv"))
+            self.assertEqual(len(gdn_spvs), 5)
+            for gspv in gdn_spvs:
+                self.assertLess(gspv.stat().st_size, SQC_ICACHE_LIMIT_BYTES, gspv.name)
+
+            # 3. Compile transformed Qwen4 40-layer model_graph.o and 256-expert llama-graph.o for x86_64-sie-ps5
+            # and verify external ELF symbol parity via llvm-nm.exe.
+            api_overlay = out_dir / "api_headers"
+            api_overlay.mkdir(parents=True, exist_ok=True)
+            for header_name in (
+                "openai_server.h",
+                "qwen_api_optim.h",
+                "llama_engine.h",
+                "model_identity_namespace.h",
+                "scheduler_slot_maps.h",
+                "uma_stream_read.h",
+                "vk_prefill_pipeline.h",
+                "direct_gpu_bundle_io.h",
+                "direct_gpu_bundle_io.inc",
+                "ple_precast_fusion.h",
+                "ple_precast_fusion.inc",
+                "moe_residency_codec.h",
+                "resident_output_q8_cache_reset.h",
+                "qwen_vk_fused_hooks.inc",
+            ):
+                shutil.copy2(app_inc / header_name, api_overlay / header_name)
+
+            nm_exe = llvm_bin / "llvm-nm.exe"
+            p1_model_dir = prov / "P1-model-source-65225"
+            p1_providers = json.loads(next(p1_model_dir.glob("canonical-P1-providers*.json")).read_text(encoding="utf-8"))
+            p1_post_trunk_src = next((p1_model_dir / "graph").glob("*-qwen4exp.post-trunk.cpp"))
+            p1_source_view_json = next((p1_model_dir / "graph").glob("source-view*.json"))
+
+            post_trunk_out = out_dir / "qwen4_qwen4exp.post-trunk.cpp"
+            transformed_pt = builder.transform_model_graph_skip_zero_output_head(
+                builder.transform_model_graph_wave64_gdn_fusion(
+                    builder.transform_model_graph_zero_copy_decode_views(
+                        builder.transform_model_graph_qsa_and_decode_pairs(
+                            builder.transform_model_graph_ple_fusion(
+                                builder.transform_model_graph_qwen4_geometry_and_hc_norm(
+                                    p1_post_trunk_src.read_text(encoding="utf-8")
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+            post_trunk_out.write_text(transformed_pt, encoding="utf-8", newline="\n")
+            mg_vfs = builder.rewrite_vfs_overlay(
+                json.loads(p1_source_view_json.read_text(encoding="utf-8")),
+                app_inc,
+                p1_model_dir / "graph",
+            )
+            for root_entry in mg_vfs.get("roots", []):
+                if "qwen4exp.post-trunk.cpp" in root_entry.get("name", ""):
+                    root_entry["external-contents"] = post_trunk_out.resolve().as_posix()
+            mg_vfs_out = out_dir / "model-graph-source-view.overlay.json"
+            mg_vfs_out.write_text(json.dumps(mg_vfs, indent=2) + "\n", encoding="utf-8")
+
+            model_graph_obj = out_dir / "qwen4_model_graph.o"
+            cc_mg = builder.build_model_graph_compile_command(
+                p1_providers["graph_command"], model_graph_obj, app_inc, api_overlay, mg_vfs_out
+            )
+            res_mg = subprocess.run(cc_mg, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=180)
+            self.assertEqual(res_mg.returncode, 0, res_mg.stderr[-3000:])
+            orig_mg_path = Path(
+                next(v for k, v in remap.items() if "P1-bd7f0537af692d66-model_graph.o" in v or "P1-bd7f0537af692d66-model_graph.o" in k)
+            )
+            miss_mg = builder._defined_external_symbols(nm_exe, orig_mg_path, env) - builder._defined_external_symbols(
+                nm_exe, model_graph_obj, env
+            )
+            self.assertEqual(miss_mg, set(), f"Missing model_graph symbols: {sorted(miss_mg)}")
+
+            graph_rec = json.loads((graph_prov / "result.private.json").read_text(encoding="utf-8"))
+            graph_src_bytes = (graph_prov / "graph.private.cpp").read_bytes()
+            self.assertEqual(hashlib.sha256(graph_src_bytes).hexdigest(), graph_rec["source"]["sha256"])
+            llama_graph_cpp_out = out_dir / "qwen4_llama_graph.private.cpp"
+            llama_graph_cpp_out.write_text(
+                builder.transform_graph_inplace_recurrent_state_view(
+                    builder.transform_graph_single_split_decode_router(graph_src_bytes.decode("utf-8"))
+                ),
+                encoding="utf-8",
+                newline="\n",
+            )
+            llama_graph_obj = out_dir / "qwen4_graph.o"
+            cc_lg = builder.build_llama_graph_compile_command(
+                graph_rec["command"], llama_graph_cpp_out, llama_graph_obj, app_inc, api_overlay
+            )
+            res_lg = subprocess.run(cc_lg, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=180)
+            self.assertEqual(res_lg.returncode, 0, res_lg.stderr[-3000:])
+            orig_lg_path = Path(
+                next(v for k, v in remap.items() if "e8152b929e539b9c-graph.o" in v or "e8152b929e539b9c-graph.o" in k)
+            )
+            miss_lg = builder._defined_external_symbols(nm_exe, orig_lg_path, env) - builder._defined_external_symbols(
+                nm_exe, llama_graph_obj, env
+            )
+            self.assertEqual(miss_lg, set(), f"Missing llama_graph symbols: {sorted(miss_lg)}")
+
+
+if __name__ == "__main__":
+    unittest.main()

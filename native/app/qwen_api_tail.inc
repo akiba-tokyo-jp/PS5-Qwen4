@@ -169,9 +169,9 @@
                 };
             }
             {
-                std::uint64_t ps5_sh[25]{};
+                std::uint64_t ps5_sh[30]{};
                 if (qwen_ps5_shader_counts) {
-                    qwen_ps5_shader_counts(ps5_sh, 25);
+                    qwen_ps5_shader_counts(ps5_sh, 30);
                 }
                 std::uint64_t ps5_sh_total = 0;
                 for (auto v : ps5_sh) ps5_sh_total += v;
@@ -190,6 +190,11 @@
                     {"mul_mat_vec_id_q2_k_f32_f32_subgroup_no_shmem", ps5_sh[22]},
                     {"mul_mat_vec_f32_f32_f32_subgroup_no_shmem", ps5_sh[23]},
                     {"mul_mat_vec_f32_f32_f32_subgroup", ps5_sh[24]},
+                    {"mul_mat_vec_id_q4_0_f32_f32_subgroup_no_shmem", ps5_sh[25]},
+                    {"mul_mat_vec_id_q4_0_f32_f32_subgroup", ps5_sh[26]},
+                    {"mul_mat_vec_id_q8_0_f32_f32_subgroup", ps5_sh[27]},
+                    {"mul_mat_vec_id_q2_0_f32_f32_subgroup", ps5_sh[28]},
+                    {"mul_mat_vec_id_q2_k_f32_f32_subgroup", ps5_sh[29]},
                     {"total_preparations", ps5_sh_total}
                 };
             }
