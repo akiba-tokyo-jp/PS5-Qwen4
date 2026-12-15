@@ -12,7 +12,12 @@ import urllib.request
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
-LOCK = json.loads((ROOT / "native/qwen_flash_next/dependencies.lock.json").read_text())["llama_cpp"]
+DEFAULT_LOCK_PATH = (
+    ROOT / "native/qwen4/dependencies.lock.json"
+    if (ROOT / "native/qwen4/dependencies.lock.json").is_file()
+    else ROOT / "native/qwen_flash_next/dependencies.lock.json"
+)
+LOCK = json.loads(DEFAULT_LOCK_PATH.read_text(encoding="utf-8"))["llama_cpp"]
 
 
 def digest(path):

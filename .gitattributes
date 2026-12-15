@@ -154,3 +154,9 @@ docs/strata-followup-results-20261031.md text eol=lf
 tools/strata_followup_production.py text eol=lf
 tools/finalize_strata_followup.py text eol=lf
 config/production-installation-limit-winners-20261031.json text eol=lf
+
+# PS5-Qwen4 Phase 1+ additions
+native/qwen4/* text eol=lf
+tools/qwen4.py text eol=lf
+tools/convert_qwen4.py text eol=lf
+tests/test_qwen4_*.py text eol=lf

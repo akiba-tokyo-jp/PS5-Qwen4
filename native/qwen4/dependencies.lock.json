@@ -17,7 +17,9 @@
   },
   "llama_cpp": {
     "repository": "ggml-org/llama.cpp",
-    "baseline_patched_revision": "0a1ef309cdbb9f2024f58a38fb4c42352c5db569",
+    "revision": "0a1ef309cdbb9f2024f58a38fb4c42352c5db569",
+    "archive_sha256": "1e8acbe578c49f32d9b039d938ca7efd291ed3e0d0efa597efb0074463249437",
+    "archive_bytes": 40661071,
     "qwen4_upstream_reference_revision": "1c67757a4997c0942977c612328d8d9118549994",
     "arch_implementation": "src/models/qwen4exp.cpp",
     "license": "MIT"
@@ -33,6 +35,40 @@
     "capture_isa": false,
     "persistent_caches_enabled": false,
     "profile_scoped_cache_isolation_supported": true,
-    "profile_cache_id": "ps5-qwen4-cumulative-compute-gl2-cache-fastwait-d60e61b0912be441"
+    "profile_cache_id": "ps5-qwen4-cumulative-compute-gl2-cache-fastwait-d60e61b0912be441",
+    "changed_members": [
+      ["disk_cache.c.o", 0],
+      ["vk_pipeline_cache.c.o", 0],
+      ["meta_radv_meta_buffer.c.o", 0],
+      ["radv_cmd_buffer.c.o", 0],
+      ["radv_queue.c.o", 0],
+      ["radv_shader.c.o", 0],
+      ["winsys_ps5_radv_ps5_cs.c.o", 0],
+      ["winsys_ps5_radv_ps5_winsys.c.o", 0]
+    ],
+    "patches": [
+      {"name": "0001-ps5-validate-completion-snapshot.patch", "sha256": "a58bb6294c84427e8b26066658ebc82277b8717493d6d095083b01f17c4eae8e"},
+      {"name": "0001-ps5-skip-idle-marker-poll.patch", "sha256": "f84ff92440cc7a5f07db5756db4721704a0677c861a9e86c998a86e4587efba4"},
+      {"name": "0001-ps5-pace-fence-wait-spin-and-micro-sleep.patch", "sha256": "5c8acb019bf1cf7ab0ac247b552f5909874388f3eeedbffa0a1d131721246309"},
+      {"name": "0001-ps5-combine-half-select-late-licm.patch", "sha256": "2362db7feec372d5f79a7b71b1075150871dc4ec43e9b8a458da22cf63facabe"},
+      {"name": "0001-ps5-retain-mid-split-gl2-and-light-eop.patch", "sha256": "185aad865ee2116e6aecf42664401d068af3e258ea5d306bb2bbf5ad98ce4bdf"},
+      {"name": "0001-ps5-elide-non-gfx-compute-cb-db-and-gl2-barriers.patch", "sha256": "c15e1678285009297d3055a43b80e79a08a73277d40ce94726a741b3964b5d48"},
+      {"name": "0001-ps5-isolate-persistent-cache-by-profile-id.patch", "sha256": "239cf0f3eb1e35c65efc0d03913eedb1bdb645794c85a66694c0b9466ca1fde2"}
+    ],
+    "source_files": [
+      {"path": "driver/mesa/build_profile.py", "sha256": "5ff3b127fc5a48f6e67bbf3679a56e02ebb1d1a3a34a3320734d75d4ea0b4f1e"},
+      {"path": "driver/mesa/build_members.py", "sha256": "e6f54fa5474222a1bb6a00fbf5e4430cea4c0e81e199fa00cf870e9004bd4190"},
+      {"path": "driver/mesa/build_idle_marker.py", "sha256": "5419b2b9c5e68e05e37ef3a03c5ba3e6727d6fa0aa5766a31049dd0d3664c353"},
+      {"path": "docs/driver_integration_contract.md", "sha256": "8a8e0e56fbe4bcacffb5ee32f3f365a2f86b6b6898c0192aa9fd14aa8800e6cc"},
+      {"path": "tooling/native/app_crt.cpp", "sha256": "0c9d229f4053d87ff6b4f2fdbd7a86d6ae14fa3ec50f0535f63127b1408bb5db"},
+      {"path": "tooling/native/ps5-pie.ld", "sha256": "fbc52518761b58b703a2225c847c5f44a81523cd0e751755adf890ae0f0dd74c"},
+      {"path": "driver/mesa/patches/0001-ps5-validate-completion-snapshot.patch", "sha256": "a58bb6294c84427e8b26066658ebc82277b8717493d6d095083b01f17c4eae8e"},
+      {"path": "driver/mesa/patches/0001-ps5-skip-idle-marker-poll.patch", "sha256": "f84ff92440cc7a5f07db5756db4721704a0677c861a9e86c998a86e4587efba4"},
+      {"path": "driver/mesa/patches/0001-ps5-pace-fence-wait-spin-and-micro-sleep.patch", "sha256": "5c8acb019bf1cf7ab0ac247b552f5909874388f3eeedbffa0a1d131721246309"},
+      {"path": "driver/mesa/patches/0001-ps5-combine-half-select-late-licm.patch", "sha256": "2362db7feec372d5f79a7b71b1075150871dc4ec43e9b8a458da22cf63facabe"},
+      {"path": "driver/mesa/patches/0001-ps5-retain-mid-split-gl2-and-light-eop.patch", "sha256": "185aad865ee2116e6aecf42664401d068af3e258ea5d306bb2bbf5ad98ce4bdf"},
+      {"path": "driver/mesa/patches/0001-ps5-elide-non-gfx-compute-cb-db-and-gl2-barriers.patch", "sha256": "c15e1678285009297d3055a43b80e79a08a73277d40ce94726a741b3964b5d48"},
+      {"path": "driver/mesa/patches/0001-ps5-isolate-persistent-cache-by-profile-id.patch", "sha256": "239cf0f3eb1e35c65efc0d03913eedb1bdb645794c85a66694c0b9466ca1fde2"}
+    ]
   }
 }
