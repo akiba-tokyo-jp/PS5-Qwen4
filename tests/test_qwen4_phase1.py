@@ -59,6 +59,34 @@ class Qwen4Phase1Tests(unittest.TestCase):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 qwen4.safe_relpath(invalid)
 
+    def test_session_response_multi_chunk_read_contract(self):
+        class FakeRaw:
+            def __init__(self, pieces: list[bytes]) -> None:
+                self._pieces = list(pieces)
+
+            def read(self, amt: int, decode_content: bool = False) -> bytes:
+                if not self._pieces:
+                    return b""
+                head = self._pieces.pop(0)
+                if len(head) > amt:
+                    self._pieces.insert(0, head[amt:])
+                    return head[:amt]
+                return head
+
+        class FakeResp:
+            status_code = 206
+            headers = {"Content-Range": "bytes 0-9/10"}
+            url = "https://huggingface.co/test"
+
+            def __init__(self) -> None:
+                self.raw = FakeRaw([b"abc", b"defg", b"hij"])
+
+            def close(self) -> None:
+                pass
+
+        with qwen4.SessionResponse(FakeResp()) as sr:
+            self.assertEqual(sr.read(10), b"abcdefghij")
+
     def test_patch_0006_touches_only_cpp_and_applies_cleanly(self):
         patch_path = ROOT / "patches/llama/0006-qwen4-moe-vocab-and-hc-norm.patch"
         self.assertTrue(patch_path.is_file())

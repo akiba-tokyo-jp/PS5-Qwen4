@@ -135,8 +135,16 @@ class SessionResponse:
         return self.response.url
 
     def read(self, maximum):
+        chunks = bytearray()
+        remaining = maximum
         try:
-            return self.response.raw.read(maximum, decode_content=False)
+            while remaining > 0:
+                piece = self.response.raw.read(min(remaining, 1 << 20), decode_content=False)
+                if not piece:
+                    break
+                chunks.extend(piece)
+                remaining -= len(piece)
+            return bytes(chunks)
         except Exception as error:
             raise OSError("Bounded Qwen4 HTTPS read failed: " + type(error).__name__) from None
 
@@ -206,7 +214,8 @@ def fetch_range(url: str, start: int, length: int) -> bytes:
             raise ValueError("Server did not honor the exact HTTP range")
         data = response.read(length + 1)
     if len(data) != length:
-        raise ValueError("Truncated or oversized HTTP range")
+        _redirect.target = None
+        raise OSError(f"Truncated or oversized HTTP range ({len(data)} != {length})")
     return data
 
 
@@ -401,7 +410,7 @@ def download(
         raise ValueError("Invalid host acquisition deadline")
     if range_bytes not in (8 << 20, 16 << 20, 32 << 20, 64 << 20):
         raise ValueError("Invalid bounded download range")
-    if http_client not in ("stdlib", "requests"):
+    if http_client not in ("stdlib", "requests", "xet"):
         raise ValueError("Unknown host acquisition client")
     with writer_lease(cache / "model-download.lock.private"):
         _download(cache, jobs, timeout_seconds, verify_existing, range_bytes, http_client)
@@ -417,6 +426,8 @@ def _download(
 ) -> None:
     if http_client == "requests":
         import requests
+    elif http_client == "xet":
+        from huggingface_hub import hf_hub_download
     manifest = json.loads((cache / "metadata/checkpoint.json").read_text(encoding="utf-8"))
     if manifest["revision"] != REVISION or manifest["quantization"]:
         raise ValueError("Checkpoint identity mismatch")
@@ -467,6 +478,29 @@ def _download(
             if verify_existing:
                 verify(target, row["sha256"])
             return target.name, 0, verify_existing
+        if http_client == "xet":
+            for attempt in range(6):
+                boundary()
+                try:
+                    downloaded = Path(
+                        hf_hub_download(
+                            repo_id=MODEL,
+                            revision=REVISION,
+                            filename=row["name"],
+                            local_dir=str(destination),
+                        )
+                    )
+                    if not downloaded.is_file() or downloaded.stat().st_size != row["bytes"]:
+                        raise OSError(f"Xet downloaded shard size mismatch: {target.name}")
+                    break
+                except Exception as error:
+                    if attempt == 5 or stopped.wait(min(2 ** attempt, 8)):
+                        raise RuntimeError(f"Xet shard download failed: {target.name}") from error
+            verify(target, row["sha256"])
+            if temporary.exists():
+                temporary.unlink(missing_ok=True)
+            json_write(cache / "receipts" / (target.name + ".json"), row)
+            return target.name, row["bytes"], True
         offset = temporary.stat().st_size if temporary.exists() else 0
         if offset > row["bytes"]:
             raise ValueError("Partial file is larger than the original shard")
@@ -476,13 +510,14 @@ def _download(
                 while position < row["bytes"]:
                     boundary()
                     length = min(range_bytes, row["bytes"] - position)
-                    for attempt in range(4):
+                    for attempt in range(8):
                         boundary()
                         try:
                             block = fetch_range(BASE + row["name"], position, length)
                             break
                         except (OSError, TimeoutError) as error:
-                            if attempt == 3 or stopped.wait(min(2 ** attempt, 4)):
+                            _redirect.target = None
+                            if attempt == 7 or stopped.wait(min(2 ** attempt, 8)):
                                 raise RuntimeError(f"Download range failed: {target.name} at {position}") from error
                     written = stream.write(block)
                     if written != length:
@@ -627,7 +662,7 @@ def main() -> None:
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--timeout-seconds", type=int, default=43200)
     parser.add_argument("--range-mib", type=int, choices=(8, 16, 32, 64), default=32)
-    parser.add_argument("--http-client", choices=("stdlib", "requests"), default="stdlib")
+    parser.add_argument("--http-client", choices=("stdlib", "requests", "xet"), default="stdlib")
     parser.add_argument("--tensor")
     parser.add_argument("--expert", type=int, default=0)
     parser.add_argument("--out", type=Path)
