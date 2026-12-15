@@ -175,6 +175,9 @@ def open_request(target, headers):
 
 def request(url: str, start: int | None = None, end: int | None = None):
     headers = {"User-Agent": "ps5-qwen4/1", "Accept-Encoding": "identity"}
+    hf_tok = os.environ.get("HF_TOKEN", "").strip()
+    if hf_tok and url.startswith("https://huggingface.co/"):
+        headers["Authorization"] = f"Bearer {hf_tok}"
     if start is not None:
         headers["Range"] = f"bytes={start}-" + (str(end) if end is not None else "")
     pinned = start is not None and url.startswith(BASE)
@@ -427,6 +430,9 @@ def _download(
     if http_client == "requests":
         import requests
     elif http_client == "xet":
+        hf_cache_root = str((cache / ".hf_cache").resolve())
+        os.environ.setdefault("HF_HOME", hf_cache_root)
+        os.environ.setdefault("HF_XET_CACHE", str((cache / ".hf_cache/xet").resolve()))
         from huggingface_hub import hf_hub_download
     manifest = json.loads((cache / "metadata/checkpoint.json").read_text(encoding="utf-8"))
     if manifest["revision"] != REVISION or manifest["quantization"]:
