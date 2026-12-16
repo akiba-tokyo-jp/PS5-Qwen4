@@ -9,7 +9,11 @@ namespace qwen_app {
 inline std::array<std::uint64_t,10> validate_resident_shader_receipt(const nlohmann::json &s,const nlohmann::json &expected) {
     const auto bytes=expected.at("bytes").get<std::uint64_t>();const auto sha=expected.at("sha256").get<std::string>();
     if(!bytes||bytes>(512ull<<20)||sha.size()!=64||sha.find_first_not_of("0123456789abcdef")!=std::string::npos||
+#if defined(QWEN4_NATIVE_TITLE)
+       expected.at("path")!="/app0/qwen4-runtime/shader-storage-"+sha+".bin"||
+#else
        expected.at("path")!="/app0/qwen-runtime/shader-storage-"+sha+".bin"||
+#endif
        s.at("schema")!="ps5-qwen-same-launch-shader-integrity-v1"||s.at("bytes")!=bytes||
        s.at("sha256")!=sha||s.at("path")!=expected.at("path")||s.size()!=5||
        !s.at("bytes").is_number_integer()||!s.at("identity").is_array()||s.at("identity").size()!=10)

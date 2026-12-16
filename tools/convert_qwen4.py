@@ -206,6 +206,11 @@ def load_upstream_converter(upstream_dir: Path):
         if p not in sys.path:
             sys.path.insert(0, p)
     import gguf
+    import transformers
+    from transformers import PreTrainedTokenizerFast
+    if not hasattr(transformers, "TokenizersBackend"):
+        setattr(transformers, "TokenizersBackend", PreTrainedTokenizerFast)
+    import conversion
     from conversion.base import ModelBase
     from conversion.qwen4exp import Qwen4ExpTextModel
 
@@ -237,6 +242,8 @@ def load_upstream_converter(upstream_dir: Path):
                     return "qwen4"
             return res
 
+    conversion.TEXT_MODEL_MAP["Qwen4MoeForConditionalGeneration"] = "qwen4exp"
+    conversion.TEXT_MODEL_MAP["Qwen4MoeForCausalLM"] = "qwen4exp"
     ModelBase.register("Qwen4MoeForConditionalGeneration", "Qwen4MoeForCausalLM")(
         Qwen4MoeAdapterTextModel
     )
@@ -466,7 +473,6 @@ def audit_plan(cache: Path, upstream_dir: Path, *, fetch_i64_constants: bool = F
 
 def convert_bf16(cache: Path, upstream_dir: Path, out_dir: Path) -> dict:
     import numpy as np
-    import convert_hf_to_gguf
 
     manifest = json.loads((cache / "metadata/checkpoint.json").read_text(encoding="utf-8"))
     missing = [r["name"] for r in manifest["files"] if not (cache / "model" / r["name"]).is_file()]
@@ -478,6 +484,7 @@ def convert_bf16(cache: Path, upstream_dir: Path, out_dir: Path) -> dict:
 
     plan = audit_plan(cache, upstream_dir, fetch_i64_constants=False)
     gguf, adapter_cls = load_upstream_converter(upstream_dir)
+    import convert_hf_to_gguf
     orig_modify = adapter_cls.modify_tensors
     wrapped, cursors, copies = wrap_transforms(orig_modify, plan, manifest, cache / "model", gguf, np)
     adapter_cls.modify_tensors = wrapped

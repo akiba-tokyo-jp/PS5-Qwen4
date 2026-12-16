@@ -268,7 +268,7 @@ def overlay_cold_tables_archive(cold_tables_archive, donor_archive, changed_memb
         env=env,
         capture_output=True,
         text=True,
-        timeout=180,
+        timeout=600,
     )
     if proc.returncode != 0:
         raise RuntimeError(f"llvm-ar driver overlay failed ({proc.returncode}): {proc.stderr}")

@@ -33,8 +33,51 @@ inline void validate_converter_sources(const nlohmann::json & source) {
     receipt_text(source,"python_tree_sha256","7d14bdf4f3a7422efb04945f9bc56c6b324b1ef15b6762fb11606fe493bff94c");
     receipt_text(source,"source_archive_sha256","1e8acbe578c49f32d9b039d938ca7efd291ed3e0d0efa597efb0074463249437");
 }
+inline constexpr const char * qwen4_model_revision = "c93e56b88723044caa5fb44d752795e41f7a0cc8";
 inline std::uint64_t validate_model_receipt(const nlohmann::json & receipt) {
     if(receipt.contains("test_fixture_only")) throw std::runtime_error("A metadata test fixture is not a model receipt");
+#if defined(QWEN4_NATIVE_TITLE)
+    const auto schema=receipt.at("schema").get<std::string>();
+    if(schema=="ps5-qwen4-profile-conversion-v1") {
+        const auto profile=receipt.at("profile").get<std::string>();
+        const auto magic=receipt.at("bundle_magic").get<std::string>();
+        if(!((profile=="q4_0_q8_resident" && magic=="Q4EXQ401") ||
+             (profile=="q2_mixed_q8_resident" && magic=="Q4EXQ201")))
+            throw std::runtime_error("Unknown Qwen4 packed profile or bundle magic");
+        receipt_flag(receipt,"ple_conv1d_preserved_bf16",true);
+        receipt_flag(receipt,"ple_and_token_embd_preserved_bf16",true);
+        receipt_text(receipt,"resident_matrices_format","Q8_0");
+        receipt_number(receipt,"bundle_parts",40);
+        receipt_flag(receipt,"learned_inference_performed",false);
+        receipt_flag(receipt,"completed",true);
+    } else if(schema=="ps5-qwen4-bf16-conversion-v1") {
+        receipt_text(receipt,"original_revision",qwen4_model_revision);
+        receipt_text(receipt,"upstream_revision",original_converter_revision);
+        receipt_text(receipt,"outtype","bf16");
+        receipt_flag(receipt,"console_access",false);
+        receipt_flag(receipt,"learned_inference_performed",false);
+    } else {
+        throw std::runtime_error("Unknown Qwen4 model receipt schema");
+    }
+    const auto & files=receipt.at("files");
+    if(!files.is_array() || files.empty() || files.size()>256) throw std::runtime_error("Bounded Qwen4 model splits are required");
+    std::unordered_set<std::string> names;std::uint64_t total=0;
+    for(const auto & file:files) {
+        const auto name=file.at("path").get<std::string>();
+        if(name.size()<=5 || name.size()>240 || name.substr(name.size()-5)!=".gguf" ||
+           name.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-")!=std::string::npos ||
+           !names.insert(name).second) throw std::runtime_error("Unique relative Qwen4 GGUF basenames are required");
+        const auto digest=file.at("sha256").get<std::string>();
+        if(digest.size()!=64 || digest.find_first_not_of("0123456789abcdef")!=std::string::npos)
+            throw std::runtime_error("Qwen4 model split SHA256 is required");
+        const auto bytes=receipt_integer(file,"bytes");
+        if(!bytes || bytes>(512ull<<30)) throw std::runtime_error("Qwen4 model split size exceeds its bound");
+        total=checked_memory_sum(total,bytes);
+        if(total>(512ull<<30)) throw std::runtime_error("Qwen4 model mapping exceeds its bound");
+    }
+    if(total<(32ull<<30)) throw std::runtime_error("Qwen4 model splits are smaller than minimum complete trunk payload");
+    return total;
+#else
     receipt_text(receipt,"schema","ps5-qwen-bf16-conversion-v2");
     receipt_text(receipt,"original_revision",original_model_revision);
     receipt_text(receipt,"upstream_revision",original_converter_revision);
@@ -79,6 +122,7 @@ inline std::uint64_t validate_model_receipt(const nlohmann::json & receipt) {
     if(total<original_converted_tensor_bytes) throw std::runtime_error("Model splits cannot contain every original tensor");
     receipt_number(audit,"mapped_file_bytes",total);
     return total;
+#endif
 }
 inline nlohmann::json read_model_receipt(const std::string & path) {
     std::ifstream input(path,std::ios::binary|std::ios::ate);

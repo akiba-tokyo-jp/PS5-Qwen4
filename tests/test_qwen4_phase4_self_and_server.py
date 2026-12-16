@@ -218,10 +218,59 @@ class Qwen4Phase4SelfAndServerTests(unittest.TestCase):
             self.assertEqual(rec["expert_cache_slots"], 3456)
             self.assertEqual(rec["PS5_operations"], 0)
             self.assertIs(rec["console_operations_enabled"], False)
+            self.assertTrue((stage_out / ".ps5-ai-title").is_file())
+            self.assertTrue((stage_out / "sce_sys/param.json").is_file())
+            param_j = json.loads((stage_out / "sce_sys/param.json").read_text(encoding="utf-8"))
+            self.assertEqual(param_j["titleId"], "PPSA99194")
             self.assertTrue((stage_out / "eboot.bin").is_file())
             self.assertTrue((stage_out / "qwen4-runtime/app.json").is_file())
             self.assertTrue((stage_out / "qwen4-runtime/development.json").is_file())
             self.assertTrue((stage_out / "qwen4-runtime/web/index.html").is_file())
+
+            # Test packed-profile hardlink staging + host-path sanitization in model-receipt.json.
+            fake_packed = td_path / "packed_profile_a"
+            (fake_packed / "bundles").mkdir(parents=True)
+            fake_split = fake_packed / "qwen4-35b-a3b-bf16-00001-of-00001.gguf"
+            fake_split.write_bytes(b"GGUF\x03\x00\x00\x00" + b"\x00" * 64)
+            split_sha = q4_stager._sha256_file(fake_split)
+            for il in range(40):
+                (fake_packed / "bundles" / f"part-{il:03d}.bin").write_bytes(b"\x00" * 64)
+            (fake_packed / "bundles/bundle-manifest.json").write_text(
+                json.dumps({"schema": "ps5-qwen4-expert-bundles-v1", "bundle_magic": "Q4EXQ401"}) + "\n",
+                encoding="utf-8",
+            )
+            (fake_packed / "model-receipt.private.json").write_text(
+                json.dumps({
+                    "schema": "ps5-qwen4-profile-conversion-v1",
+                    "profile": "q4_0_q8_resident",
+                    "bundle_magic": "Q4EXQ401",
+                    "original_bf16_receipt": {"path": "D:\\secret\\host\\model-receipt.json", "bytes": 100, "sha256": "a" * 64},
+                    "encoders_receipt": {"path": "D:\\secret\\host\\encoders.json", "bytes": 200, "sha256": "b" * 64},
+                    "ple_conv1d_preserved_bf16": True,
+                    "ple_and_token_embd_preserved_bf16": True,
+                    "resident_matrices_format": "Q8_0",
+                    "routed_experts_format": "Q4_0",
+                    "files": [{"path": fake_split.name, "bytes": fake_split.stat().st_size, "sha256": split_sha}],
+                    "bundle_parts": 40,
+                    "total_bundle_bytes": 40 * 64,
+                    "learned_inference_performed": False,
+                    "completed": True,
+                }) + "\n",
+                encoding="utf-8",
+            )
+            stage_packed = td_path / "staged_packed"
+            rec2 = q4_stager.stage_qwen4_runtime_tree(
+                eboot_path=fake_eboot,
+                stage_dir=stage_packed,
+                profile_name="profile_a_q4_0",
+                packed_profile_dir=fake_packed,
+            )
+            self.assertTrue(rec2["model_receipt_present"])
+            self.assertEqual(rec2["gguf_splits_staged"], 1)
+            self.assertEqual(rec2["bundle_parts_staged"], 40)
+            staged_rec_txt = (stage_packed / "qwen4-runtime/model/model-receipt.json").read_text(encoding="utf-8")
+            self.assertNotIn("D:\\secret", staged_rec_txt)
+            self.assertNotIn("D:/secret", staged_rec_txt)
 
             # Refuses staging inside the Git repository and refuses non-SELF files.
             with self.assertRaises(ValueError):
@@ -249,14 +298,20 @@ class Qwen4Phase4SelfAndServerTests(unittest.TestCase):
         env["PATH"] = str(clangxx.parent) + os.pathsep + env.get("PATH", "")
 
         cpp_src = r"""
+#define QWEN4_NATIVE_TITLE 1
+#include "bootstrap_journal_path.h"
+#include "first_generation_policy.h"
 #include "immutable_row_cache.h"
+#include "model_receipt.h"
 #include "openai_server.h"
+#include "startup.h"
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -266,6 +321,46 @@ extern "C" bool qwen_native_faulted() { return false; }
 extern "C" [[noreturn]] void ggml_abort(const char *, int, const char *, ...) { std::abort(); }
 
 int main() {
+    // 0. Qwen4 bootstrap_journal_path, startup.cpp, model_receipt.h, and first_generation_policy.h checks.
+    {
+        char jpath[160]{};
+        if (!qwen_app::bootstrap_journal_path(jpath, sizeof(jpath), 1797280000, 12345, 777, ".stages")) return 2;
+        if (std::string(jpath).find("/app0/qwen4-runtime/entry-b1797280000-12345-777.stages") != 0) return 3;
+
+        nlohmann::json valid_rec = {
+            {"schema", "ps5-qwen4-profile-conversion-v1"},
+            {"profile", "q4_0_q8_resident"},
+            {"bundle_magic", "Q4EXQ401"},
+            {"ple_conv1d_preserved_bf16", true},
+            {"ple_and_token_embd_preserved_bf16", true},
+            {"resident_matrices_format", "Q8_0"},
+            {"bundle_parts", 40},
+            {"learned_inference_performed", false},
+            {"completed", true},
+            {"files", {{{"path", "qwen4-35b-a3b-bf16-00001-of-00021.gguf"}, {"bytes", 40ull << 30}, {"sha256", std::string(64, 'a')}}}}
+        };
+        if (qwen_app::validate_model_receipt(valid_rec) != (40ull << 30)) return 4;
+
+        nlohmann::json valid_pol = {
+            {"native_first_generation_validation", {
+                {"schema", "ps5-qwen4-first-generation-v1"},
+                {"original_revision", "c93e56b88723044caa5fb44d752795e41f7a0cc8"},
+                {"CPU_matrix_fallback_enabled", false},
+                {"file_backed_model_mmap_enabled", false},
+                {"candidate_SELF_bytes", 22000000},
+                {"candidate_SELF_sha256", std::string(64, 'b')},
+                {"model_receipt_bytes", 4096},
+                {"model_receipt_sha256", std::string(64, 'c')},
+                {"run_id", std::string(32, 'd')}
+            }}
+        };
+        qwen_app::require_first_generation_policy(valid_pol, false);
+
+        const char * argv_test[] = {"eboot.bin", QWEN4_REPO_APP_JSON, nullptr};
+        const auto st = qwen_app::read_startup(2, const_cast<char **>(argv_test));
+        if (!st.first_generation_validation || st.native_display || st.port != 8087 ||
+            st.admission_report != "/app0/qwen4-runtime/plan-api-live.json") return 5;
+    }
     // 1. ImmutableRowCache: Qwen4 256-byte PLE rows (128 * BF16) + 4096-byte token_embd rows (2048 * BF16).
     {
         qwen_app::ImmutableRowCache rc;
@@ -427,6 +522,7 @@ int main() {
                     "-std=c++20",
                     "-O1",
                     *win_defs,
+                    f'-DQWEN4_REPO_APP_JSON="{(ROOT / "config/app.json").as_posix()}"',
                     f"-I{ROOT / 'native/app'}",
                     f"-I{ROOT / 'native/qwen_flash_next'}",
                     f"-I{llama_src_cand / 'ggml/include'}",
@@ -435,6 +531,7 @@ int main() {
                     f"-I{llama_src_cand / 'vendor'}",
                     f"-I{llama_src_cand / 'vendor/cpp-httplib'}",
                     str(src_file),
+                    str(ROOT / "native/app/startup.cpp"),
                     str(ROOT / "native/app/chat_prompt.cpp"),
                     str(llama_src_cand / "vendor/cpp-httplib/httplib.cpp"),
                     str(llama_src_cand / "common/jinja/lexer.cpp"),

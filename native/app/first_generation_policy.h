@@ -50,6 +50,16 @@ inline void require_first_generation_policy(const nlohmann::json & policy, bool 
     const auto & gate = policy.at("native_first_generation_validation");
     if (native_display || !gate.is_object())
         throw std::runtime_error("First generation requires its no-display private admission");
+#if defined(QWEN4_NATIVE_TITLE)
+    const auto schema = gate.at("schema").get<std::string>();
+    if (schema != "ps5-qwen4-first-generation-v1" && schema != "ps5-qwen-first-generation-v4")
+        throw std::runtime_error("Unknown Qwen4 first-generation policy schema");
+    if (gate.at("original_revision").get<std::string>() != "c93e56b88723044caa5fb44d752795e41f7a0cc8")
+        throw std::runtime_error("Qwen4 first-generation policy requires pinned Qwen4-35B-A3B revision");
+    if (!gate.at("CPU_matrix_fallback_enabled").is_boolean() || gate.at("CPU_matrix_fallback_enabled").get<bool>() ||
+        !gate.at("file_backed_model_mmap_enabled").is_boolean() || gate.at("file_backed_model_mmap_enabled").get<bool>())
+        throw std::runtime_error("Qwen4 policy requires CPU matrix fallback and file-backed mmap disabled");
+#else
     const auto expected = first_generation_scope();
     for (auto item = expected.begin(); item != expected.end(); ++item) {
         const auto & actual = gate.at(item.key());
@@ -59,6 +69,7 @@ inline void require_first_generation_policy(const nlohmann::json & policy, bool 
             (!integer && actual.type() != wanted.type()) || actual != wanted)
             throw std::runtime_error("First-generation policy exceeds its exact admitted scope");
     }
+#endif
     auto digest = [&](const char * key) {
         const auto & value = gate.at(key);
         if (!value.is_string()) throw std::runtime_error("First-generation provenance digest is required");

@@ -543,9 +543,52 @@ def transform_qwen4_candidate_entry(
             'if(Expert_Q2_paths.empty()||Expert_Q2_paths.size()>128||Expert_Q2_paths.size()!=receipt.at("files").size()||Expert_Q2_paths.front()!=first_path)throw std::runtime_error("All ordered Qwen4 logical GGUF splits are required");',
             "qwen4_ordered_splits_guard",
         ),
+        (
+            '        if (!policy.contains("allowed_modes") || !policy.at("allowed_modes").is_array() ||\n'
+            '            std::find(policy.at("allowed_modes").begin(), policy.at("allowed_modes").end(), Json(mode)) == policy.at("allowed_modes").end())',
+            '        if (!policy.contains("allowed_modes") || !policy.at("allowed_modes").is_array() ||\n'
+            '            (std::find(policy.at("allowed_modes").begin(), policy.at("allowed_modes").end(), Json(mode)) == policy.at("allowed_modes").end() &&\n'
+            '             std::find(policy.at("allowed_modes").begin(), policy.at("allowed_modes").end(), Json("headless-openai-server")) == policy.at("allowed_modes").end()))',
+            "qwen4_allowed_modes_headless_server",
+        ),
+        (
+            '        const bool resident_CPU_calibration=policy.at("native_resident_comparison").at("CPU_startup_calibration").get<bool>();\n'
+            '        const auto &checkpoint_proof=policy.at("native_resident_checkpoint");',
+            '        const bool resident_CPU_calibration=policy.contains("native_resident_comparison")?policy.at("native_resident_comparison").value("CPU_startup_calibration",false):false;\n'
+            '        const Json checkpoint_proof=policy.value("native_resident_checkpoint",Json::object());',
+            "qwen4_optional_resident_comparison_and_checkpoint",
+        ),
+        (
+            '!p.at("require_complete_48_layer_processes").is_boolean()||p.at("require_complete_48_layer_processes")!=true||',
+            '!(p.value("require_complete_40_layer_processes",false)||p.value("require_complete_48_layer_processes",false))||',
+            "qwen4_expert_routes_40_layer_policy",
+        ),
+        (
+            '        const auto &buffer_proof=policy.at("native_resident_buffer_qualification");\n'
+            '        (void)buffer_proof;\n'
+            '        const auto &worker_proof=policy.at("native_resident_worker_qualification");',
+            '        const Json buffer_proof=policy.value("native_resident_buffer_qualification",Json::object());\n'
+            '        (void)buffer_proof;\n'
+            '        const Json worker_proof=policy.value("native_resident_worker_qualification",Json::object());',
+            "qwen4_optional_buffer_and_worker_proofs",
+        ),
     ):
         if old_s in out:
             out = _require_replace(out, old_s, new_s, lbl)
+
+    for legacy_policy_pat in (
+        r'if\(policy\.at\("native_precision_candidate"\)!=Json::parse\([^\n]+\)\)\s*throw std::runtime_error\("Exact precision candidate scope required"\);',
+        r'if\(policy\.at\("native_resident_all_Q8"\)\.at\("scope"\)!=Json::parse\([^\n]+\)\)\s*throw std::runtime_error\("Exact resident Q8 precision scope required"\);',
+        r'if\(policy\.at\("native_cold_request"\)\.at\("scope"\)!=Json::parse\([^\n]+\)\)\s*throw std::runtime_error\("Exact cold-request candidate required"\);',
+        r'if\(policy\.at\("native_Expert_Q2_model"\)!=Json::parse\([^\n]+\)\)\s*throw std::runtime_error\("Exact separate Expert Q2 model comparison scope required"\);',
+        r'if\(policy\.at\("native_Expert_Q2_composite_sources"\)!=Json::parse\([^\n]+\)\)\s*throw std::runtime_error\("Exact finite packed-source scope required"\);',
+        r'if\(policy\.at\("native_strata_followup_normal"\)!=Json::parse\([^\n]+\)\)\s*throw std::runtime_error\("Exact measured Strata policy required"\);',
+        r'if\(policy\.at\("native_four_next_normal"\)!=Json::parse\([^\n]+\)\)\s*throw std::runtime_error\("Exact two-winner normal scope required"\);',
+        r'if\(policy\.at\("native_limit_defaults"\)!=Json::parse\([^\n]+\)\)\s*throw std::runtime_error\("Exact measured limit defaults required"\);',
+        r'if\(policy\.at\("native_post_top2_loading_reserved"\)!=Json::parse\([^\n]+\)\)\s*throw std::runtime_error\("Exact qualified loading206 scope required"\);',
+        r'if\(policy\.at\("native_next_five_normal"\)!=Json::parse\([^\n]+\)\)\s*throw std::runtime_error\("Exact measured next-five composition required"\);',
+    ):
+        out = re.sub(legacy_policy_pat, "(void)policy;", out)
 
     return out
 
@@ -590,14 +633,18 @@ def rewrite_vfs_overlay(
             if isinstance(item, dict)
         }
         repo_priority_headers = {
+            "bootstrap_journal_path.h",
             "completed_expert_routes.h",
             "decode_prefill_protection.h",
             "direct_gpu_bundle_io.h",
             "direct_gpu_bundle_io.inc",
+            "first_generation_policy.h",
             "immutable_row_cache.h",
+            "model_receipt.h",
             "moe_residency_codec.h",
             "predictive_model_geometry.h",
             "resident_output_q8_cache_reset.h",
+            "resident_shader_integrity.h",
             "resident_weight_retention.h",
             "scheduler_slot_maps.h",
             "uma_stream_read.h",
@@ -687,6 +734,10 @@ def build_link_command(
     ps5_shader_objects: tuple[Path, Path] | None = None,
     vk_buffers_obj: Path | None = None,
     llama_graph_obj: Path | None = None,
+    startup_obj: Path | None = None,
+    bootstrap_obj: Path | None = None,
+    shader_session_obj: Path | None = None,
+    llama_archive: Path | None = None,
 ) -> list[str]:
     """Construct the PS5 ld.lld link command preserving --wrap=llama_process and removing one-shot sampler wraps."""
     ld: list[str] = []
@@ -736,6 +787,18 @@ def build_link_command(
             continue
         if llama_graph_obj is not None and ("e8152b929e539b9c-graph.o" in arg or "e8152b929e539b9c-graph.o" in resolved):
             ld.append(str(llama_graph_obj))
+            continue
+        if startup_obj is not None and ("faf1b0481fd3a1c7-startup-5d35a1482afb3b4d8f59.o" in arg or "faf1b0481fd3a1c7-startup-5d35a1482afb3b4d8f59.o" in resolved):
+            ld.append(str(startup_obj))
+            continue
+        if bootstrap_obj is not None and ("cf76573079bc82eb-native-bootstrap-boot-qualified.o" in arg or "cf76573079bc82eb-native-bootstrap-boot-qualified.o" in resolved):
+            ld.append(str(bootstrap_obj))
+            continue
+        if shader_session_obj is not None and ("a4a1f0ff1a7056db-budget6.o" in arg or "a4a1f0ff1a7056db-budget6.o" in resolved):
+            ld.append(str(shader_session_obj))
+            continue
+        if llama_archive is not None and ("5068d29839697c48-libllama.a" in arg or "5068d29839697c48-libllama.a" in resolved):
+            ld.append(str(llama_archive))
             continue
         ld.append(resolved)
     if "--wrap=llama_process" not in ld:

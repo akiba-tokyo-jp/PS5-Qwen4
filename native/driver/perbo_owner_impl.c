@@ -110,8 +110,8 @@ const char *ps5_ai_native_arena_log_path(void){return native_log_path;}
 int ps5_ai_native_arena_open_log(int sandbox){(void)sandbox;errno=EPERM;return -1;}
 int qwen_ps5_driver_open_log(const char *path){
     if(native_log_attempted++ || !path || strlen(path)>=sizeof(native_log_path) ||
-       (strncmp(path,"/app0/qwen-runtime/",sizeof("/app0/qwen-runtime/")-1) &&
-        strncmp(path,"/download0/qwen-runtime/",sizeof("/download0/qwen-runtime/")-1)) || strstr(path,".."))return -1;
+       (strncmp(path,"/app0/qwen-runtime/",sizeof("/app0/qwen-runtime/")-1) && strncmp(path,"/app0/qwen4-runtime/",sizeof("/app0/qwen4-runtime/")-1) &&
+        strncmp(path,"/download0/qwen-runtime/",sizeof("/download0/qwen-runtime/")-1) && strncmp(path,"/download0/qwen4-runtime/",sizeof("/download0/qwen4-runtime/")-1)) || strstr(path,".."))return -1;
     memcpy(native_log_path,path,strlen(path)+1);
 #ifndef PS5_AI_PERBO_HOST_TEST
     int fd=open(path,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW,0600);

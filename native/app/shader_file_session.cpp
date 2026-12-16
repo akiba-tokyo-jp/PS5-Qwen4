@@ -48,8 +48,13 @@ void quarantine_native_shader_file(){if(native_shader_file_registered())failed.s
 void initialize_native_shader_file(const std::string &path,std::uint64_t bytes,const std::string &sha) {
     if(started.exchange(true)||registration_fault.load()||!plan||failed.load())refuse("A fresh exact external shader file plan is required");
     try {
+#if defined(QWEN4_NATIVE_TITLE)
+        const std::string expected_shader_path="/app0/qwen4-runtime/shader-storage-"+sha+".bin";
+#else
+        const std::string expected_shader_path="/app0/qwen-runtime/shader-storage-"+sha+".bin";
+#endif
         if(bytes!=plan->bytes||sha.size()!=64||sha.find_first_not_of("0123456789abcdef")!=std::string::npos||
-           path!="/app0/qwen-runtime/shader-storage-"+sha+".bin")
+           path!=expected_shader_path)
             refuse("External shader path, size or full SHA256 differs from the immutable plan");
         std::array<unsigned char,32> expected{};
         for(unsigned i=0;i<32;++i) {

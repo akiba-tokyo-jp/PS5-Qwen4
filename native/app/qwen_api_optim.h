@@ -1487,7 +1487,11 @@ extern "C" std::uint64_t __wrap__ZN8qwen_app18DeviceBufferBudget7reserveEm(
     std::uint64_t bytes)
 {
     constexpr std::uint64_t kOrigCap     = 6199160832ull;
+#if defined(QWEN4_NATIVE_TITLE)
+    constexpr std::uint64_t kExpandedCap = 7516192768ull;
+#else
     constexpr std::uint64_t kExpandedCap = 6912212992ull;
+#endif
     constexpr std::uint64_t kExtra       = kExpandedCap - kOrigCap;
     constexpr std::uint64_t kSingleCap   = 2147483648ull;
     constexpr std::uint64_t kQuantum     = (2ull << 20);

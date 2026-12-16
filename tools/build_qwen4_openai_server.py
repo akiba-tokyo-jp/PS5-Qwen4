@@ -28,8 +28,13 @@ import build_openai_api_server as base
 from driver_inputs import validate_driver
 from driver_table_storage import audit_linked_storage
 from native_driver import overlay_cold_tables_archive
+import resident_shader_integrity
 
 API_OVERLAY_HEADERS = (
+    "bootstrap_journal_path.h",
+    "first_generation_policy.h",
+    "model_receipt.h",
+    "resident_shader_integrity.h",
     "openai_server.h",
     "qwen_api_optim.h",
     "llama_engine.h",
@@ -161,6 +166,245 @@ def build_qwen4_selfs(
         vfs_out.write_text(json.dumps(vfs_rewritten, indent=2) + "\n", encoding="utf-8")
 
     nm_exe = llvm_bin / "llvm-nm.exe"
+    ar_exe = llvm_bin / "llvm-ar.exe"
+    sdk_root = workspace / "toolchain/ps5-sdk-radv/ps5-payload-sdk"
+    sdk_inc = sdk_root / "target/include"
+
+    app_cxx_base = [
+        str(llvm_bin / "clang++.exe"),
+        "--no-default-config",
+        "--target=x86_64-sie-ps5",
+        "-fno-stack-protector",
+        "-fno-plt",
+        "-femulated-tls",
+        "-fdenormal-fp-math=ieee",
+        "-fPIC",
+        "-std=c++17",
+        "-O1",
+        "-DNDEBUG",
+        "-fvisibility-nodllstorageclass=default",
+        "-fexceptions",
+        "-fcxx-exceptions",
+        "-frtti",
+        "-nostdinc++",
+        "-isystem",
+        str(sdk_inc / "c++/v1"),
+        "-isystem",
+        str(sdk_inc),
+        "-DQWEN_NATIVE_PLATFORM=1",
+        "-DQWEN4_NATIVE_TITLE=1",
+        "-I",
+        str(api_overlay),
+        "-I",
+        str(app_inc),
+        "-I",
+        str(llama_src / "include"),
+        "-I",
+        str(llama_src / "ggml/include"),
+        "-I",
+        str(llama_src / "common"),
+        "-I",
+        str(llama_src / "vendor/hash"),
+        "-I",
+        str(llama_src / "src"),
+        "-I",
+        str(llama_src / "vendor"),
+        "-I",
+        str(llama_src / "vendor/nlohmann"),
+        "-I",
+        str(llama_src / "vendor/cpp-httplib"),
+    ]
+
+    # 0a. Qwen4 startup.o (accepts ps5-qwen4-app-v1 + headless-openai-server + :8087 + /app0/qwen4-runtime).
+    startup_obj = out_dir / "qwen4_api_startup.o"
+    res_st = subprocess.run(
+        [*app_cxx_base, "-c", str(app_inc / "startup.cpp"), "-o", str(startup_obj)],
+        env=env,
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+        timeout=120,
+    )
+    if res_st.returncode != 0:
+        raise RuntimeError(f"Qwen4 startup.cpp compile failed ({res_st.returncode}):\n{res_st.stderr[-3000:]}")
+    orig_startup_path = Path(
+        next(
+            v
+            for k, v in remap.items()
+            if "faf1b0481fd3a1c7-startup-5d35a1482afb3b4d8f59.o" in v
+            or "faf1b0481fd3a1c7-startup-5d35a1482afb3b4d8f59.o" in k
+        )
+    )
+    miss_st = base._defined_external_symbols(nm_exe, orig_startup_path, env) - base._defined_external_symbols(
+        nm_exe, startup_obj, env
+    )
+    if miss_st:
+        raise RuntimeError(f"Qwen4 startup object missing required symbols: {sorted(miss_st)}")
+
+    # 0b. Qwen4 preinit bootstrap journal object (/app0/qwen4-runtime/entry-b* before main()).
+    # Copy source into out_dir so same-directory #include "bootstrap_journal_path.h" resolves api_overlay first.
+    bootstrap_src = prov / "R1-source-513952a2b79853db/native-bootstrap-completed-stage.private.cpp"
+    bootstrap_cpp = out_dir / "qwen4_api_bootstrap.private.cpp"
+    bootstrap_cpp.write_text(bootstrap_src.read_text(encoding="utf-8"), encoding="utf-8", newline="\n")
+    bootstrap_obj = out_dir / "qwen4_api_bootstrap.o"
+    res_bs = subprocess.run(
+        [*app_cxx_base, "-I", str(bootstrap_src.parent), "-c", str(bootstrap_cpp), "-o", str(bootstrap_obj)],
+        env=env,
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+        timeout=120,
+    )
+    if res_bs.returncode != 0:
+        raise RuntimeError(f"Qwen4 bootstrap compile failed ({res_bs.returncode}):\n{res_bs.stderr[-3000:]}")
+    if b"/app0/qwen4-runtime/entry-b" not in bootstrap_obj.read_bytes():
+        raise RuntimeError("Compiled bootstrap_obj is missing /app0/qwen4-runtime/entry-b prefix")
+    orig_bootstrap_path = Path(
+        next(
+            v
+            for k, v in remap.items()
+            if "cf76573079bc82eb-native-bootstrap-boot-qualified.o" in v
+            or "cf76573079bc82eb-native-bootstrap-boot-qualified.o" in k
+        )
+    )
+    miss_bs = base._defined_external_symbols(nm_exe, orig_bootstrap_path, env) - base._defined_external_symbols(
+        nm_exe, bootstrap_obj, env
+    )
+    if miss_bs:
+        raise RuntimeError(f"Qwen4 bootstrap object missing required symbols: {sorted(miss_bs)}")
+
+    # 0c. Qwen4 external shader session object (/app0/qwen4-runtime/shader-storage-<sha>.bin).
+    shader_session_cpp = out_dir / "qwen4_api_shader_file_session.private.cpp"
+    shader_session_cpp.write_text(
+        resident_shader_integrity.session_source((app_inc / "shader_file_session.cpp").read_text(encoding="utf-8")),
+        encoding="utf-8",
+        newline="\n",
+    )
+    shader_session_obj = out_dir / "qwen4_api_shader_session.o"
+    res_ss = subprocess.run(
+        [*app_cxx_base, "-c", str(shader_session_cpp), "-o", str(shader_session_obj)],
+        env=env,
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+        timeout=120,
+    )
+    if res_ss.returncode != 0:
+        raise RuntimeError(f"Qwen4 shader session compile failed ({res_ss.returncode}):\n{res_ss.stderr[-3000:]}")
+    orig_shader_session_path = Path(
+        next(
+            v
+            for k, v in remap.items()
+            if "a4a1f0ff1a7056db-budget6.o" in v or "a4a1f0ff1a7056db-budget6.o" in k
+        )
+    )
+    miss_ss = base._defined_external_symbols(nm_exe, orig_shader_session_path, env) - base._defined_external_symbols(
+        nm_exe, shader_session_obj, env
+    )
+    if miss_ss:
+        raise RuntimeError(f"Qwen4 shader session object missing required symbols: {sorted(miss_ss)}")
+
+    # 0d. Qwen4 libllama archive overlay with tokenizer.ggml.pre == "qwen4" (ignore_merges = true).
+    orig_libllama_path = Path(
+        next(
+            v
+            for k, v in remap.items()
+            if "5068d29839697c48-libllama.a" in v or "5068d29839697c48-libllama.a" in k
+        )
+    )
+    vocab_work_dir = out_dir / "llama_vocab_overlay"
+    vocab_work_dir.mkdir(parents=True, exist_ok=True)
+    vocab_src_text = (llama_src / "src/llama-vocab.cpp").read_text(encoding="utf-8")
+    if 'tokenizer_pre == "qwen4"' not in vocab_src_text:
+        old_q35_vocab = (
+            "            } else if (\n"
+            '                    tokenizer_pre == "qwen35") {\n'
+            "                pre_type = LLAMA_VOCAB_PRE_TYPE_QWEN35;\n"
+            "                clean_spaces = false;"
+        )
+        new_q4_vocab = (
+            old_q35_vocab
+            + "\n            } else if (\n"
+            '                    tokenizer_pre == "qwen4") {\n'
+            "                pre_type = LLAMA_VOCAB_PRE_TYPE_QWEN35;\n"
+            "                ignore_merges = true;\n"
+            "                clean_spaces = false;"
+        )
+        vocab_src_text = base._require_replace(vocab_src_text, old_q35_vocab, new_q4_vocab, "qwen4_vocab_pre_tokenizer")
+    patched_vocab_cpp = vocab_work_dir / "qwen4_llama_vocab.private.cpp"
+    patched_vocab_cpp.write_text(vocab_src_text, encoding="utf-8", newline="\n")
+    patched_vocab_obj = vocab_work_dir / "llama-vocab.cpp.o"
+    cc_vocab = [
+        str(llvm_bin / "clang++.exe"),
+        "--no-default-config",
+        "--target=x86_64-sie-ps5",
+        "-DGGML_USE_CPU",
+        "-DGGML_USE_VULKAN",
+        "-fno-stack-protector",
+        "-fno-plt",
+        "-femulated-tls",
+        "-fdenormal-fp-math=ieee",
+        "-fvisibility-nodllstorageclass=default",
+        "-isysroot",
+        str(sdk_root),
+        "-nostdinc++",
+        "-isystem",
+        str(sdk_inc / "c++/v1"),
+        "-isystem",
+        str(sdk_inc),
+        "-std=c++17",
+        "-fexceptions",
+        "-fcxx-exceptions",
+        "-frtti",
+        "-O3",
+        "-DNDEBUG",
+        "-fPIC",
+        "-I",
+        str(llama_src / "src"),
+        "-I",
+        str(llama_src / "include"),
+        "-I",
+        str(llama_src / "ggml/include"),
+        "-c",
+        str(patched_vocab_cpp),
+        "-o",
+        str(patched_vocab_obj),
+    ]
+    res_voc = subprocess.run(
+        cc_vocab, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=180
+    )
+    if res_voc.returncode != 0:
+        raise RuntimeError(f"Qwen4 llama-vocab.cpp compile failed ({res_voc.returncode}):\n{res_voc.stderr[-3000:]}")
+    if b"qwen4\x00" not in patched_vocab_obj.read_bytes():
+        raise RuntimeError("Compiled llama-vocab.cpp.o is missing 'qwen4' pre-tokenizer literal")
+    orig_vocab_extract = vocab_work_dir / "orig-llama-vocab.cpp.o"
+    res_ext = subprocess.run(
+        [str(ar_exe), "p", str(orig_libllama_path), "llama-vocab.cpp.o"],
+        env=env,
+        capture_output=True,
+        stdin=subprocess.DEVNULL,
+        timeout=60,
+    )
+    if res_ext.returncode != 0 or not res_ext.stdout:
+        raise RuntimeError("Failed to extract baseline llama-vocab.cpp.o from libllama.a")
+    orig_vocab_extract.write_bytes(res_ext.stdout)
+    miss_voc = base._defined_external_symbols(nm_exe, orig_vocab_extract, env) - base._defined_external_symbols(
+        nm_exe, patched_vocab_obj, env
+    )
+    if miss_voc:
+        raise RuntimeError(f"Patched llama-vocab.cpp.o missing required symbols: {sorted(miss_voc)}")
+    qwen4_libllama = out_dir / "libllama.qwen4.a"
+    shutil.copy2(orig_libllama_path, qwen4_libllama)
+    res_ar = subprocess.run(
+        [str(ar_exe), "r", str(qwen4_libllama), str(patched_vocab_obj)],
+        env=env,
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+        timeout=300,
+    )
+    if res_ar.returncode != 0:
+        raise RuntimeError(f"llvm-ar replacement of llama-vocab.cpp.o failed: {res_ar.stderr}")
 
     # 1. Shared Qwen4 route-capture object (auto-detects 40-layer / top-8 / 256-expert geometry).
     capture_cpp = app_inc / "completed_expert_routes.cpp"
@@ -476,10 +720,23 @@ def build_qwen4_selfs(
             ps5_shader_objects=ps5_shader_objs,
             vk_buffers_obj=vk_buffers_obj,
             llama_graph_obj=llama_graph_obj,
+            startup_obj=startup_obj,
+            bootstrap_obj=bootstrap_obj,
+            shader_session_obj=shader_session_obj,
+            llama_archive=qwen4_libllama,
         )
-        res_ld = subprocess.run(ld, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=180)
+        res_ld = subprocess.run(ld, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=600)
         if res_ld.returncode != 0:
             raise RuntimeError(f"Link failed for {profile_name} ({res_ld.returncode}):\n{res_ld.stderr[-4000:]}")
+        pie_raw = pie_elf.read_bytes()
+        for req_bytes, req_lbl in (
+            (b"qwen4\x00", "qwen4 pre-tokenizer"),
+            (b"/app0/qwen4-runtime/entry-b", "qwen4 preinit bootstrap journal path"),
+            (b"/app0/qwen4-runtime/shader-storage-", "qwen4 external shader storage path"),
+        ):
+            if req_bytes not in pie_raw:
+                raise RuntimeError(f"Linked PIE ELF for {profile_name} missing required {req_lbl}")
+        del pie_raw
 
         drv_geom = audit_linked_storage(pie_elf, orig_link_rec["lossless_driver_tables"])
         if not drv_geom.get("passed"):

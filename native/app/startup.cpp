@@ -14,17 +14,25 @@ Startup read_startup(int argc, char ** argv) {
         if (length != std::string(argv[4]).size()) throw std::invalid_argument("Invalid HTTP port");
     } else {
         if (argc > 2) throw std::invalid_argument("Usage: app-native [APP_CONFIG]");
+#if defined(QWEN4_NATIVE_TITLE)
+        const std::string path = argc == 2 ? argv[1] : "/app0/qwen4-runtime/app.json";
+#else
         const std::string path = argc == 2 ? argv[1] : "/app0/qwen-runtime/app.json";
+#endif
         std::ifstream file(path, std::ios::binary);
         if (!file) throw std::runtime_error("Application startup configuration was not found");
         file.seekg(0, std::ios::end); const auto bytes = file.tellg(); file.seekg(0);
         if (bytes < 0 || bytes > 16384) throw std::runtime_error("Application configuration exceeds its bound");
         const auto data = nlohmann::json::parse(file);
-        if (data.at("schema") != "ps5-qwen-app-v1") throw std::invalid_argument("Unknown application configuration schema");
+        const auto schema = data.at("schema").get<std::string>();
+        if (schema != "ps5-qwen-app-v1" && schema != "ps5-qwen4-app-v1")
+            throw std::invalid_argument("Unknown application configuration schema");
+        const bool is_qwen4 = schema == "ps5-qwen4-app-v1";
+        if (is_qwen4) result.admission_report = "/app0/qwen4-runtime/plan-api-live.json";
         result.development_policy = data.at("development_policy").get<std::string>();
         result.model_receipt = data.at("model_receipt").get<std::string>();
         result.web_assets = data.at("web_assets").get<std::string>();
-        result.port = data.value("port", 8086);
+        result.port = data.value("port", is_qwen4 ? 8087 : 8086);
         result.native_display = data.value("native_display", true);
         if (data.contains("clock_calibration")) {
             const auto & clock = data.at("clock_calibration");
@@ -40,7 +48,7 @@ Startup read_startup(int argc, char ** argv) {
                 integer("utc_epoch_ms"), integer("uncertainty_ms")};
         }
         const auto mode = data.value("mode", std::string("inference"));
-        if (mode != "inference" && mode != "monitor-validation" && mode != "display-validation" && mode != "runtime-validation" && mode != "native-memory-validation" && mode != "palette-validation" && mode != "vector-bank-validation" && mode != "device-state-validation" && mode != "PLE-slice-validation" && mode != "model-validation" && mode != "operator-validation" && mode != "moe-validation" && mode != "first-generation-validation")
+        if (mode != "inference" && mode != "monitor-validation" && mode != "display-validation" && mode != "runtime-validation" && mode != "native-memory-validation" && mode != "palette-validation" && mode != "vector-bank-validation" && mode != "device-state-validation" && mode != "PLE-slice-validation" && mode != "model-validation" && mode != "operator-validation" && mode != "moe-validation" && mode != "first-generation-validation" && mode != "headless-openai-server")
             throw std::invalid_argument("Unknown application mode");
         result.monitor_validation = mode == "monitor-validation";
         result.display_validation = mode == "display-validation";
@@ -65,7 +73,7 @@ Startup read_startup(int argc, char ** argv) {
         result.model_validation = mode == "model-validation";
         result.operator_validation = mode == "operator-validation";
         result.moe_validation = mode == "moe-validation";
-        result.first_generation_validation = mode == "first-generation-validation";
+        result.first_generation_validation = (mode == "first-generation-validation" || mode == "headless-openai-server");
         if (result.operator_validation || result.moe_validation) {
             result.weight_fixture = data.at("weight_fixture").get<std::string>();
             if (result.weight_fixture != (result.moe_validation ? moe_fixture_path : "/app0/qwen-runtime/original-weight-fixture.bf16"))
