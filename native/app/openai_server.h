@@ -16,6 +16,7 @@
 #include <ctime>
 #include <deque>
 #include <exception>
+#include <fstream>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -120,6 +121,31 @@ inline void send_openai_error(httplib::Response & res, int status, const std::st
     Json err = {{"message", message}, {"type", type}, {"param", nullptr},
                 {"code", code.empty() ? Json(nullptr) : Json(code)}};
     res.set_content(safe_json_dump(Json({{"error", err}})), "application/json; charset=utf-8");
+}
+
+inline void serve_static_web_asset(httplib::Response & res, const char * asset_name, const char * content_type) {
+    static constexpr const char * kWebRoots[] = {
+        "/app0/qwen4-runtime/web/",
+        "/app0/qwen-runtime/web/"
+    };
+    constexpr std::size_t kMaxAssetBytes = 256u << 10;
+    for (const char * root : kWebRoots) {
+        std::ifstream f(std::string(root) + asset_name, std::ios::binary);
+        if (!f) continue;
+        std::string body(kMaxAssetBytes + 1u, '\0');
+        f.read(&body[0], static_cast<std::streamsize>(body.size()));
+        const auto got = static_cast<std::size_t>(f.gcount());
+        if (got > kMaxAssetBytes) {
+            send_openai_error(res, 500, "Web UI asset exceeds bounded limit", "server_error", "asset_too_large");
+            return;
+        }
+        body.resize(got);
+        add_cors(res);
+        res.status = 200;
+        res.set_content(body, content_type);
+        return;
+    }
+    send_openai_error(res, 404, std::string("Web UI asset not found: ") + asset_name, "not_found_error", "not_found");
 }
 
 inline Json normalize_messages(const Json & raw) {
@@ -277,6 +303,8 @@ inline void serve_openai_api(
     std::condition_variable q_cv;
     std::deque<std::shared_ptr<ApiJob>> queue;
     std::shared_ptr<ApiJob> active_job;
+    std::chrono::steady_clock::time_point active_started_steady{};
+    Json last_request_snapshot = Json::object();
     bool shutting_down = false;
     std::atomic<std::uint64_t> req_seq{0};
     std::atomic<std::uint64_t> completed_requests{0};
@@ -297,6 +325,19 @@ inline void serve_openai_api(
     server.Options(".*", [](const auto &, httplib::Response & res) {
         add_cors(res);
         res.status = 204;
+    });
+
+    server.Get("/", [](const auto &, httplib::Response & res) {
+        serve_static_web_asset(res, "index.html", "text/html; charset=utf-8");
+    });
+    server.Get("/index.html", [](const auto &, httplib::Response & res) {
+        serve_static_web_asset(res, "index.html", "text/html; charset=utf-8");
+    });
+    server.Get("/app.js", [](const auto &, httplib::Response & res) {
+        serve_static_web_asset(res, "app.js", "application/javascript; charset=utf-8");
+    });
+    server.Get("/style.css", [](const auto &, httplib::Response & res) {
+        serve_static_web_asset(res, "style.css", "text/css; charset=utf-8");
     });
 
     server.Get("/health", [&](const auto &, httplib::Response & res) {
@@ -330,12 +371,20 @@ inline void serve_openai_api(
         add_cors(res);
         bool busy = false;
         std::size_t queued = 0;
+        Json req_snap = Json::object();
         {
             std::lock_guard<std::mutex> lk(q_mutex);
             busy = bool(active_job);
             queued = queue.size();
+            req_snap = last_request_snapshot;
+            if (busy) {
+                req_snap["elapsed_ms"] = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - active_started_steady).count();
+            }
         }
         const bool faulted = check_faulted();
+        const auto epoch_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
         Json payload = {
             {"status", faulted ? "failed" : (busy ? "generating" : "idle")},
             {"ready", !faulted},
@@ -343,9 +392,11 @@ inline void serve_openai_api(
             {"queued", queued},
             {"model", model_id},
             {"n_ctx", n_ctx},
+            {"server_epoch_ms", epoch_ms},
             {"requests_completed", completed_requests.load()},
             {"requests_failed", failed_requests.load()},
-            {"pid", current_process_id()}
+            {"pid", current_process_id()},
+            {"request", std::move(req_snap)}
         };
         if (status_extra) {
             try { payload["runtime"] = status_extra(); } catch (...) {}
@@ -641,7 +692,7 @@ inline void serve_openai_api(
             {"port", port},
             {"model", model_id},
             {"n_ctx", n_ctx},
-            {"endpoints", {"/health", "/api/status", "/v1/models", "/v1/chat/completions", "/v1/completions", "/api/cancel"}}
+            {"endpoints", {"/", "/health", "/api/status", "/v1/models", "/v1/chat/completions", "/v1/completions", "/api/cancel"}}
         });
     }
     if (on_stage) on_stage("openai_api_http_listening");
@@ -665,6 +716,8 @@ inline void serve_openai_api(
                 job = std::move(queue.front());
                 queue.pop_front();
                 active_job = job;
+                active_started_steady = std::chrono::steady_clock::now();
+                last_request_snapshot = {{"id", job->req.id}, {"state", "Generating"}};
             }
         }
         if (run_idle) {
@@ -778,6 +831,17 @@ inline void serve_openai_api(
         }
         {
             std::lock_guard<std::mutex> lk(q_mutex);
+            if (job->ok) {
+                Json m_snap = make_timings(job->metrics);
+                m_snap["prompt_tokens"] = job->metrics.prompt_tokens;
+                m_snap["generated_tokens"] = job->metrics.generated_tokens;
+                last_request_snapshot = {
+                    {"id", job->req.id},
+                    {"state", "Idle"},
+                    {"elapsed_ms", job->metrics.total_ms},
+                    {"metrics", std::move(m_snap)}
+                };
+            }
             active_job.reset();
         }
     }
