@@ -34,6 +34,19 @@ Both `Qwen3.8-Flash-Next` (`Qwen4ExpForConditionalGeneration`) and `Qwen4-35B-A3
 * **Profile A (`profile_a_q4_0` — Primary Production Target)**: `Q4_0` routed experts (`589,824 B`/role, `1,769,472 B` stride = `108 x 16 KiB`, `0` padding, 40 bundle parts `"Q4EXQ401"`, `16.875 GiB`) + all-`Q8_0` resident GPU matrices (`2.35 GiB`) + unmodified `BF16` Layer-2 PLE & `token_embd` + unmodified `Top-8` routing (`3,456` Direct-RAM slots = `33.75%`, `1.898 GiB`/bank).
 * **Profile B (`profile_b_q2` — High-Residency Comparison Arm)**: `Gate/Up Q2_K` (`344,064 B`) + `Down Q2_0 MSE` (`294,912 B`) routed experts (`983,040 B` stride = `60 x 16 KiB`, `0` padding, 40 bundle parts `"Q4EXQ201"`, `9.375 GiB`) + all-`Q8_0` resident + unmodified `BF16` PLE & `token_embd` + unmodified `Top-8` routing (`6,144` Direct-RAM slots = `60.00%`, `1.875 GiB`/bank).
 
+### Measured PlayStation 5 Hardware Performance (`PPSA99194`, `:8087`, `n_ctx = 4096`, `n_ubatch = 256`)
+
+Full sanitized telemetry receipts: [`docs/qualification-profile-a-q4_0.json`](docs/qualification-profile-a-q4_0.json) and [`docs/qualification-profile-b-q2.json`](docs/qualification-profile-b-q2.json).
+
+| Metric (Cold start `prewarmed_slots = 0`, `ssd_hits = 0`) | Profile A (`Q4_0`, `3,456` slots — Primary) | Profile B (`Q2_K` + `Q2_0`, `6,144` slots — Comparison) |
+| --- | --- | --- |
+| Startup to `:8087` ready (warm shader cache) | **`10.33 s`** (`backend 42.8 ms`, `load 4.91 s`, `ctx 1.50 s`) | **`10.33 s`** (`backend 42.7 ms`, `load 4.93 s`, `ctx 1.50 s`) |
+| Warm-reboot `Q4MOER01` 8-core `preadv` prewarm | `3,456` slots (`6.12 GB`) in **`1.83 s` (`3.35 GB/s`)** | `5,905` slots (`5.80 GB`) in **`1.61 s` (`3.61 GB/s`)** |
+| Sustained decode throughput (`temperature = 0`) | **`12.41 – 16.11 tok/s`** | **`17.93 – 21.63 tok/s`** |
+| Multi-turn Japanese Turn 2 TTFT (`PrefixSlot` hit) | **`1,923.4 ms`** (`204` tokens restored in `16.4 ms`) | `5,797.0 ms` (`32` shared prefix tokens restored in `14.5 ms`) |
+| Cumulative 5-case MoE cache hit rate | **`85.26%`** (`33,749` zero-copy `preadv` misses, `0` errors) | **`94.07%`** (`14,541` zero-copy `preadv` misses, `0` errors) |
+| Pre-allocated slot-map reuse / Fast UMA reads | `56.04%` elided / `26,105` zero-copy UMA reads (`1.28 GB`) | `82.19%` elided / `27,466` zero-copy UMA reads (`1.38 GB`) |
+
 ### Offline Host Verification (8 Suites, Zero PS5 Traffic)
 
 ```powershell
@@ -70,7 +83,7 @@ Project-authored code is [MIT licensed](LICENSE); `Qwen/Qwen4-35B-A3B` model wei
 
 モデル重み・ネイティブバイナリ・SDK・非公開provenance入力はリポジトリに含まれず、[`config/development.json`](config/development.json) の実機通信・デプロイフラグおよびCIはすべて無効（`false`）に固定されています。詳細は [ドキュメント案内](docs/README.md)・[プロジェクトステータス](docs/project-status.md)・[セットアップ手順](docs/getting-started.md) を参照してください。
 
-### `PS5-Qwen4` 実装済みアーキテクチャ要点（Phase 1〜4 完了）
+### `PS5-Qwen4` 実装・実機検証済みアーキテクチャ要点（Phase 1〜5 完了）
 
 * **2つの量子化・Direct-RAM常駐プロファイル（無変更 `Top-8` ルーティング維持）**：
   * **Profile A（`profile_a_q4_0` / 推奨本番ターゲット）**：Routed Experts `Q4_0`（1スロット `1,769,472 B` = `108 × 16 KiB`、パディング `0`、40パート `"Q4EXQ401"`、計 `16.875 GiB`）＋ GPU常駐重み全 `Q8_0`（`2.35 GiB`）＋ Layer 2 PLE / `token_embd` 無変更 `BF16`。3バンク合計 **`3,456 / 10,240` スロット（常駐率 `33.75%`、各バンク `1.898 GiB < 1.987 GiB`）**。
@@ -78,3 +91,17 @@ Project-authored code is [MIT licensed](LICENSE); `Qwen/Qwen4-35B-A3B` model wei
 * **35本の `gfx1013` Wave64 専用シェーダ（全バイナリ `< 32 KiB` RDNA 2 SQC I-cache収容）**：`ncols == 2048/2560` 統合 `ps5_rms_norm.comp`、`Q4_0` indexed matvec（`ps5_q4_0_vec.comp`）、256-expert 0-ULP単一splitルータ（`ps5_topk_moe_exact.comp`）、32 V-head対応5種融合GDNシェーダ、QSA 3射影ゼロコピー `wq+wk+wv` 結合。
 * **Direct-RAM `PrefixSlot` 再階層化（`-126 MiB` 節約）**：GDN再帰状態 `-44.4%`（`60.0 MiB`）に合わせ、4スロットを `{152, 112, 92, 80} MiB`（計 `436 MiB`）へ最適化し、`slots_[0]` で `4,096` トークン全文脈＋インラインFP32 logitsを収容。
 * **既存タイトル（`PPSA99191`）との完全分離**：専用Title `PPSA99194`・ポート `8087`・ランタイムパス `/app0/qwen4-runtime`・マジック `"Q4MOER01"` / `"Q4PXSSD1"` / `"Q4EXQ401"` / `"Q4EXQ201"` により完全分離されています。
+
+### PlayStation 5 実機ベンチマーク結果（Title `PPSA99194`, `:8087`, `n_ctx = 4096`, `n_ubatch = 256`）
+
+実機検証テレメトリ詳細：[`docs/qualification-profile-a-q4_0.json`](docs/qualification-profile-a-q4_0.json)・[`docs/qualification-profile-b-q2.json`](docs/qualification-profile-b-q2.json)
+
+| 計測項目（同一コールド初期条件 `prewarmed_slots = 0`） | Profile A（`Q4_0`, `3,456` スロット / 推奨本番） | Profile B（`Q2_K` + `Q2_0`, `6,144` スロット / 比較アーム） |
+| --- | --- | --- |
+| 実機パッケージ容量（21 GGUF + 40 バンドル） | `76.84 GiB`（常駐率 `33.75%`） | `61.84 GiB`（常駐率 `60.00%`） |
+| `:8087` 起動完了時間（シェーダキャッシュ温時） | **`10.33 秒`**（`backend 42.8 ms`, `load 4.91 s`, `ctx 1.50 s`） | **`10.33 秒`**（`backend 42.7 ms`, `load 4.93 s`, `ctx 1.50 s`） |
+| 再起動時 `Q4MOER01` 8コア `preadv` 事前ウォーム | `3,456` スロット（`6.12 GB`）を **`1.83 秒`（`3.35 GB/s`）** で展開 | `5,905` スロット（`5.80 GB`）を **`1.61 秒`（`3.61 GB/s`）** で展開 |
+| 持続デコード生成速度（全5ケース・`temperature = 0`） | **`12.41 〜 16.11 tok/s`** | **`17.93 〜 21.63 tok/s`** |
+| 日本語マルチターン Turn 2 TTFT（Prefix再利用） | **`1,923.4 ms`**（`204` トークンを `16.4 ms` で復元） | `5,797.0 ms`（`32` 共通トークンを `14.5 ms` で復元） |
+| 5ケース累計 MoE キャッシュヒット率 | **`85.26%`**（ゼロコピー `preadv` `33,749` 回・エラー `0`） | **`94.07%`**（ゼロコピー `preadv` `14,541` 回・エラー `0`） |
+| 日本語・推論品質特性 | **全ケースで自然な日本語・技術推論を維持（本番標準）** | 高速（`+35〜57%`）だが 2-bit MoE 特有の簡体字混入が一部発生 |

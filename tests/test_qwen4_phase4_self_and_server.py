@@ -199,6 +199,56 @@ class Qwen4Phase4SelfAndServerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             builder.transform_qwen4_candidate_entry(SYNTHETIC_QWEN4_CANDIDATE, tail, profile_name="unknown_profile")
 
+    def test_qwen4_scheduler_slot_map_wrap_budget_and_qualification_receipt_hygiene(self) -> None:
+        ld = builder.build_link_command(
+            ["ld.lld", "--wrap=llama_process", "P1-bd9fc70fe0a593d5-entry.o", "7fc362a1e5482225-owner.o", "-o", "old.elf"],
+            entry_obj=Path("qwen4_entry.o"),
+            pie_elf=Path("qwen4.pie.elf"),
+            retained_remap={},
+            owner_obj=Path("qwen4_api_owner.o"),
+        )
+        self.assertIn(
+            "--wrap=_ZN8qwen_app17SchedulerSlotMaps22bind_before_allocationEP12ggml_backendPK11ggml_tensorPS3_i",
+            ld,
+        )
+        self.assertIn("qwen4_api_owner.o", ld)
+
+        mapped_src = (ROOT / "native/app/qwen4_mapped_source.cpp").read_text(encoding="utf-8")
+        self.assertIn(
+            "__wrap__ZN8qwen_app17SchedulerSlotMaps22bind_before_allocationEP12ggml_backendPK11ggml_tensorPS3_i",
+            mapped_src,
+        )
+        self.assertNotIn("/app0/qwen-Q2-bundle-probe-", mapped_src)
+
+        budget_hdr = (ROOT / "native/app/device_buffer_budget.h").read_text(encoding="utf-8")
+        self.assertIn("7516192768ull", budget_hdr)
+
+        for fname, expected_profile, expected_slots in (
+            ("qualification-profile-a-q4_0.json", "profile_a_q4_0", 3456),
+            ("qualification-profile-b-q2.json", "profile_b_q2", 6144),
+        ):
+            qpath = ROOT / "docs" / fname
+            self.assertTrue(qpath.is_file(), f"Missing committed qualification report {fname}")
+            raw = qpath.read_text(encoding="utf-8")
+            self.assertNotRegex(raw, r"\b(?:192\.168|10\.\d+|172\.(?:1[6-9]|2\d|3[01]))\.\d+\.\d+\b")
+            self.assertNotIn("/data/ai/", raw)
+            self.assertNotIn("C:\\Users", raw)
+            self.assertNotIn("D:\\PS5-AI", raw)
+            data = json.loads(raw)
+            self.assertEqual(data["schema"], "ps5-qwen4-live-qualification-v1")
+            self.assertEqual(data["profile"], expected_profile)
+            self.assertEqual(data["title_id"], "PPSA99194")
+            self.assertEqual(data["port"], 8087)
+            self.assertEqual(data["model_id"], "qwen4-35b-a3b")
+            self.assertTrue(data["health_ok"])
+            self.assertTrue(data["web_ui_ok"])
+            counters = data["final_runtime_counters"]
+            self.assertEqual(counters["requests_served"], 5)
+            self.assertEqual(counters["moe_prewarm"]["active_slots"], expected_slots)
+            self.assertEqual(counters["direct_bundle_io"]["captured_fds"], 40)
+            self.assertEqual(counters["direct_bundle_io"]["fallback_bundles"], 0)
+            self.assertEqual(counters["direct_bundle_io"]["first_preadv_errno"], 0)
+
     def test_stage_qwen4_runtime_tree_and_repo_boundary_guard(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)

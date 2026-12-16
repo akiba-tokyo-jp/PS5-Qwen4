@@ -113,8 +113,8 @@ public:
         if (context_) ggml_free(context_);
     }
     std::size_t expert_count() const noexcept { return experts_; }
-    bool bind_before_allocation(ggml_backend_t backend, const ggml_tensor * source,
-                                ggml_tensor * destination, int copy) {
+    bool bind_before_allocation_qwen4(ggml_backend_t backend, const ggml_tensor * source,
+                                      ggml_tensor * destination, int copy) {
         const auto found = std::find(sources_.begin(), sources_.end(), source);
         if (found == sources_.end()) return false;
         need(backend == backend_ && copy == 0 && geometry(source) && geometry(destination),
@@ -126,6 +126,10 @@ public:
              "Scheduler slot-map tensor initialization failed");
         ++scheduler_slot_map_counts[3];
         return true;
+    }
+    bool bind_before_allocation(ggml_backend_t backend, const ggml_tensor * source,
+                                ggml_tensor * destination, int copy) {
+        return bind_before_allocation_qwen4(backend, source, destination, copy);
     }
     bool try_skip_unchanged(ggml_backend_t backend, unsigned layer, const ggml_tensor * source,
                             ggml_tensor * destination) {

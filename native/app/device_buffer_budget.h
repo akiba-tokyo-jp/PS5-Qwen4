@@ -8,9 +8,15 @@
 #include <thread>
 
 namespace qwen_app {
+#if defined(QWEN4_NATIVE_TITLE)
+inline constexpr std::uint64_t model_postload_device_budget = 7516192768ull;
+inline constexpr std::uint64_t model_postload_single_buffer = 2147483648ull;
+inline constexpr std::uint64_t model_internal_workspace_budget = 256ull << 20;
+#else
 inline constexpr std::uint64_t model_postload_device_budget = 1792ull << 20;
 inline constexpr std::uint64_t model_postload_single_buffer = 512ull << 20;
 inline constexpr std::uint64_t model_internal_workspace_budget = 256ull << 20;
+#endif
 struct DeviceBufferStats { std::uint64_t live = 0, peak = 0, allocations = 0; };
 // This tracks GGML device buffers and one fixed internal workspace reservation
 // per active backend after resident model loading. It excludes the already

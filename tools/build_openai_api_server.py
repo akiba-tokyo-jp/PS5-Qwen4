@@ -104,6 +104,9 @@ def transform_candidate_entry(
         'extern "C" __attribute__((weak)) void qwen_vk_prewarm_persistent_descriptors() noexcept;',
         'extern "C" __attribute__((weak)) void qwen_gdn_fused_stats(std::uint64_t * out3) noexcept;',
         'extern "C" __attribute__((weak)) void qwen_gdn_conv_l2_stats(std::uint64_t * out2) noexcept;',
+        'extern "C" __attribute__((weak)) void qwen_app_small_rows_select(bool);',
+        'extern "C" __attribute__((weak)) void qwen_app_small_rows_stats(std::uint64_t *);',
+        'extern "C" __attribute__((weak)) void qwen_app_row_cache_stats(std::uint64_t *);',
         "int main(int argc, char ** argv) {",
         "    const auto qwen_d2_t_main_entry = std::chrono::steady_clock::now();",
         "    bool qwen_d2_shader_cache_enabled = true;",
@@ -564,6 +567,72 @@ def transform_qwen4_candidate_entry(
             "qwen4_expert_routes_40_layer_policy",
         ),
         (
+            'static_assert(qwen_app::model_postload_device_budget==6199160832ull,"Original3072 device budget required");',
+            'static_assert(qwen_app::model_postload_device_budget==7516192768ull,"Qwen4 7.00GiB post-load device budget required");',
+            "qwen4_postload_device_budget_static_assert",
+        ),
+        (
+            "            qwen_app::configure_expert_q2_source_segments(std::move(qwen_app::expert_q2_pending_segments));",
+            "            if (!qwen_app::expert_q2_pending_segments.empty()) qwen_app::configure_expert_q2_source_segments(std::move(qwen_app::expert_q2_pending_segments));",
+            "qwen4_guard_empty_composite_segments",
+        ),
+        (
+            "qwen_service::mode=69;qwen_frontier::mode=7;qwen_throughput::mode=5;",
+            "qwen_service::mode=69;qwen_frontier::mode=7;qwen_throughput::mode=4;",
+            "qwen4_disable_legacy_throughput_bundle_bit",
+        ),
+        (
+            '        if (true) {\n'
+            '            const auto & gate = policy.at("native_first_generation_validation");\n'
+            '            // This exclusive marker consumes the attempt before verification,\n'
+            '            // model loading or any GPU work. It is never overwritten or removed.\n'
+            '            write_fresh_report(startup.admission_report + ".first.start", {',
+            '        bool qwen4_reused_same_receipt_integrity = false;\n'
+            '        std::size_t qwen4_reused_verified_files = 0;\n'
+            '        std::uint64_t qwen4_reused_verified_bytes = 0;\n'
+            '        std::uint64_t qwen4_reused_elapsed_ms = 0;\n'
+            '        if (true) {\n'
+            '            const auto & gate = policy.at("native_first_generation_validation");\n'
+            '            try {\n'
+            '                std::ifstream prev_fs(startup.admission_report + ".first.start");\n'
+            '                std::ifstream prev_ig(startup.admission_report + ".integrity");\n'
+            '                if (prev_fs && prev_ig) {\n'
+            '                    const auto j_fs = Json::parse(prev_fs);\n'
+            '                    const auto j_ig = Json::parse(prev_ig);\n'
+            '                    if (j_fs.is_object() && j_ig.is_object() &&\n'
+            '                        j_fs.value("model_receipt_sha256", std::string()) == gate.at("model_receipt_sha256").get<std::string>() &&\n'
+            '                        j_ig.value("schema", std::string()) == "ps5-qwen-model-integrity-v1" &&\n'
+            '                        j_ig.value("all_SHA256_matched", false) == true) {\n'
+            '                        qwen4_reused_same_receipt_integrity = true;\n'
+            '                        qwen4_reused_verified_files = j_ig.value("files_verified", std::size_t(0));\n'
+            '                        qwen4_reused_verified_bytes = j_ig.value("verified_file_bytes", std::uint64_t(0));\n'
+            '                        qwen4_reused_elapsed_ms = j_ig.value("verification_elapsed_ms", std::uint64_t(0));\n'
+            '                    }\n'
+            '                }\n'
+            '            } catch (...) {\n'
+            '                qwen4_reused_same_receipt_integrity = false;\n'
+            '            }\n'
+            '            write_fresh_report(startup.admission_report + ".first.start", {',
+            "qwen4_probe_prior_on_console_integrity",
+        ),
+        (
+            "            if (!prior_integrity) {\n"
+            '            qwen_native_stage("model_file_integrity_started_before_backend_initialization");resident_sample("stage_6");',
+            "            const bool qwen4_skip_payload_sha = (\n"
+            "                qwen4_reused_same_receipt_integrity &&\n"
+            '                qwen4_reused_verified_files == receipt.at("files").size() &&\n'
+            "                qwen4_reused_verified_bytes == expected_mapped_files);\n"
+            "            if (!prior_integrity && !qwen4_skip_payload_sha) {\n"
+            '            qwen_native_stage("model_file_integrity_started_before_backend_initialization");resident_sample("stage_6");',
+            "qwen4_reuse_same_receipt_console_sha256",
+        ),
+        (
+            '            {"payload_SHA_computed_in_this_run",!prior_integrity},',
+            '            {"payload_SHA_computed_in_this_run",!prior_integrity && !(qwen4_reused_same_receipt_integrity && qwen4_reused_verified_files == receipt.at("files").size() && qwen4_reused_verified_bytes == expected_mapped_files)},\n'
+            '            {"prior_same_receipt_console_elapsed_ms", qwen4_reused_same_receipt_integrity ? Json(qwen4_reused_elapsed_ms) : Json(nullptr)},',
+            "qwen4_integrity_report_reuse_flag",
+        ),
+        (
             '        const auto &buffer_proof=policy.at("native_resident_buffer_qualification");\n'
             '        (void)buffer_proof;\n'
             '        const auto &worker_proof=policy.at("native_resident_worker_qualification");',
@@ -636,6 +705,7 @@ def rewrite_vfs_overlay(
             "bootstrap_journal_path.h",
             "completed_expert_routes.h",
             "decode_prefill_protection.h",
+            "device_buffer_budget.h",
             "direct_gpu_bundle_io.h",
             "direct_gpu_bundle_io.inc",
             "first_generation_policy.h",
@@ -644,7 +714,9 @@ def rewrite_vfs_overlay(
             "moe_residency_codec.h",
             "predictive_model_geometry.h",
             "resident_output_q8_cache_reset.h",
+            "resident_output_q8_profile.h",
             "resident_shader_integrity.h",
+            "resident_small_rows.inc",
             "resident_weight_retention.h",
             "scheduler_slot_maps.h",
             "uma_stream_read.h",
@@ -806,6 +878,10 @@ def build_link_command(
     for wrap_flag in ("--wrap=open", "--wrap=close", "--wrap=pread", "--wrap=_ZN8qwen_app18DeviceBufferBudget7reserveEm"):
         if wrap_flag not in ld:
             ld.insert(1, wrap_flag)
+    if owner_obj is not None:
+        slot_wrap = "--wrap=_ZN8qwen_app17SchedulerSlotMaps22bind_before_allocationEP12ggml_backendPK11ggml_tensorPS3_i"
+        if slot_wrap not in ld:
+            ld.insert(1, slot_wrap)
     if vk_buffers_obj is not None:
         for wrap_flag in (
             "--wrap=ggml_backend_sched_graph_compute_async",

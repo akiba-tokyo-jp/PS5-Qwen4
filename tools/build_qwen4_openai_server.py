@@ -16,6 +16,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -41,6 +42,7 @@ API_OVERLAY_HEADERS = (
     "model_identity_namespace.h",
     "completed_expert_routes.h",
     "decode_prefill_protection.h",
+    "device_buffer_budget.h",
     "immutable_row_cache.h",
     "predictive_model_geometry.h",
     "resident_weight_retention.h",
@@ -53,8 +55,87 @@ API_OVERLAY_HEADERS = (
     "ple_precast_fusion.inc",
     "moe_residency_codec.h",
     "resident_output_q8_cache_reset.h",
+    "resident_output_q8_profile.h",
+    "resident_small_rows.inc",
     "qwen_vk_fused_hooks.inc",
 )
+
+
+def generate_qwen4_mapped_source_reader_header(mapped_source_h_text: str) -> str:
+    """Derive Qwen4MappedSourceReader with O(1) range_hint_ lookup and 256B/4096B ImmutableRowCache."""
+    begin = mapped_source_h_text.index("class MappedSourceReader {")
+    end = mapped_source_h_text.index("\n// The native provider allocates exactly one aligned window.", begin)
+    body = re.sub(r"\bMappedSourceReader\b", "Qwen4MappedSourceReader", mapped_source_h_text[begin:end])
+
+    range_decl = "    struct Range { std::uintptr_t at; std::uint64_t bytes, offset; std::size_t file, owner; };"
+    body = base._require_replace(body, range_decl, "", "qwen4_reader_orig_range_decl")
+    body, count = re.subn(r"std::find_if\(ranges_\.begin\(\),\s*ranges_\.end\(\),", "candidate_range(", body)
+    if count != 9:
+        raise ValueError(f"Expected 9 range lookup sites in mapped_source.h, found {count}")
+
+    helper = "\n".join([
+        "class Qwen4MappedSourceReader {",
+        "    struct Range { std::uintptr_t at; std::uint64_t bytes, offset; std::size_t file, owner; };",
+        "    mutable std::atomic<std::size_t> range_hint_{SIZE_MAX};",
+        "    mutable std::atomic<std::uint64_t> range_lookups_{0}, range_hint_hits_{0};",
+        "    template <class Predicate>",
+        "    std::vector<Range>::const_iterator candidate_range(Predicate matches) const {",
+        "        range_lookups_.fetch_add(1, std::memory_order_relaxed);",
+        "        if (Q2_reader_candidate_mode.load(std::memory_order_relaxed) == 1) {",
+        "            const auto index = range_hint_.load(std::memory_order_relaxed);",
+        "            if (index < ranges_.size() && matches(ranges_[index])) {",
+        "                range_hint_hits_.fetch_add(1, std::memory_order_relaxed);",
+        "                return ranges_.cbegin() + index;",
+        "            }",
+        "        }",
+        "        const auto result = std::find_if(ranges_.cbegin(), ranges_.cend(), matches);",
+        "        if (result != ranges_.cend()) {",
+        "            range_hint_.store(std::size_t(result - ranges_.cbegin()), std::memory_order_relaxed);",
+        "        }",
+        "        return result;",
+        "    }",
+        "    qwen_app::ImmutableRowCache row_cache_;",
+        "    bool row_cache_selected_ = true;",
+    ])
+    body = base._require_replace(body, "class Qwen4MappedSourceReader {", helper, "qwen4_reader_class_head")
+    body = base._require_replace(
+        body,
+        "public:\n",
+        "\n".join([
+            "public:",
+            "    std::array<std::uint64_t, 3> candidate_stats() const {",
+            "        return {range_hint_hits_.load(std::memory_order_relaxed), range_lookups_.load(std::memory_order_relaxed), 0};",
+            "    }",
+            "    void select_row_cache(bool enabled, bool clear) {",
+            "        require_completed_window();",
+            "        if (clear) row_cache_.clear();",
+            "        row_cache_selected_ = enabled;",
+            "    }",
+            "    std::array<std::uint64_t, 2> row_cache_stats() const { return row_cache_.stats(); }",
+            '#include "resident_small_rows.inc"',
+            "",
+        ]),
+        "qwen4_reader_public_methods",
+    )
+    body = base._require_replace(
+        body,
+        "        ranges_ = std::move(kept); ++stats_.retired_ranges;",
+        "        range_hint_.store(SIZE_MAX, std::memory_order_relaxed);\n        ranges_ = std::move(kept); ++stats_.retired_ranges;",
+        "qwen4_reader_reset_hint_on_unmap",
+    )
+    return "\n".join([
+        "// SPDX-License-Identifier: MIT",
+        "#pragma once",
+        "#include <atomic>",
+        '#include "mapped_source.h"',
+        '#include "immutable_row_cache.h"',
+        "#define QWEN_IMMUTABLE_ROW_CACHE 1",
+        "namespace qwen_app {",
+        "inline std::atomic<unsigned> Q2_reader_candidate_mode{1};",
+        body,
+        "} // namespace qwen_app",
+        "",
+    ])
 
 
 def validate_qwen4_repo_isolation_contracts() -> tuple[dict, dict, dict]:
@@ -303,6 +384,85 @@ def build_qwen4_selfs(
     )
     if miss_ss:
         raise RuntimeError(f"Qwen4 shader session object missing required symbols: {sorted(miss_ss)}")
+
+    # 0c2. Qwen4 mapped_source owner object (7.00 GiB post-load device budget, 256B/4096B row cache, no legacy Q2 probe files).
+    qwen4_reader_hdr = out_dir / "qwen4_mapped_source_reader.private.h"
+    qwen4_reader_hdr.write_text(
+        generate_qwen4_mapped_source_reader_header((app_inc / "mapped_source.h").read_text(encoding="utf-8")),
+        encoding="utf-8",
+        newline="\n",
+    )
+    qwen4_owner_cpp = out_dir / "qwen4_api_mapped_source.private.cpp"
+    qwen4_owner_cpp.write_text(
+        (app_inc / "qwen4_mapped_source.cpp").read_text(encoding="utf-8"),
+        encoding="utf-8",
+        newline="\n",
+    )
+    qwen4_owner_obj = out_dir / "qwen4_api_owner.o"
+    cc_owner = [
+        str(llvm_bin / "clang++.exe"),
+        "--no-default-config",
+        "--target=x86_64-sie-ps5",
+        "-fno-stack-protector",
+        "-fno-plt",
+        "-femulated-tls",
+        "-fdenormal-fp-math=ieee",
+        "-fPIC",
+        "-std=c++17",
+        "-O1",
+        "-DNDEBUG",
+        "-fvisibility-nodllstorageclass=default",
+        "-fexceptions",
+        "-fcxx-exceptions",
+        "-frtti",
+        "-nostdinc++",
+        "-isystem",
+        str(sdk_inc / "c++/v1"),
+        "-isystem",
+        str(sdk_inc),
+        "-DQWEN_NATIVE_PLATFORM=1",
+        "-DQWEN4_NATIVE_TITLE=1",
+        "-I",
+        str(out_dir),
+        "-I",
+        str(api_overlay),
+        "-I",
+        str(p1_dir),
+        "-I",
+        str(app_inc),
+        "-I",
+        str(llama_src / "include"),
+        "-I",
+        str(llama_src / "ggml/include"),
+        "-I",
+        str(llama_src / "common"),
+        "-I",
+        str(llama_src / "vendor/hash"),
+        "-I",
+        str(llama_src / "src"),
+        "-I",
+        str(llama_src / "vendor"),
+        "-I",
+        str(llama_src / "vendor/nlohmann"),
+        "-I",
+        str(llama_src / "vendor/cpp-httplib"),
+        "-c",
+        str(qwen4_owner_cpp),
+        "-o",
+        str(qwen4_owner_obj),
+    ]
+    res_ow = subprocess.run(
+        cc_owner,
+        env=env,
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+        timeout=120,
+    )
+    if res_ow.returncode != 0:
+        raise RuntimeError(f"Qwen4 mapped_source owner compile failed ({res_ow.returncode}):\n{res_ow.stderr[-4000:]}")
+    if b"qwen-Q2-bundle-probe-" in qwen4_owner_obj.read_bytes() or b"qwen-full-bundles-" in qwen4_owner_obj.read_bytes():
+        raise RuntimeError("Compiled qwen4_owner_obj still references legacy Qwen3.8 bundle paths")
 
     # 0d. Qwen4 libllama archive overlay with tokenizer.ggml.pre == "qwen4" (ignore_merges = true).
     orig_libllama_path = Path(
@@ -717,7 +877,7 @@ def build_qwen4_selfs(
             entry_obj,
             pie_elf,
             remap,
-            owner_obj=owner_object.resolve() if owner_object else None,
+            owner_obj=owner_object.resolve() if owner_object else qwen4_owner_obj,
             identities_obj=identities_object.resolve() if identities_object else None,
             capture_obj=capture_obj,
             cache_obj=cache_obj,

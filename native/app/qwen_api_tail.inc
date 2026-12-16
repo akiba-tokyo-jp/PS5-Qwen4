@@ -105,7 +105,7 @@
             qwen_app_select_Q2_reader(1);
 #if defined(QWEN4_NATIVE_TITLE)
             qwen_app_select_Q2_bundle(false);
-            qwen_app_select_Q2_normal_IO(5);
+            qwen_app_select_Q2_normal_IO(0);
 #else
             qwen_app_select_Q2_bundle(true);
             qwen_app_select_Q2_normal_IO(5);
@@ -122,6 +122,7 @@
             qwen_native_driver_begin();
             qwen_app_select_Q2_probation(true);
             qwen_app_select_Q2_temporal(0);
+            if (qwen_app_small_rows_select) qwen_app_small_rows_select(true);
             qwen_app_row_cache_select(true, true);
             qwen_app_protection_begin(true, true);
 #if defined(QWEN4_NATIVE_TITLE)
@@ -305,9 +306,18 @@
             {
                 std::uint64_t ple_precast = 0, ple_joined = 0;
                 qwen_ple_fusion_stats(&ple_precast, &ple_joined);
+                std::uint64_t rc_st[2]{};
+                std::uint64_t sr_st[5]{};
+                if (qwen_app_row_cache_stats) qwen_app_row_cache_stats(rc_st);
+                if (qwen_app_small_rows_stats) qwen_app_small_rows_stats(sr_st);
                 ex["ple_fusion"] = {
                     {"precast_graph_hits", ple_precast},
-                    {"joined_kv_graph_hits", ple_joined}
+                    {"joined_kv_graph_hits", ple_joined},
+                    {"row_cache_hits", rc_st[0]},
+                    {"row_cache_misses", rc_st[1]},
+                    {"small_row_batches", sr_st[0]},
+                    {"small_row_logical_rows", sr_st[1]},
+                    {"small_row_physical_groups", sr_st[2]}
                 };
             }
             {
@@ -386,7 +396,7 @@
             qwen_app_select_Q2_reader(1);
 #if defined(QWEN4_NATIVE_TITLE)
             qwen_app_select_Q2_bundle(false);
-            qwen_app_select_Q2_normal_IO(5);
+            qwen_app_select_Q2_normal_IO(0);
 #else
             qwen_app_select_Q2_bundle(true);
             qwen_app_select_Q2_normal_IO(5);
@@ -404,6 +414,7 @@
                 qwen_native_driver_begin();
                 qwen_app_select_Q2_probation(true);
                 qwen_app_select_Q2_temporal(0);
+                if (qwen_app_small_rows_select) qwen_app_small_rows_select(true);
                 qwen_app_row_cache_select(true, true);
                 qwen_app_protection_begin(true, true);
 #if defined(QWEN4_NATIVE_TITLE)
