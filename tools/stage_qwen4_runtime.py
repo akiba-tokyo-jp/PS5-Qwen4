@@ -78,27 +78,37 @@ def _sanitize_model_receipt(raw_receipt: dict) -> dict:
 
 def _build_qwen4_param_json() -> dict:
     return {
+        "titleId": "PPSA99194",
+        "conceptId": "99194",
+        "contentId": "IV0000-PPSA99194_00-PS5QWEN435BA3B01",
+        "contentVersion": "01.000.000",
+        "masterVersion": "01.00",
         "applicationCategoryType": 0,
-        "applicationDrmType": "standard",
+        "applicationDrmType": "free",
+        "contentBadgeType": 1,
+        "ageLevel": {"default": 0},
         "attribute": 0,
         "attribute2": 0,
         "attribute3": 0,
-        "conceptId": "99194",
-        "contentBadgeType": 0,
-        "contentId": "IV9999-PPSA99194_00-PS5QWEN435BA3B00",
-        "contentVersion": "01.000.000",
-        "downloadDataSize": 0,
+        "gameIntent": {
+            "permittedIntents": [
+                {"intentType": "launchActivity"},
+            ]
+        },
         "localizedParameters": {
             "defaultLanguage": "en-US",
             "en-US": {"titleName": "PS5 Qwen 4 (35B-A3B)"},
             "ja-JP": {"titleName": "PS5 Qwen 4 (35B-A3B)"},
         },
-        "masterVersion": "01.00",
-        "pubtools": {"creationDate": "2026-12-16 00:00:00", "toolVersion": "1.00"},
-        "requiredSystemSoftwareVersion": "0x0100000000000000",
-        "sdkVersion": "0x0100000000000000",
-        "titleId": "PPSA99194",
-        "versionFileUri": "https://127.0.0.1/version.xml",
+        "amm": {
+            "multimapVaRangeInGib": 512,
+            "pagetableMemorySizeInMib": 256,
+            "vaRangeInGib": 512,
+        },
+        "kernel": {
+            "cpuPageTableSize": 268435456,
+            "gpuPageTableSize": 268435456,
+        },
     }
 
 
@@ -353,6 +363,7 @@ def stage_qwen4_runtime_tree(
     packed_profile_dir: Path | None = None,
     shader_storage_path: Path | None = None,
     libc_prx_path: Path | None = None,
+    icon_png_path: Path | None = None,
     enable_live_console_policy: bool = False,
 ) -> dict:
     """Assemble a verified host staging directory for PS5 Title PPSA99194 (/app0/qwen4-runtime)."""
@@ -405,6 +416,14 @@ def stage_qwen4_runtime_tree(
         mod_dir.mkdir(parents=True, exist_ok=True)
         _link_or_copy(lprx, mod_dir / "libc.prx")
         libc_staged = True
+
+    icon_staged = False
+    if icon_png_path is not None:
+        ipng = icon_png_path.resolve()
+        if not ipng.is_file():
+            raise FileNotFoundError(f"icon0.png not found: {ipng}")
+        _link_or_copy(ipng, sce_sys_dir / "icon0.png")
+        icon_staged = True
 
     shader_storage_staged = False
     shader_sha = ""
@@ -529,6 +548,7 @@ def stage_qwen4_runtime_tree(
         "bundle_parts_staged": packed_bundle_parts,
         "shader_storage_staged": shader_storage_staged,
         "libc_prx_staged": libc_staged,
+        "icon_png_staged": icon_staged,
         "run_id": run_id,
         "console_operations_enabled": bool(enable_live_console_policy),
         "PS5_operations": 0,
@@ -552,6 +572,7 @@ def main() -> None:
     parser.add_argument("--packed-profile", type=Path, default=None, help="Optional packed GGUF/bundle directory")
     parser.add_argument("--shader-storage", type=Path, default=None, help="Optional external shader-storage-*.bin")
     parser.add_argument("--libc-prx", type=Path, default=None, help="Optional sce_module/libc.prx")
+    parser.add_argument("--icon-png", type=Path, default=None, help="Optional sce_sys/icon0.png")
     parser.add_argument(
         "--enable-live-console-policy",
         action="store_true",
@@ -568,6 +589,7 @@ def main() -> None:
         packed_profile_dir=args.packed_profile,
         shader_storage_path=args.shader_storage,
         libc_prx_path=args.libc_prx,
+        icon_png_path=args.icon_png,
         enable_live_console_policy=args.enable_live_console_policy,
     )
     print(json.dumps(rec), flush=True)
