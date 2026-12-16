@@ -740,7 +740,7 @@ def build_qwen4_selfs(
             (b"/app0/qwen4-runtime/entry-b", "qwen4 preinit bootstrap journal path"),
             (b"/app0/qwen4-runtime/shader-storage-", "qwen4 external shader storage path"),
             (b"ps5-qwen4-first-generation-v1", "qwen4 first-generation policy schema"),
-            (b"ps5-qwen4-model-receipt-v1", "qwen4 model-receipt schema"),
+            (b"ps5-qwen4-profile-conversion-v1", "qwen4 profile conversion receipt schema"),
             (b"Q4MOER01", "qwen4 MoE residency codec magic"),
             (b"Q4PXSSD1", "qwen4 SSD prefix cache magic"),
         ):
