@@ -47,7 +47,53 @@ class NativeReads final : public qwen_app::SourceReadOps {
     std::unique_ptr<qwen_app::StreamingReadPool> stream_pool_;
     std::unique_ptr<qwen_app::SourceContentionMonitor> probe_;
     bool selected_schedule_ = false;
+    static constexpr std::size_t kMaxLaneFdGroups = 4;
+    std::array<std::atomic<int>, kMaxLaneFdGroups> lane_primary_{};
+    std::array<std::array<std::atomic<int>, 4>, kMaxLaneFdGroups> lane_fds_{};
+    std::array<std::string, kMaxLaneFdGroups> lane_paths_{};
+    std::mutex lane_open_mtx_;
 public:
+    NativeReads() noexcept {
+        for (std::size_t i = 0; i < kMaxLaneFdGroups; ++i) {
+            lane_primary_[i].store(-1, std::memory_order_relaxed);
+            for (unsigned l = 0; l < 4; ++l) {
+                lane_fds_[i][l].store(-1, std::memory_order_relaxed);
+            }
+        }
+    }
+    int resolve_lane_fd(unsigned lane, int primary_fd) noexcept {
+        const unsigned idx = lane & 3u;
+        if (idx == 0u || primary_fd < 0) return primary_fd;
+        for (std::size_t i = 0; i < kMaxLaneFdGroups; ++i) {
+            if (lane_primary_[i].load(std::memory_order_acquire) == primary_fd) {
+                int lfd = lane_fds_[i][idx].load(std::memory_order_acquire);
+                if (lfd >= 0) return lfd;
+                if (lfd == -1) {
+                    std::lock_guard<std::mutex> lk(lane_open_mtx_);
+                    if (lane_primary_[i].load(std::memory_order_acquire) != primary_fd) break;
+                    lfd = lane_fds_[i][idx].load(std::memory_order_relaxed);
+                    if (lfd == -1 && !lane_paths_[i].empty()) {
+                        struct stat st_p{};
+                        int extra = open(lane_paths_[i].c_str(), O_RDONLY | O_NOFOLLOW | O_DIRECT);
+                        if (extra >= 0) {
+                            struct stat st_e{};
+                            if (fstat(primary_fd, &st_p) != 0 || fstat(extra, &st_e) != 0 ||
+                                st_p.st_dev != st_e.st_dev || st_p.st_ino != st_e.st_ino) {
+                                (void)close(extra);
+                                extra = -2;
+                            }
+                        } else {
+                            extra = -2;
+                        }
+                        lane_fds_[i][idx].store(extra, std::memory_order_release);
+                        lfd = extra;
+                    }
+                }
+                return lfd >= 0 ? lfd : primary_fd;
+            }
+        }
+        return primary_fd;
+    }
     void require_metadata_idle() {
         if (parallel_) parallel_->require_completed();
         if (stream_pool_) stream_pool_->require_completed();
@@ -78,8 +124,8 @@ public:
         parallel_ = std::make_unique<qwen_app::PairedSourceIO>(*this);
         parallel_->start();
         stream_pool_ = std::make_unique<qwen_app::StreamingReadPool>(
-            [this](const qwen_app::BoundedReadRequest & r) {
-                return read_at(r.fd, r.target, r.bytes, r.offset);
+            [this](unsigned lane, const qwen_app::BoundedReadRequest & r) {
+                return read_at_lane(lane, r.fd, r.target, r.bytes, r.offset);
             });
         stream_pool_->start();
     }
@@ -150,8 +196,50 @@ public:
             std::uint64_t(info.st_mtim.tv_sec), std::uint64_t(info.st_mtim.tv_nsec),
             std::uint64_t(info.st_ctim.tv_sec), std::uint64_t(info.st_ctim.tv_nsec)};
     }
-    int open_direct(const std::string & path) override { return open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_DIRECT); }
-    bool close_file(int fd) override { return close(fd) == 0; }
+    int open_direct(const std::string & path) override {
+        const int fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_DIRECT);
+        if (fd < 0) return fd;
+        struct stat st{};
+        if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= (8ll << 30)) {
+            std::lock_guard<std::mutex> lk(lane_open_mtx_);
+            for (std::size_t i = 0; i < kMaxLaneFdGroups; ++i) {
+                int expected = -1;
+                if (lane_primary_[i].compare_exchange_strong(expected, -2, std::memory_order_acq_rel)) {
+                    lane_paths_[i] = path;
+                    lane_fds_[i][0].store(fd, std::memory_order_relaxed);
+                    for (unsigned l = 1; l < 4; ++l) {
+                        lane_fds_[i][l].store(-1, std::memory_order_relaxed);
+                    }
+                    lane_primary_[i].store(fd, std::memory_order_release);
+                    break;
+                }
+            }
+        }
+        return fd;
+    }
+    bool close_file(int fd) override {
+        if (fd >= 0) {
+            std::lock_guard<std::mutex> lk(lane_open_mtx_);
+            for (std::size_t i = 0; i < kMaxLaneFdGroups; ++i) {
+                if (lane_primary_[i].load(std::memory_order_acquire) == fd) {
+                    lane_primary_[i].store(-2, std::memory_order_release);
+                    for (unsigned l = 1; l < 4; ++l) {
+                        const int extra = lane_fds_[i][l].exchange(-1, std::memory_order_acq_rel);
+                        if (extra >= 0 && extra != fd) {
+                            (void)close(extra);
+                        }
+                    }
+                    lane_fds_[i][0].store(-1, std::memory_order_relaxed);
+                    lane_paths_[i].clear();
+                    lane_primary_[i].store(-1, std::memory_order_release);
+                }
+            }
+        }
+        return close(fd) == 0;
+    }
+    std::int64_t read_at_lane(unsigned lane, int fd, void * target, std::size_t bytes, std::uint64_t offset) {
+        return read_at(resolve_lane_fd(lane, fd), target, bytes, offset);
+    }
     std::int64_t read_at(int fd, void * target, std::size_t bytes, std::uint64_t offset) override {
         static_assert(sizeof(off_t) == 8, "Original model source offsets require 64-bit native I/O");
         if (bytes > qwen_app::model_read_window || offset > std::uint64_t(std::numeric_limits<off_t>::max()))

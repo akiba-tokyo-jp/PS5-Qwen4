@@ -57,6 +57,8 @@ API_OVERLAY_HEADERS = (
     "resident_output_q8_cache_reset.h",
     "resident_output_q8_profile.h",
     "resident_small_rows.inc",
+    "expert_routing_experiment.h",
+    "expert_routing_policy.h",
     "qwen_vk_fused_hooks.inc",
 )
 

@@ -42,6 +42,68 @@ bool upload_small_rows(const std::array<std::uintptr_t,8>&addresses,
         }
         group[i]=groups-1;
     }
+#if defined(QWEN4_NATIVE_TITLE)
+    if(groups==0){
+        std::uint64_t consumer_ns=0;
+        {ProfileScope timing(consumer_ns);
+         for(unsigned i=0;i<count;++i)consume(i,cached[i]);}
+        stats_.consumer_ns+=consumer_ns;
+        stats_.bytes+=count*bytes;stats_.chunks+=count;++stats_.parallel_batches;
+        ++counters[0];counters[1]+=count;counters[3]+=count*bytes;
+        stats_.completed_windows+=count;
+        return true;
+    }
+    for(unsigned i=0;i<groups;++i){
+        if(i>0&&group_file[i]==group_file[i-1]){
+            requests[i].fd=requests[i-1].fd;
+        }else{
+            ProfileScope timing(stats_.handle_ns);
+            requests[i].fd=handle(group_file[i]);
+        }
+    }
+    {ProfileScope timing(stats_.headroom_ns);
+     if(ops_.system_headroom()<model_read_system_reserve+model_read_flexible_metadata_margin)
+         fail("Small-row batch cannot preserve system memory reserves");}
+    std::array<void*,4>leases{};
+    for(unsigned i=0;i<4;++i)leases[i]=static_cast<unsigned char*>(scratch_)+i*(model_read_window/4);
+    busy_=true;pending_windows_=count;
+    std::uint64_t consumer_ns=0;unsigned used=0,returned=0;
+    try{
+        for(unsigned i=0;i<count;++i)if(cached[i]){
+            ProfileScope timing(consumer_ns);
+            consume(i,cached[i]);++used;
+        }
+        const auto before=[&](unsigned g){
+            if(g>=groups)fail("Small-row batch index out of bounds");
+        };
+        const auto use=[&](unsigned g,const void*target,std::int64_t got){
+            if(g>=groups||got!=std::int64_t(requests[g].bytes))
+                fail("Small-row batch returned incomplete input");
+            {ProfileScope timing(consumer_ns);
+             for(unsigned i=0;i<count;++i)if(!cached[i]&&group[i]==g){
+                 const void*row=static_cast<const unsigned char*>(target)+(offset[i]-requests[g].offset);
+                 consume(i,row);++used;
+#ifdef QWEN_IMMUTABLE_ROW_CACHE
+                 if(row_cache_selected_&&(bytes==256||bytes==320||bytes==4096||bytes==5120))row_cache_.put(files[i],offset[i],bytes,row);
+#endif
+             }}
+            ++returned;++stats_.physical_read_calls;stats_.physical_read_bytes+=requests[g].bytes;
+            stats_.maximum_chunk=std::max<std::uint64_t>(stats_.maximum_chunk,requests[g].bytes);
+            counters[4]+=requests[g].bytes;
+        };
+        const auto started=ProfileClock::now();const auto hit_consumer_ns=consumer_ns;
+        execute(requests,groups,leases,before,use);
+        const auto elapsed=profile_elapsed_ns(started);
+        const auto miss_consumer_ns=consumer_ns-hit_consumer_ns;
+        if(used!=count||returned!=groups)
+            fail("Small-row batch completion counters differ");
+        stats_.read_ns+=(elapsed>miss_consumer_ns)?(elapsed-miss_consumer_ns):0;
+        stats_.consumer_ns+=consumer_ns;
+        stats_.bytes+=count*bytes;stats_.chunks+=count;++stats_.parallel_batches;
+        ++counters[0];counters[1]+=count;counters[2]+=groups;counters[3]+=count*bytes;
+        consumer_started_=ProfileClock::now();completed();return true;
+    }catch(...){failed_=true;throw;}
+#else
     for(unsigned i=0;i<groups;++i)for(unsigned j=0;j<i;++j)
         if(!source_schedule_parallel(files_[group_file[i]].identity,requests[i].offset,requests[i].bytes,
             files_[group_file[j]].identity,requests[j].offset,requests[j].bytes))return false;
@@ -95,4 +157,5 @@ bool upload_small_rows(const std::array<std::uintptr_t,8>&addresses,
         ++counters[0];counters[1]+=count;counters[2]+=groups;counters[3]+=count*bytes;
         consumer_started_=ProfileClock::now();completed();return true;
     }catch(...){failed_=true;throw;}
+#endif
 }

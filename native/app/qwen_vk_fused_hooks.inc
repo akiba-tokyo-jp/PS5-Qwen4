@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Fused PS5 gfx1013 Wave64 GDN Vulkan pipeline dispatch hooks + Zero-Node Canonical-32 Multi-Chunk Prefill wrappers.
 #include "qwen_gdn_fused_spv.h"
+#include "expert_routing_policy.h"
 #include <array>
 #include <atomic>
 #include <cmath>
@@ -52,6 +53,14 @@ void __wrap__Z18ggml_vk_flash_attnP23ggml_backend_vk_contextRNSt3__110shared_ptr
     const ggml_tensor * q, const ggml_tensor * k, const ggml_tensor * v,
     const ggml_tensor * mask, const ggml_tensor * sinks, ggml_tensor * dst)
     asm("__wrap__Z18ggml_vk_flash_attnP23ggml_backend_vk_contextRNSt3__110shared_ptrI17vk_context_structEEPK11ggml_tensorS8_S8_S8_S8_PS6_");
+
+void __real__Z16ggml_vk_topk_moeP23ggml_backend_vk_contextRNSt3__110shared_ptrI17vk_context_structEEP11ggml_cgraphi(
+    ggml_backend_vk_context * ctx, vk_context & subctx, ggml_cgraph * cgraph, int node_idx)
+    asm("__real__Z16ggml_vk_topk_moeP23ggml_backend_vk_contextRNSt3__110shared_ptrI17vk_context_structEEP11ggml_cgraphi");
+
+void __wrap__Z16ggml_vk_topk_moeP23ggml_backend_vk_contextRNSt3__110shared_ptrI17vk_context_structEEP11ggml_cgraphi(
+    ggml_backend_vk_context * ctx, vk_context & subctx, ggml_cgraph * cgraph, int node_idx)
+    asm("__wrap__Z16ggml_vk_topk_moeP23ggml_backend_vk_contextRNSt3__110shared_ptrI17vk_context_structEEP11ggml_cgraphi");
 
 namespace {
 
@@ -135,6 +144,7 @@ struct QwenGdnFusedPipelines {
 static QwenGdnFusedPipelines g_qwen_gdn_pipes;
 static std::mutex g_qwen_gdn_pipe_mtx;
 static std::atomic<uint64_t> g_qwen_gdn_counts[5]{};
+static std::atomic<uint64_t> g_qwen_gpu_cache_rank_dispatches{0};
 
 static vk_pipeline qwen_create_raw_spv_pipeline(
     vk_device & device,
@@ -242,6 +252,10 @@ extern "C" __attribute__((visibility("default"))) void qwen_gdn_fused_stats(uint
     for (int i = 0; i < 3; ++i) {
         out3[i] = g_qwen_gdn_counts[i].load(std::memory_order_relaxed);
     }
+}
+
+extern "C" __attribute__((visibility("default"))) uint64_t qwen_gpu_cache_rank_dispatch_count() noexcept {
+    return g_qwen_gpu_cache_rank_dispatches.load(std::memory_order_relaxed);
 }
 
 void __wrap__Z15ggml_vk_upscaleP23ggml_backend_vk_contextRNSt3__110shared_ptrI17vk_context_structEEPK11ggml_tensorPS6_(
@@ -590,4 +604,87 @@ void __wrap__Z18ggml_vk_flash_attnP23ggml_backend_vk_contextRNSt3__110shared_ptr
     }
     __real__Z18ggml_vk_flash_attnP23ggml_backend_vk_contextRNSt3__110shared_ptrI17vk_context_structEEPK11ggml_tensorS8_S8_S8_S8_PS6_(
         ctx, subctx, q, k, v, mask, sinks, dst);
+}
+
+void __wrap__Z16ggml_vk_topk_moeP23ggml_backend_vk_contextRNSt3__110shared_ptrI17vk_context_structEEP11ggml_cgraphi(
+    ggml_backend_vk_context * ctx, vk_context & subctx, ggml_cgraph * cgraph, int node_idx)
+{
+    if (ctx && cgraph && node_idx >= 0 &&
+        node_idx + 7 < cgraph->n_nodes &&
+        node_idx + ctx->num_additional_fused_ops < cgraph->n_nodes &&
+        ctx->fused_topk_moe_mode == TOPK_MOE_EARLY_SOFTMAX_NORM &&
+        qwen_app::routing_policy(qwen_app_route_mode()).cache_rank)
+    {
+        ggml_tensor * prob_node = cgraph->nodes[node_idx];
+        ggml_tensor * clamp = cgraph->nodes[node_idx + 7];
+        auto * owner = qwen_app::scheduler_slot_map_owner;
+        if (prob_node && clamp && clamp->op == GGML_OP_CLAMP && owner &&
+            std::strncmp(prob_node->name, "ffn_moe_probs-", 14) == 0)
+        {
+            const float clamp_max = ggml_get_op_params_f32(clamp, 1);
+            const char * p = prob_node->name + 14;
+            unsigned il = 0;
+            bool ok_il = (*p >= '0' && *p <= '9');
+            while (ok_il && *p >= '0' && *p <= '9') {
+                il = il * 10u + unsigned(*p - '0');
+                ++p;
+                if (il >= 64u) ok_il = false;
+            }
+            if (ok_il && *p == '\0' && std::isfinite(clamp_max) && il < owner->layer_count()) {
+                const ggml_tensor * slot_map = owner->device_map_tensor(il);
+                ggml_tensor * logits = prob_node->src[0];
+                ggml_tensor * weights = cgraph->nodes[node_idx + ctx->num_additional_fused_ops];
+                ggml_tensor * ids = cgraph->nodes[node_idx + 3];
+                if (slot_map && slot_map->buffer && logits && weights && ids &&
+                    logits->type == GGML_TYPE_F32 &&
+                    weights->type == GGML_TYPE_F32 &&
+                    ids->type == GGML_TYPE_I32 &&
+                    logits->ne[0] == static_cast<int64_t>(owner->expert_count()) &&
+                    logits->ne[1] >= 1 && logits->ne[1] <= 2 &&
+                    weights->ne[1] <= logits->ne[0])
+                {
+                    const uint32_t idx = static_cast<uint32_t>(std::ceil(std::log2(float(prob_node->ne[0]))));
+                    if (idx < num_topk_moe_pipelines) {
+                        const bool use_push = prob_node->ne[0] != (1u << idx);
+                        vk_pipeline & pipeline = ctx->device->pipeline_topk_moe[idx][use_push];
+                        _Z37ggml_pipeline_request_descriptor_setsP23ggml_backend_vk_contextRNSt3__110shared_ptrI18vk_pipeline_structEEj(
+                            ctx, pipeline, 1);
+
+                        const vk_subbuffer logits_buf  = _Z24ggml_vk_tensor_subbufferPK23ggml_backend_vk_contextPK11ggml_tensorb(ctx, logits, false);
+                        const vk_subbuffer slot_buf    = _Z24ggml_vk_tensor_subbufferPK23ggml_backend_vk_contextPK11ggml_tensorb(ctx, slot_map, true);
+                        const vk_subbuffer weights_buf = _Z24ggml_vk_tensor_subbufferPK23ggml_backend_vk_contextPK11ggml_tensorb(ctx, weights, false);
+                        const vk_subbuffer ids_buf     = _Z24ggml_vk_tensor_subbufferPK23ggml_backend_vk_contextPK11ggml_tensorb(ctx, ids, false);
+                        const uint32_t slot_off = static_cast<uint32_t>(get_misalign_bytes(ctx, slot_map) / sizeof(int32_t));
+
+                        vk_op_topk_moe_push_constants pc{};
+                        pc.n_rows         = static_cast<uint32_t>(logits->ne[1]);
+                        pc.n_experts_push = static_cast<uint32_t>(logits->ne[0]);
+                        pc.n_expert_used  = static_cast<uint32_t>(weights->ne[1]);
+                        pc.clamp_min      = ggml_get_op_params_f32(clamp, 0);
+                        pc.clamp_max      = clamp_max;
+                        pc.gating_func    = 0u;
+                        pc.has_bias       = 2u | (slot_off << 2);
+                        pc.with_norm      = 1u;
+                        if (ctx->fused_topk_moe_scale) {
+                            pc.output_scale = ggml_get_op_params_f32(weights, 0);
+                            pc.output_bias  = ggml_get_op_params_f32(weights, 1);
+                        } else {
+                            pc.output_scale = 1.0f;
+                            pc.output_bias  = 0.0f;
+                        }
+
+                        ggml_vk_dispatch_pipeline(
+                            ctx, subctx, pipeline,
+                            { logits_buf, slot_buf, weights_buf, ids_buf },
+                            pc,
+                            { (pc.n_rows + 3u) / 4u, 1u, 1u });
+                        g_qwen_gpu_cache_rank_dispatches.fetch_add(1, std::memory_order_relaxed);
+                        return;
+                    }
+                }
+            }
+        }
+    }
+    __real__Z16ggml_vk_topk_moeP23ggml_backend_vk_contextRNSt3__110shared_ptrI17vk_context_structEEP11ggml_cgraphi(
+        ctx, subctx, cgraph, node_idx);
 }

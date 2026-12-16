@@ -479,6 +479,97 @@ static bool verify_topk_moe_256_top8_0ulp() {
             if (sh_ids[k] != ref_ids[k]) return false;
             if (f2u(shader_w) != f2u(ref_w[k])) return false;
         }
+
+        // Also verify cache-aware residency tie-break mode ((has_bias & 3u) == 2u):
+        // signed slot_map >= 0 boosts selection_probs by 1.20f while preserving unmodified probs[] for output_weights!
+        std::array<std::int32_t, N_EXP> slot_map{};
+        slot_map.fill(-1);
+        for (unsigned e = 0; e < N_EXP; e += 3) slot_map[e] = static_cast<std::int32_t>(e * 7);
+        std::array<float, N_EXP> ref_sel_cr{};
+        for (unsigned e = 0; e < N_EXP; ++e) {
+            ref_sel_cr[e] = ref_probs[e] * (slot_map[e] >= 0 ? 1.20f : 1.0f);
+        }
+        std::array<unsigned, K_USED> ref_cr_ids{};
+        std::array<float, K_USED> ref_cr_w{};
+        for (unsigned k = 0; k < K_USED; ++k) {
+            float best_s = -std::numeric_limits<float>::infinity();
+            float best_p = 0.0f;
+            unsigned best_e = 0;
+            for (unsigned e = 0; e < N_EXP; ++e) {
+                if (ref_sel_cr[e] > best_s) {
+                    best_s = ref_sel_cr[e];
+                    best_p = ref_probs[e];
+                    best_e = e;
+                }
+            }
+            ref_cr_ids[k] = best_e;
+            ref_cr_w[k] = best_p;
+            ref_sel_cr[best_e] = -std::numeric_limits<float>::infinity();
+        }
+        std::array<float, WARP_SIZE> w_cr_lane{};
+        for (unsigned k = 0; k < K_USED; ++k) w_cr_lane[k] = ref_cr_w[k];
+        for (unsigned s = WARP_SIZE / 2; s > 0; s >>= 1) {
+            auto prev = w_cr_lane;
+            for (unsigned l = 0; l < WARP_SIZE; ++l) w_cr_lane[l] = prev[l] + prev[l ^ s];
+        }
+        float ref_cr_wsum = std::min(CLAMP_MAX, std::max(CLAMP_MIN, w_cr_lane[0]));
+        for (unsigned k = 0; k < K_USED; ++k) ref_cr_w[k] = ref_cr_w[k] / ref_cr_wsum;
+
+        for (unsigned l = 0; l < WARP_SIZE; ++l) {
+            for (unsigned i = 0; i < EPT; ++i) {
+                const unsigned exp_id = l + i * WARP_SIZE;
+                std::uint32_t raw_bits = 0;
+                std::memcpy(&raw_bits, &slot_map[exp_id], sizeof(std::uint32_t));
+                const bool resident = (static_cast<std::int32_t>(raw_bits) >= 0);
+                sel_probs[l][i] = probs[l][i] * (resident ? 1.20f : 1.0f);
+            }
+        }
+        std::array<float, WARP_SIZE> out_cr_w0{};
+        std::array<unsigned, K_USED> sh_cr_ids{};
+        for (unsigned k = 0; k < K_USED; ++k) {
+            std::array<float, WARP_SIZE> mv{}, mvs{};
+            std::array<unsigned, WARP_SIZE> me{};
+            for (unsigned l = 0; l < WARP_SIZE; ++l) {
+                mv[l] = probs[l][0];
+                mvs[l] = sel_probs[l][0];
+                me[l] = l;
+                for (unsigned i = 1; i < EPT; ++i) {
+                    const unsigned exp_id = l + i * WARP_SIZE;
+                    if (sel_probs[l][i] > mvs[l]) {
+                        mv[l] = probs[l][i];
+                        mvs[l] = sel_probs[l][i];
+                        me[l] = exp_id;
+                    }
+                }
+            }
+            for (unsigned mask = WARP_SIZE / 2; mask > 0; mask >>= 1) {
+                auto pmv = mv; auto pmvs = mvs; auto pme = me;
+                for (unsigned l = 0; l < WARP_SIZE; ++l) {
+                    const float v = pmv[l ^ mask];
+                    const float vs = pmvs[l ^ mask];
+                    const unsigned e = pme[l ^ mask];
+                    if (vs > mvs[l] || (vs == mvs[l] && e < me[l])) {
+                        mv[l] = v; mvs[l] = vs; me[l] = e;
+                    }
+                }
+            }
+            out_cr_w0[k] = mv[k];
+            const unsigned win_e = me[0];
+            sel_probs[win_e & (WARP_SIZE - 1)][win_e / WARP_SIZE] = -std::numeric_limits<float>::infinity();
+            sh_cr_ids[k] = win_e;
+        }
+        std::array<float, WARP_SIZE> lw_cr = out_cr_w0;
+        for (unsigned l = K_USED; l < WARP_SIZE; ++l) lw_cr[l] = 0.0f;
+        for (unsigned s = WARP_SIZE / 2; s > 0; s >>= 1) {
+            auto prev = lw_cr;
+            for (unsigned l = 0; l < WARP_SIZE; ++l) lw_cr[l] = prev[l] + prev[l ^ s];
+        }
+        float exact_cr_sum = lw_cr[0] < CLAMP_MIN ? CLAMP_MIN : (lw_cr[0] > CLAMP_MAX ? CLAMP_MAX : lw_cr[0]);
+        for (unsigned k = 0; k < K_USED; ++k) {
+            const float shader_w = out_cr_w0[k] / exact_cr_sum;
+            if (sh_cr_ids[k] != ref_cr_ids[k]) return false;
+            if (f2u(shader_w) != f2u(ref_cr_w[k])) return false;
+        }
     }
     return true;
 }

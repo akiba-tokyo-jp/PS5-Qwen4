@@ -113,6 +113,10 @@ public:
         if (context_) ggml_free(context_);
     }
     std::size_t expert_count() const noexcept { return experts_; }
+    std::size_t layer_count() const noexcept { return maps_.size(); }
+    const ggml_tensor * device_map_tensor(std::size_t layer) const noexcept {
+        return layer < maps_.size() ? maps_[layer] : nullptr;
+    }
     bool bind_before_allocation_qwen4(ggml_backend_t backend, const ggml_tensor * source,
                                       ggml_tensor * destination, int copy) {
         const auto found = std::find(sources_.begin(), sources_.end(), source);

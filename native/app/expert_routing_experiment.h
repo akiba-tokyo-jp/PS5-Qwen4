@@ -9,7 +9,7 @@ namespace qwen_app {
 // Ranking changes only; downstream mixture weights use the original probabilities.
 inline void cache_rank_scores(const float*source,float*target,const unsigned char*resident,
         std::size_t count,float bonus){
-    if(!source||!target||!resident||count!=512||!std::isfinite(bonus)||bonus<1||bonus>2)
+    if(!source||!target||!resident||(count!=256&&count!=512)||!std::isfinite(bonus)||bonus<1||bonus>2)
         throw std::invalid_argument("Bounded cache-aware ranking required");
     for(std::size_t i=0;i<count;++i){
         if(!std::isfinite(source[i])||source[i]<0)throw std::runtime_error("Finite nonnegative routing probabilities required");

@@ -97,6 +97,7 @@ def transform_candidate_entry(
         'extern "C" __attribute__((weak)) void qwen_ps5_shader_counts(std::uint64_t * counts, std::size_t capacity) noexcept;',
         'extern "C" __attribute__((weak)) void qwen_uma_read_stats(std::uint64_t * out_fast_calls, std::uint64_t * out_fast_bytes, std::uint64_t * out_fallback_calls) noexcept;',
         'extern "C" __attribute__((weak)) std::uint64_t qwen_m2b_fused_router_layer_count() noexcept;',
+        'extern "C" __attribute__((weak)) std::uint64_t qwen_gpu_cache_rank_dispatch_count() noexcept;',
         'extern "C" __attribute__((weak)) std::uint64_t qwen_vk_flops_cap_reset_count() noexcept;',
         'extern "C" __attribute__((weak)) void qwen_reset_vk_serialized_flops_cap() noexcept;',
         'extern "C" __attribute__((weak)) void qwen_post_submit_stats(std::uint64_t * out_stats);',
@@ -890,6 +891,7 @@ def build_link_command(
             "--wrap=_Z15ggml_vk_mul_matP23ggml_backend_vk_contextRNSt3__110shared_ptrI17vk_context_structEEPK11ggml_cgraphi",
             "--wrap=_Z18ggml_vk_mul_mat_idP23ggml_backend_vk_contextRNSt3__110shared_ptrI17vk_context_structEEPK11ggml_cgraphi",
             "--wrap=_Z18ggml_vk_flash_attnP23ggml_backend_vk_contextRNSt3__110shared_ptrI17vk_context_structEEPK11ggml_tensorS8_S8_S8_S8_PS6_",
+            "--wrap=_Z16ggml_vk_topk_moeP23ggml_backend_vk_contextRNSt3__110shared_ptrI17vk_context_structEEP11ggml_cgraphi",
         ):
             if wrap_flag not in ld:
                 ld.insert(1, wrap_flag)

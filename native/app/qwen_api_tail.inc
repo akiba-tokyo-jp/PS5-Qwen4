@@ -134,7 +134,7 @@
             qwen_resident_cache_reset_stats reset_st{};
             qwen_app_reset_resident_expert_cache(&reset_st);
 #if defined(QWEN4_NATIVE_TITLE)
-            qwen_app_route_begin(1u);
+            qwen_app_route_begin(5u);
 #else
             qwen_app_route_begin(14);
 #endif
@@ -281,6 +281,7 @@
                 }
                 ex["m2b_fused_rank"] = {
                     {"fused_router_graph_layers", qwen_m2b_fused_router_layer_count ? qwen_m2b_fused_router_layer_count() : 0u},
+                    {"gpu_cache_rank_dispatches", qwen_gpu_cache_rank_dispatch_count ? qwen_gpu_cache_rank_dispatch_count() : 0u},
                     {"flops_cap_resets", qwen_vk_flops_cap_reset_count ? qwen_vk_flops_cap_reset_count() : 0u},
                     {"vk_graph_calls", ps[0] + ps[1]},
                     {"vk_flop_splits", ps[6] + ps[7]},
@@ -426,7 +427,7 @@
                 qwen_resident_cache_reset_stats reset_st{};
                 qwen_app_reset_resident_expert_cache(&reset_st);
 #if defined(QWEN4_NATIVE_TITLE)
-                qwen_app_route_begin(1u);
+                qwen_app_route_begin(5u);
 #else
                 qwen_app_route_begin(14);
 #endif

@@ -9,7 +9,7 @@ namespace qwen_app {
 class StreamingReadPool {
     enum class State {idle,queued,reading,ready};
     struct Slot {State state=State::idle;BoundedReadRequest request{};unsigned id=0;std::int64_t result=-1;std::exception_ptr error;std::uint64_t order=0,queued_ns=0,ready_ns=0;};
-    std::function<std::int64_t(const BoundedReadRequest&)>reader_;
+    std::function<std::int64_t(unsigned,const BoundedReadRequest&)>reader_;
     std::array<std::thread,4>threads_;
     std::array<Slot,4>slots_{};
     std::mutex mutex_;std::condition_variable changed_;
@@ -24,12 +24,15 @@ class StreamingReadPool {
         std::unique_lock<std::mutex>lock(mutex_);++ready_;changed_.notify_all();
         for(;;){changed_.wait(lock,[&]{return stop_||slots_[lane].state==State::queued;});if(stop_)return;
             auto&s=slots_[lane];const auto r=s.request;const auto begin=now_ns();delivery_[3]+=begin-s.queued_ns;occupancy(begin);s.state=State::reading;++active_;maximum_=std::max(maximum_,active_);lock.unlock();
-            std::int64_t got=-1;std::exception_ptr error;try{got=reader_(r);}catch(...){error=std::current_exception();}
+            std::int64_t got=-1;std::exception_ptr error;try{got=reader_(lane,r);}catch(...){error=std::current_exception();}
             const auto returned=now_ns();lock.lock();occupancy(now_ns());--active_;delivery_[4]+=returned-begin;++delivery_[2];if(error||got!=std::int64_t(r.bytes))++delivery_[13];s.ready_ns=returned;s.result=got;s.error=error;s.order=++order_;s.state=State::ready;changed_.notify_all();
         }
     }
 public:
-    explicit StreamingReadPool(std::function<std::int64_t(const BoundedReadRequest&)>reader):reader_(std::move(reader)){}
+    explicit StreamingReadPool(std::function<std::int64_t(const BoundedReadRequest&)>reader)
+        :reader_([fn=std::move(reader)](unsigned,const BoundedReadRequest&r){return fn(r);}){}
+    explicit StreamingReadPool(std::function<std::int64_t(unsigned,const BoundedReadRequest&)>lane_reader)
+        :reader_(std::move(lane_reader)){}
     void start(){
         std::unique_lock<std::mutex>lock(mutex_);if(started_||stop_||failed_)throw std::logic_error("Fresh streaming owner required");
         try{for(unsigned i=0;i<4;++i){threads_[i]=std::thread([this,i]{worker(i);});++started_;}}

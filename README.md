@@ -40,12 +40,12 @@ Full sanitized telemetry receipts: [`docs/qualification-profile-a-q4_0.json`](do
 
 | Metric (Cold start `prewarmed_slots = 0`, `ssd_hits = 0`) | Profile A (`Q4_0`, `3,456` slots — Primary) | Profile B (`Q2_K` + `Q2_0`, `6,144` slots — Comparison) |
 | --- | --- | --- |
-| Startup to `:8087` ready (warm shader cache) | **`10.33 s`** (`backend 42.8 ms`, `load 4.91 s`, `ctx 1.50 s`) | **`10.33 s`** (`backend 42.7 ms`, `load 4.93 s`, `ctx 1.50 s`) |
+| Startup to `:8087` ready (warm shader cache) | **`10.11 s`** (`backend 84.6 ms`, `load 4.93 s`, `ctx 1.50 s`) | **`10.33 s`** (`backend 42.7 ms`, `load 4.93 s`, `ctx 1.50 s`) |
 | Warm-reboot `Q4MOER01` 8-core `preadv` prewarm | `3,456` slots (`6.12 GB`) in **`1.83 s` (`3.35 GB/s`)** | `5,905` slots (`5.80 GB`) in **`1.61 s` (`3.61 GB/s`)** |
-| Sustained decode throughput (`temperature = 0`) | **`12.41 – 16.11 tok/s`** | **`17.93 – 21.63 tok/s`** |
-| Multi-turn Japanese Turn 2 TTFT (`PrefixSlot` hit) | **`1,923.4 ms`** (`204` tokens restored in `16.4 ms`) | `5,797.0 ms` (`32` shared prefix tokens restored in `14.5 ms`) |
-| Cumulative 5-case MoE cache hit rate | **`85.26%`** (`33,749` zero-copy `preadv` misses, `0` errors) | **`94.07%`** (`14,541` zero-copy `preadv` misses, `0` errors) |
-| Pre-allocated slot-map reuse / Fast UMA reads | `56.04%` elided / `26,105` zero-copy UMA reads (`1.28 GB`) | `82.19%` elided / `27,466` zero-copy UMA reads (`1.38 GB`) |
+| Sustained decode throughput (`temperature = 0`) | **`19.33 – 25.83 tok/s`** (`51.65 tok/s` hot cache) | **`17.93 – 21.63 tok/s`** |
+| Multi-turn Japanese Turn 2 TTFT (`PrefixSlot` hit) | **`1,399.1 ms`** (`204` tokens restored in `16.4 ms`) | `5,797.0 ms` (`32` shared prefix tokens restored in `14.5 ms`) |
+| Cumulative 5-case MoE cache hit rate | **`89.12%`** (`24,747` zero-copy `preadv` misses, `0` errors) | **`94.07%`** (`14,541` zero-copy `preadv` misses, `0` errors) |
+| Pre-allocated slot-map reuse / Fast UMA reads | `77.23%` elided / `25,991` zero-copy UMA reads (`1.35 GB`) | `82.19%` elided / `27,466` zero-copy UMA reads (`1.38 GB`) |
 
 ### Offline Host Verification (8 Suites, Zero PS5 Traffic)
 
@@ -99,9 +99,9 @@ Project-authored code is [MIT licensed](LICENSE); `Qwen/Qwen4-35B-A3B` model wei
 | 計測項目（同一コールド初期条件 `prewarmed_slots = 0`） | Profile A（`Q4_0`, `3,456` スロット / 推奨本番） | Profile B（`Q2_K` + `Q2_0`, `6,144` スロット / 比較アーム） |
 | --- | --- | --- |
 | 実機パッケージ容量（21 GGUF + 40 バンドル） | `76.84 GiB`（常駐率 `33.75%`） | `61.84 GiB`（常駐率 `60.00%`） |
-| `:8087` 起動完了時間（シェーダキャッシュ温時） | **`10.33 秒`**（`backend 42.8 ms`, `load 4.91 s`, `ctx 1.50 s`） | **`10.33 秒`**（`backend 42.7 ms`, `load 4.93 s`, `ctx 1.50 s`） |
-| 再起動時 `Q4MOER01` 8コア `preadv` 事前ウォーム | `3,456` スロット（`6.12 GB`）を **`1.83 秒`（`3.35 GB/s`）** で展開 | `5,905` スロット（`5.80 GB`）を **`1.61 秒`（`3.61 GB/s`）** で展開 |
-| 持続デコード生成速度（全5ケース・`temperature = 0`） | **`12.41 〜 16.11 tok/s`** | **`17.93 〜 21.63 tok/s`** |
-| 日本語マルチターン Turn 2 TTFT（Prefix再利用） | **`1,923.4 ms`**（`204` トークンを `16.4 ms` で復元） | `5,797.0 ms`（`32` 共通トークンを `14.5 ms` で復元） |
-| 5ケース累計 MoE キャッシュヒット率 | **`85.26%`**（ゼロコピー `preadv` `33,749` 回・エラー `0`） | **`94.07%`**（ゼロコピー `preadv` `14,541` 回・エラー `0`） |
-| 日本語・推論品質特性 | **全ケースで自然な日本語・技術推論を維持（本番標準）** | 高速（`+35〜57%`）だが 2-bit MoE 特有の簡体字混入が一部発生 |
+| `:8087` 起動完了時間（シェーダキャッシュ温時） | **`10.11 秒`**（`backend 84.6 ms`, `load 4.93 s`, `ctx 1.50 s`） | **`10.33 秒`**（`backend 42.7 ms`, `load 4.93 s`, `ctx 1.50 s`） |
+| 再起動時 `Q4MOER01` 8コア `preadv` 事前ウォーム | `3,456` スロット（`6.12 GB`）を **`1.83 秒`（`3.35 GB/s`）** で展開 | `5,905` slots（`5.80 GB`）を **`1.61 秒`（`3.61 GB/s`）** で展開 |
+| 持続デコード生成速度（全5ケース・`temperature = 0`） | **`19.33 〜 25.83 tok/s`**（ホットキャッシュ時 **`51.65 tok/s`**） | **`17.93 〜 21.63 tok/s`** |
+| 日本語マルチターン Turn 2 TTFT（Prefix再利用） | **`1,399.1 ms`**（`204` トークンを `16.4 ms` で復元） | `5,797.0 ms`（`32` 共通トークンを `14.5 ms` で復元） |
+| 5ケース累計 MoE キャッシュヒット率 | **`89.12%`**（ゼロコピー `preadv` `24,747` 回・エラー `0`） | **`94.07%`**（ゼロコピー `preadv` `14,541` 回・エラー `0`） |
+| 日本語・推論品質特性 | **全ケースで自然な日本語・技術推論を維持（本番標準）** | 2-bit MoE 特有の簡体字混入が一部発生 |

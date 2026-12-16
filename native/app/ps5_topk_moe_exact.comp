@@ -43,7 +43,7 @@ uint n_experts = nexperts_use_push ? n_experts_push : n_experts_spec;
 const uint experts_per_thread = CEIL_DIV(n_experts_spec, WARP_SIZE);
 
 layout (binding = 0, std430) readonly buffer Logits {float logits[];};
-layout (binding = 1, std430) readonly buffer BiasProbs {float bias[];};
+layout (binding = 1, std430) readonly buffer BiasProbs {uint bias_bits[];};
 layout (binding = 2, std430) writeonly buffer Weights {float weights[];};
 layout (binding = 3, std430) writeonly buffer Ids {uint ids[];};
 
@@ -192,11 +192,22 @@ void main() {
     }
 
     float selection_probs[experts_per_thread];
-    if (has_bias != 0) {
+    if ((has_bias & 3u) == 2u) {
+        // Quality-preserving GPU Direct-RAM residency tie-break (decode only):
+        // keeps full Top-8 and unmodified original probs[] mixture weights.
+        const uint slot_offset = has_bias >> 2;
         [[unroll]]
         for (uint i = 0; i < n_experts; i += WARP_SIZE) {
             const uint expert = i + lane;
-            selection_probs[i / WARP_SIZE] = (n_experts % WARP_SIZE == 0 || expert < n_experts) ? probs[i / WARP_SIZE] + bias[bias_offset + expert] : NEG_INFINITY;
+            const bool is_active = (n_experts % WARP_SIZE == 0 || expert < n_experts);
+            const bool is_resident = is_active && (int(bias_bits[slot_offset + expert]) >= 0);
+            selection_probs[i / WARP_SIZE] = is_active ? (probs[i / WARP_SIZE] * (is_resident ? 1.20f : 1.0f)) : NEG_INFINITY;
+        }
+    } else if (has_bias != 0u) {
+        [[unroll]]
+        for (uint i = 0; i < n_experts; i += WARP_SIZE) {
+            const uint expert = i + lane;
+            selection_probs[i / WARP_SIZE] = (n_experts % WARP_SIZE == 0 || expert < n_experts) ? probs[i / WARP_SIZE] + uintBitsToFloat(bias_bits[bias_offset + expert]) : NEG_INFINITY;
         }
     } else {
         [[unroll]]

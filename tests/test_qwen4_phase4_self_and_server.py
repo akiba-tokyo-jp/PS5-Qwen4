@@ -184,7 +184,7 @@ class Qwen4Phase4SelfAndServerTests(unittest.TestCase):
         self.assertIn("std::uint32_t target_moe_slots = 3456u;", out_a)
         self.assertIn("* 1769472ull + (4ull << 20)", out_a)
         self.assertIn("struct Qwen4DirectBundleFdOwner", out_a)
-        self.assertIn("qwen_app_route_begin(1u);", out_a)
+        self.assertIn("qwen_app_route_begin(5u);", out_a)
         self.assertNotIn("Expert_Q2_paths.size()!=76", out_a)
 
         out_b = builder.transform_qwen4_candidate_entry(
@@ -354,9 +354,13 @@ class Qwen4Phase4SelfAndServerTests(unittest.TestCase):
 
         cpp_src = r"""
 #define QWEN4_NATIVE_TITLE 1
+#include "qwen4_mapped_source_reader.private.h"
+#include "streaming_read_pool.h"
 #include "bootstrap_journal_path.h"
+#include "expert_routing_policy.h"
 #include "first_generation_policy.h"
 #include "immutable_row_cache.h"
+#include "mapped_source.h"
 #include "model_receipt.h"
 #include "openai_server.h"
 #include "startup.h"
@@ -416,10 +420,22 @@ int main() {
         if (!st.first_generation_validation || st.native_display || st.port != 8087 ||
             st.admission_report != "/app0/qwen4-runtime/plan-api-live.json") return 5;
     }
-    // 1. ImmutableRowCache: Qwen4 256-byte PLE rows (128 * BF16) + 4096-byte token_embd rows (2048 * BF16).
+    // 1. ImmutableRowCache: O(1) 4-way set-associative Qwen4 256B PLE (16,384 slots) + 4096B token_embd (1,024 slots)
+    //    and 256-expert Top-8 cache_rank routing policy (mode 5u).
     {
+        const auto rp = qwen_app::routing_policy(5u);
+        if (rp.experts != 8u || !rp.cache_rank || rp.sharing) return 9;
+        std::array<float, 256> src_scores{}, dst_scores{};
+        std::array<unsigned char, 256> res_mask{};
+        for (std::size_t i = 0; i < 256; ++i) {
+            src_scores[i] = float(i + 1) / 256.0f;
+            res_mask[i] = (i % 2 == 0) ? 1u : 0u;
+        }
+        qwen_app::cache_rank_scores(src_scores.data(), dst_scores.data(), res_mask.data(), 256, 1.20f);
+        if (std::abs(dst_scores[0] - src_scores[0] * 1.20f) > 1e-6f || dst_scores[1] != src_scores[1]) return 9;
+
         qwen_app::ImmutableRowCache rc;
-        static_assert(qwen_app::ImmutableRowCache::payload_bytes == 320 * 1024 + 5120 * 32);
+        static_assert(qwen_app::ImmutableRowCache::payload_bytes == 320ull * 4096ull + 5120ull * 512ull);
         std::array<unsigned char, 256> ple_row{};
         std::array<unsigned char, 4096> emb_row{};
         for (std::size_t i = 0; i < ple_row.size(); ++i) ple_row[i] = static_cast<unsigned char>((i * 7 + 3) & 0xFF);
@@ -441,6 +457,122 @@ int main() {
 
         const auto st = rc.stats();
         if (st[0] != 2u || st[1] != 2u) return 15;
+
+        // Verify expanded capacity (> 1,024 PLE rows and > 32 Embedding rows retained simultaneously).
+        rc.clear();
+        for (std::size_t k = 0; k < 1536; ++k) {
+            ple_row[0] = static_cast<unsigned char>(k & 0xFF);
+            ple_row[1] = static_cast<unsigned char>((k >> 8) & 0xFF);
+            rc.put(2, k * 256ull, 256, ple_row.data());
+        }
+        std::size_t retained_ple = 0;
+        for (std::size_t k = 0; k < 1536; ++k) {
+            const auto * p = static_cast<const unsigned char *>(rc.get(2, k * 256ull, 256));
+            if (p && p[0] == static_cast<unsigned char>(k & 0xFF) && p[1] == static_cast<unsigned char>((k >> 8) & 0xFF)) {
+                ++retained_ple;
+            }
+        }
+        if (retained_ple < 1400u) return 16;
+
+        for (std::size_t k = 0; k < 192; ++k) {
+            emb_row[0] = static_cast<unsigned char>(k & 0xFF);
+            rc.put(1, k * 4096ull, 4096, emb_row.data());
+        }
+        std::size_t retained_emb = 0;
+        for (std::size_t k = 0; k < 192; ++k) {
+            const auto * p = static_cast<const unsigned char *>(rc.get(1, k * 4096ull, 4096));
+            if (p && p[0] == static_cast<unsigned char>(k & 0xFF)) {
+                ++retained_emb;
+            }
+        }
+        if (retained_emb < 170u) return 17;
+
+        // 1b. Single 39.06 GiB PLE shard 4-lane parallel upload_small_rows + zero-syscall cache hit verification.
+        struct FakeOps final : qwen_app::SourceReadOps {
+            qwen_app::SourceIdentity id{1, 99, 0100444, 0, 0, 40ull << 30, 1, 0, 1, 0};
+            std::atomic<unsigned> reads{0}, identities{0}, headrooms{0}, lane_mask{0};
+            qwen_app::SourceIdentity identity(int fd) override {
+                if (fd != 7) throw std::runtime_error("bad fd");
+                identities.fetch_add(1, std::memory_order_relaxed);
+                return id;
+            }
+            int open_direct(const std::string &) override { return 7; }
+            bool close_file(int fd) override { return fd == 7; }
+            std::int64_t read_at(int fd, void * target, std::size_t bytes, std::uint64_t offset) override {
+                if (fd != 7) return -1;
+                reads.fetch_add(1, std::memory_order_relaxed);
+                auto * p = static_cast<unsigned char *>(target);
+                for (std::size_t b = 0; b < bytes; ++b) {
+                    p[b] = static_cast<unsigned char>(((offset + b) >> 8) * 13u + 7u);
+                }
+                return static_cast<std::int64_t>(bytes);
+            }
+            std::uint64_t system_headroom() override {
+                headrooms.fetch_add(1, std::memory_order_relaxed);
+                return 512ull << 20;
+            }
+        } fops;
+
+        std::vector<unsigned char> raw_win((8u << 20) + 16384u, 0);
+        const auto raw_addr = reinterpret_cast<std::uintptr_t>(raw_win.data());
+        const auto aligned_addr = (raw_addr + 16383u) & ~std::uintptr_t(16383u);
+        void * win_ptr = reinterpret_cast<void *>(aligned_addr);
+
+        qwen_app::Qwen4MappedSourceReader qreader(
+            {{"ple-00002.gguf", 40ull << 30, fops.id}},
+            fops,
+            win_ptr);
+        const std::uintptr_t base_va = 0x100000000ULL;
+        qreader.register_mapping(base_va, 40ull << 30, 7);
+
+        qwen_app::StreamingReadPool pool([&](unsigned lane, const qwen_app::BoundedReadRequest & req) {
+            fops.lane_mask.fetch_or(1u << lane, std::memory_order_relaxed);
+            return fops.read_at(req.fd, req.target, req.bytes, req.offset);
+        });
+        pool.start();
+
+        std::array<std::uintptr_t, 8> addrs{};
+        for (unsigned i = 0; i < 8; ++i) {
+            // Span 0 GiB .. 35 GiB inside the single 40 GiB PLE shard (> 1 GiB apart).
+            addrs[i] = base_va + (std::uint64_t(i) * (5ull << 30)) + 256ull * i;
+        }
+        std::array<std::array<unsigned char, 256>, 8> got1{}, got2{};
+        std::array<std::uint64_t, 5> cnt{};
+        const bool ok1 = qreader.upload_small_rows(
+            addrs, 8, 256,
+            [&](const auto & reqs, unsigned n, const auto & leases, const auto & before, const auto & use) {
+                std::array<qwen_app::BoundedReadRequest, 12> jobs{};
+                for (unsigned j = 0; j < n; ++j) jobs[j] = {reqs[j].fd, reqs[j].target, reqs[j].bytes, reqs[j].offset};
+                pool.run(jobs.data(), n, leases, before, use);
+            },
+            [&](unsigned idx, const void * row) {
+                std::memcpy(got1[idx].data(), row, 256);
+            },
+            cnt);
+        if (!ok1 || fops.reads.load() != 8u || fops.lane_mask.load() == 0u) {
+            pool.stop_completed();
+            return 18;
+        }
+        const unsigned id_before_hit = fops.identities.load();
+        const unsigned hr_before_hit = fops.headrooms.load();
+        const bool ok2 = qreader.upload_small_rows(
+            addrs, 8, 256,
+            [&](const auto &, unsigned, const auto &, const auto &, const auto &) {
+                throw std::runtime_error("should not read on 100% cache hit");
+            },
+            [&](unsigned idx, const void * row) {
+                std::memcpy(got2[idx].data(), row, 256);
+            },
+            cnt);
+        pool.stop_completed();
+        qreader.before_unmap(base_va, 40ull << 30);
+        qreader.after_unmap(base_va, 40ull << 30);
+        qreader.close_completed();
+        if (!ok2 || got1 != got2 || fops.reads.load() != 8u ||
+            fops.identities.load() != id_before_hit ||
+            fops.headrooms.load() != hr_before_hit) {
+            return 19;
+        }
     }
 
     // 2. OpenAI-compatible HTTP/SSE server for qwen4-35b-a3b (PPSA99194 namespace, UTF-8 streaming SSE, multi-turn prefix).
@@ -565,6 +697,12 @@ int main() {
 """
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)
+            (td_path / "qwen4_mapped_source_reader.private.h").write_text(
+                q4_builder.generate_qwen4_mapped_source_reader_header(
+                    (ROOT / "native/app/mapped_source.h").read_text(encoding="utf-8")
+                ),
+                encoding="utf-8",
+            )
             src_file = td_path / "phase4_server_probe.cpp"
             exe_file = td_path / "phase4_server_probe.exe"
             src_file.write_text(cpp_src, encoding="utf-8")
@@ -578,6 +716,7 @@ int main() {
                     "-O1",
                     *win_defs,
                     f'-DQWEN4_REPO_APP_JSON="{(ROOT / "config/app.json").as_posix()}"',
+                    f"-I{td_path}",
                     f"-I{ROOT / 'native/app'}",
                     f"-I{ROOT / 'native/qwen_flash_next'}",
                     f"-I{llama_src_cand / 'ggml/include'}",
