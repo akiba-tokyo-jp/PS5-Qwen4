@@ -410,6 +410,7 @@ def build_qwen4_selfs(
     capture_cpp = app_inc / "completed_expert_routes.cpp"
     capture_obj = out_dir / "qwen4_api_capture.o"
     cc_cap = base.build_route_capture_compile_command(seb["commands"][1], capture_cpp, capture_obj, app_inc, llama_src)
+    cc_cap[1:1] = ["-DQWEN4_NATIVE_TITLE=1"]
     res_cap = subprocess.run(cc_cap, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=180)
     if res_cap.returncode != 0:
         raise RuntimeError(f"Route-capture compile failed ({res_cap.returncode}):\n{res_cap.stderr[-4000:]}")
@@ -459,6 +460,7 @@ def build_qwen4_selfs(
     cc_mg = base.build_model_graph_compile_command(
         p1_providers["graph_command"], model_graph_obj, app_inc, api_overlay, mg_vfs_out
     )
+    cc_mg[1:1] = ["-DQWEN4_NATIVE_TITLE=1"]
     res_mg = subprocess.run(cc_mg, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=180)
     if res_mg.returncode != 0:
         raise RuntimeError(f"Model graph compile failed ({res_mg.returncode}):\n{res_mg.stderr[-4000:]}")
@@ -506,6 +508,7 @@ def build_qwen4_selfs(
     cc_vk_buf = base.build_vk_buffers_compile_command(
         vk_override["command"], vk_buffers_cpp_out, vk_buffers_obj, app_inc, api_overlay, out_dir
     )
+    cc_vk_buf[1:1] = ["-DQWEN4_NATIVE_TITLE=1"]
     res_vk_buf = subprocess.run(
         cc_vk_buf, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=180
     )
@@ -549,6 +552,7 @@ def build_qwen4_selfs(
     cc_lg = base.build_llama_graph_compile_command(
         graph_rec["command"], llama_graph_cpp_out, llama_graph_obj, app_inc, api_overlay
     )
+    cc_lg[1:1] = ["-DQWEN4_NATIVE_TITLE=1"]
     res_lg = subprocess.run(cc_lg, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=180)
     if res_lg.returncode != 0:
         raise RuntimeError(f"Llama graph compile failed ({res_lg.returncode}):\n{res_lg.stderr[-4000:]}")
@@ -676,6 +680,7 @@ def build_qwen4_selfs(
         cc_entry = base.build_compile_command(
             seb["commands"][1], entry_cpp, entry_obj, app_inc, api_overlay, llama_src, vfs_out
         )
+        cc_entry[1:1] = ["-DQWEN4_NATIVE_TITLE=1"]
         res_entry = subprocess.run(
             cc_entry, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=180
         )
@@ -694,6 +699,7 @@ def build_qwen4_selfs(
         cc_cache = base.build_cache_compile_command(
             cache_rec["command"], cache_cpp, cache_obj, app_inc, api_overlay, cache_vfs_out
         )
+        cc_cache[1:1] = ["-DQWEN4_NATIVE_TITLE=1"]
         res_cache = subprocess.run(
             cc_cache, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=180
         )
@@ -733,6 +739,10 @@ def build_qwen4_selfs(
             (b"qwen4\x00", "qwen4 pre-tokenizer"),
             (b"/app0/qwen4-runtime/entry-b", "qwen4 preinit bootstrap journal path"),
             (b"/app0/qwen4-runtime/shader-storage-", "qwen4 external shader storage path"),
+            (b"ps5-qwen4-first-generation-v1", "qwen4 first-generation policy schema"),
+            (b"ps5-qwen4-model-receipt-v1", "qwen4 model-receipt schema"),
+            (b"Q4MOER01", "qwen4 MoE residency codec magic"),
+            (b"Q4PXSSD1", "qwen4 SSD prefix cache magic"),
         ):
             if req_bytes not in pie_raw:
                 raise RuntimeError(f"Linked PIE ELF for {profile_name} missing required {req_lbl}")
