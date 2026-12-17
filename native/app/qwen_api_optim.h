@@ -814,6 +814,7 @@ struct PrefixCacheHelper {
         bool valid = false;
         bool has_logits = false;
         bool canonical_32 = false;
+        bool has_mtp = false;
         std::uint8_t kind = 0;
         std::uint64_t last_used = 0;
         llama_pos min_pos = -1;
@@ -984,6 +985,7 @@ struct PrefixCacheHelper {
             e.kind = hdr.kind;
             e.has_logits = (hdr.has_logits != 0);
             e.canonical_32 = (hdr.canonical_32 != 0);
+            e.has_mtp = ((hdr.reserved0 & 1u) != 0u);
             e.last_used = hdr.last_used;
             e.min_pos = hdr.min_pos;
             e.max_pos = hdr.max_pos;
@@ -1008,8 +1010,10 @@ struct PrefixCacheHelper {
         std::size_t target_idx = kMaxSsdSlots;
         for (std::size_t i = 0; i < kMaxSsdSlots; ++i) {
             if (ssd_index_[i].valid && ssd_index_[i].tokens == slot.tokens) {
+                const bool slot_has_mtp = (!slot.mtp_state.empty() && !slot.mtp_pending_h.empty());
                 if ((ssd_index_[i].has_logits || !slot.has_logits) &&
-                    (ssd_index_[i].canonical_32 || !slot.canonical_32)) {
+                    (ssd_index_[i].canonical_32 || !slot.canonical_32) &&
+                    (ssd_index_[i].has_mtp || !slot_has_mtp)) {
                     ssd_index_[i].last_used = slot.last_used;
                     slot.ssd_persisted = true;
                     return true;
@@ -1036,6 +1040,12 @@ struct PrefixCacheHelper {
 
         const std::size_t lg_bytes = slot.has_logits ? (slot.logits_count * sizeof(float)) : 0u;
         const std::uint8_t * lg_ptr = (lg_bytes > 0 && slot.logits_data()) ? slot.logits_data() : nullptr;
+        const bool write_mtp = (!slot.mtp_state.empty() && !slot.mtp_pending_h.empty() &&
+                                slot.mtp_state.size() <= (64ull << 20) && slot.mtp_pending_h.size() <= 65536u);
+        const std::uint64_t mtp_trl[2] = {
+            write_mtp ? static_cast<std::uint64_t>(slot.mtp_state.size()) : 0ull,
+            write_mtp ? static_cast<std::uint64_t>(slot.mtp_pending_h.size()) : 0ull,
+        };
 
         SsdPrefixFileHeader hdr{};
         std::memcpy(hdr.magic, kSsdPrefixMagic, 8);
@@ -1043,6 +1053,7 @@ struct PrefixCacheHelper {
         hdr.kind = slot.kind;
         hdr.has_logits = (lg_ptr != nullptr) ? 1u : 0u;
         hdr.canonical_32 = slot.canonical_32 ? 1u : 0u;
+        hdr.reserved0 = write_mtp ? 1u : 0u;
         hdr.n_ctx = ssd_n_ctx_;
         hdr.canon_chunk = ssd_canon_chunk_;
         hdr.min_pos = slot.min_pos;
@@ -1065,7 +1076,11 @@ struct PrefixCacheHelper {
             write_all_fd(fd, &hdr, sizeof(hdr)) &&
             write_all_fd(fd, slot.tokens.data(), slot.tokens.size() * sizeof(llama_token)) &&
             write_all_fd(fd, slot.state_buf.data(), slot.state_size) &&
-            (lg_ptr == nullptr || write_all_fd(fd, lg_ptr, lg_bytes));
+            (lg_ptr == nullptr || write_all_fd(fd, lg_ptr, lg_bytes)) &&
+            (!write_mtp || (
+                write_all_fd(fd, mtp_trl, sizeof(mtp_trl)) &&
+                write_all_fd(fd, slot.mtp_state.data(), slot.mtp_state.size()) &&
+                write_all_fd(fd, slot.mtp_pending_h.data(), slot.mtp_pending_h.size() * sizeof(float))));
         close_portable(fd);
         if (!ok) {
             (void)std::remove(tmp_path.c_str());
@@ -1084,6 +1099,7 @@ struct PrefixCacheHelper {
         e.kind = hdr.kind;
         e.has_logits = (hdr.has_logits != 0);
         e.canonical_32 = (hdr.canonical_32 != 0);
+        e.has_mtp = write_mtp;
         e.last_used = hdr.last_used;
         e.min_pos = hdr.min_pos;
         e.max_pos = hdr.max_pos;
@@ -1158,13 +1174,32 @@ struct PrefixCacheHelper {
         }
         SsdPrefixFileHeader hdr{};
         std::vector<llama_token> file_toks(e.tokens.size());
-        const bool ok =
+        bool ok =
             read_all_fd(fd, &hdr, sizeof(hdr)) &&
             hdr.state_size == e.state_size &&
             hdr.token_count == e.tokens.size() &&
             read_all_fd(fd, file_toks.data(), file_toks.size() * sizeof(llama_token)) &&
             read_all_fd(fd, slot.state_buf.data(), e.state_size) &&
             (lg_bytes == 0 || read_all_fd(fd, slot.state_buf.data() + lg_off, lg_bytes));
+        if (ok && (hdr.reserved0 & 1u) != 0u) {
+            std::uint64_t mtp_trl[2]{};
+            if (read_all_fd(fd, mtp_trl, sizeof(mtp_trl)) &&
+                mtp_trl[0] > 0u && mtp_trl[0] <= (64ull << 20) &&
+                mtp_trl[1] > 0u && mtp_trl[1] <= 65536u) {
+                try {
+                    std::vector<std::uint8_t> m_st(static_cast<std::size_t>(mtp_trl[0]));
+                    std::vector<float> m_h(static_cast<std::size_t>(mtp_trl[1]));
+                    if (read_all_fd(fd, m_st.data(), m_st.size()) &&
+                        read_all_fd(fd, m_h.data(), m_h.size() * sizeof(float))) {
+                        slot.mtp_state = std::move(m_st);
+                        slot.mtp_pending_h = std::move(m_h);
+                    }
+                } catch (...) {
+                    slot.mtp_state.clear();
+                    slot.mtp_pending_h.clear();
+                }
+            }
+        }
         close_portable(fd);
         if (!ok || file_toks != e.tokens) {
             slot.invalidate();

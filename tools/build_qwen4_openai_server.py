@@ -45,6 +45,7 @@ API_OVERLAY_HEADERS = (
     "checkpoint_device_pool_trial.h",
     "completed_expert_routes.h",
     "decode_prefill_protection.h",
+    "indexed_probation_policy.h",
     "device_buffer_budget.h",
     "immutable_row_cache.h",
     "predictive_model_geometry.h",

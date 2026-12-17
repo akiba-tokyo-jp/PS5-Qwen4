@@ -734,6 +734,19 @@ int main(int argc, char ** argv) {
         if (!restored || !restored->valid || !restored->has_inline_logits() || restored->tokens != s0.tokens) return 83;
         const auto * rlg = reinterpret_cast<const float *>(restored->logits_data());
         if (rlg[0] != -1.0f || rlg[15] != 2.75f || restored->state_buf.data()[32767] != s0.state_buf.data()[32767]) return 84;
+        if (!restored->mtp_state.empty() || !restored->mtp_pending_h.empty()) return 87;
+
+        // Upgrade existing SSD slot in-place with blk.40 MTP state + pending_h trailer and round-trip across reboot.
+        restored->mtp_state = {0x4D, 0x54, 0x50, 0x31, 0xAA, 0x55};
+        restored->mtp_pending_h = {0.125f, -0.75f, 2.5f, 4.0f};
+        restored->ssd_persisted = false;
+        if (!cold_cache.save_slot_to_ssd(*restored) || cold_cache.stats.ssd_indexed_entries != 1u) return 88;
+        qwen_app::PrefixCacheHelper mtp_cold_cache;
+        mtp_cold_cache.configure_ssd_store(ssd_dir, true, 4096u, 128u, true);
+        if (mtp_cold_cache.stats.ssd_indexed_entries != 1u) return 89;
+        auto * mtp_restored = mtp_cold_cache.promote_ssd_slot_to_ram(0u);
+        if (!mtp_restored || mtp_restored->mtp_state != restored->mtp_state ||
+            mtp_restored->mtp_pending_h != restored->mtp_pending_h) return 90;
 
         // Cross-title "QWPXSSD1" file in the same directory must NOT be indexed!
         {

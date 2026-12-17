@@ -40,7 +40,12 @@ public:
             if(counts_[key]!=UINT32_MAX)++counts_[key];recency_[key]=tick_;
             if(slot>=0)layers_[key/experts_].insert(entry(key,slot));
         }
-        if(++routes_==4096){
+#if defined(QWEN4_NATIVE_TITLE)
+        constexpr std::size_t kDecayRoutes = 16384u;
+#else
+        constexpr std::size_t kDecayRoutes = 4096u;
+#endif
+        if(++routes_==kDecayRoutes){
             for(auto&count:counts_)count/=2;routes_=0;
             for(auto&layer:layers_)layer.clear();
             for(std::size_t slot=0;slot<keys_.size();++slot)if(keys_[slot]>=0)
@@ -64,7 +69,12 @@ public:
         if(keys.size()!=slots_||selected.size()>slots_)return -1;
         if(protected_keys&&protected_keys->size()!=locations_.size())throw std::invalid_argument("Protection geometry differs");
         if(!empty_.empty())return *empty_.begin();
-        const auto floor=(slots_-selected.size())/cached_layers_;bool have=false,have_unprotected=false;Entry best{},unprotected{};
+#if defined(QWEN4_NATIVE_TITLE)
+        const auto floor=(slots_-selected.size())/(cached_layers_*2u);
+#else
+        const auto floor=(slots_-selected.size())/cached_layers_;
+#endif
+        bool have=false,have_unprotected=false;Entry best{},unprotected{};
         for(std::size_t layer=0;layer<layers_.size();++layer){
             const auto&tree=layers_[layer];if(layer!=std::size_t(active)&&tree.size()<=floor)continue;
             auto it=tree.begin();
