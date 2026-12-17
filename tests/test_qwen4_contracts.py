@@ -55,12 +55,11 @@ class Qwen4ContractTest(unittest.TestCase):
         params_per_expert = 3 * t["hidden_size"] * t["moe_intermediate_size"]
         self.assertEqual(params_per_expert, t["params_per_routed_expert"])
 
-        # Q2_K (84 B / 256 elems) for Gate+Up + Q2_0 (72 B / 256 elems) for Down
-        gate_up_bytes = (2 * t["hidden_size"] * t["moe_intermediate_size"] // 256) * 84
-        down_bytes = (t["hidden_size"] * t["moe_intermediate_size"] // 256) * 72
-        slot_bytes = gate_up_bytes + down_bytes
-        self.assertEqual(slot_bytes, 983040)
-        self.assertEqual(slot_bytes, layout["expert_slot_bytes_q2k_gate_up_q2_0_down"])
+        # Q4_0 (18 B / 32 elems) across Gate + Up + Down (3 * 2048 * 512 = 3,145,728 elems)
+        slot_bytes = (params_per_expert // 32) * 18
+        self.assertEqual(slot_bytes, 1769472)
+        self.assertEqual(slot_bytes, layout["expert_slot_bytes_q4_0"])
+        self.assertEqual(layout["bundle_magic"], "Q4EXQ401")
 
         # Per-bank capacity must remain strictly below 1.987 GiB (< 2.00 GiB PS5 BO limit)
         slots_per_bank = layout["target_active_expert_slots"] // layout["direct_ram_banks"]

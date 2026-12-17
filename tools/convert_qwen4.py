@@ -3,11 +3,11 @@
 """Host conversion, tensor-layout audit, and PS5 bundle packer for Qwen4-35B-A3B.
 
 Supports:
-  - compile-encoders : Build and self-test deterministic C Q4_0, Q8_0, Q2_K, and Q2_0 DLL
-  - audit-plan       : Zero-weight-RAM metadata audit and Profile 0/A/B memory pricing
+  - compile-encoders : Build and self-test deterministic C Q4_0 and Q8_0 quantizer DLL
+  - audit-plan       : Zero-weight-RAM metadata audit and Profile 0/A memory pricing
   - convert-bf16     : Profile 0 bounded (<= 8 MiB chunk) reference BF16 GGUF conversion
-  - pack-profile     : Profile A (Q4_0 experts + Q8_0 resident + BF16 PLE, top-8) and
-                       Profile B (Gate/Up Q2_K + Down Q2_0 experts + Q8_0 resident + BF16 PLE)
+  - pack-profile     : Profile A (Q4_0 experts + Q8_0 resident + BF16 PLE, top-8)
+  - pack-quantize-mtp: Quantize blk.40 1-layer MTP tensors (Q4_0 experts + Q8_0 matrices)
 
 Zero console traffic or learned inference occurs in this module.
 """
@@ -446,15 +446,6 @@ def audit_plan(cache: Path, upstream_dir: Path, *, fetch_i64_constants: bool = F
                 "token_embd_ssd_bf16_bytes": footprint_bf16["mapped_embeddings"],
                 "routing": "unmodified_top8",
             },
-            "profile_B_comparison_q2_mixed_q8_resident": {
-                "resident_gpu_q8_plus_f32_bf16conv_bytes": resident_q8_bytes + resident_f32_bf16_kept_bytes,
-                "routed_experts_q2_ssd_bytes": trunk_routed_q2_bytes,
-                "expert_slot_bytes": 983040,
-                "direct_ram_3bank_slots": 6144,
-                "direct_ram_3bank_residency_ratio": 6144 / 10240,
-                "ple_ssd_bf16_bytes": footprint_bf16["lazy_ple"],
-                "token_embd_ssd_bf16_bytes": footprint_bf16["mapped_embeddings"],
-            },
         },
         "tensors": expected,
         "ple_parts": ple_parts,
@@ -538,10 +529,10 @@ def pack_profile(
     matrix_values: int = 1048576,
     quantize_mtp: bool = True,
 ) -> dict:
-    """Convert BF16 GGUF splits into Profile A (Q4_0 + Q8_0 resident) or Profile B (Q2_K/Q2_0 + Q8_0 resident)
+    """Convert BF16 GGUF splits into Profile A (Q4_0 + Q8_0 resident)
     and emit 16 KiB-aligned contiguous-LBA layer bundle files (part-000.bin .. part-039.bin).
     """
-    if profile not in ("q4_0_q8_resident", "q2_mixed_q8_resident"):
+    if profile != "q4_0_q8_resident":
         raise ValueError(f"Unsupported profile: {profile}")
     if out_dir.exists():
         raise ValueError(f"Output directory already exists: {out_dir}")
@@ -576,15 +567,10 @@ def pack_profile(
     bundles_dir = out_dir / "bundles"
     bundles_dir.mkdir()
 
-    is_q4 = profile == "q4_0_q8_resident"
-    role_bytes = (
-        (matrix_values // 32 * 18, matrix_values // 32 * 18, matrix_values // 32 * 18)
-        if is_q4
-        else (matrix_values // 256 * 84, matrix_values // 256 * 84, matrix_values // 64 * 18)
-    )
+    role_bytes = (matrix_values // 32 * 18, matrix_values // 32 * 18, matrix_values // 32 * 18)
     role_offsets = (0, role_bytes[0], role_bytes[0] + role_bytes[1])
     slot_stride = sum(role_bytes)
-    bundle_magic = "Q4EXQ401" if is_q4 else "Q4EXQ201"
+    bundle_magic = "Q4EXQ401"
 
     def encode_buf(raw_bytes: bytes, kind: str) -> bytes:
         src = np.frombuffer(raw_bytes, dtype="<u2")
@@ -642,21 +628,11 @@ def pack_profile(
 
             exp_m = EXPERT_RE.fullmatch(tname)
             if exp_m and (int(exp_m.group(1)) < trunk_layers or quantize_mtp):
-                role = exp_m.group(2)
                 if orig_type != gguf.GGMLQuantizationType.BF16:
                     raise ValueError(f"Expected BF16 routed expert in {tname}")
-                if is_q4:
-                    new_kind = "Q4_0"
-                    new_ggml_type = gguf.GGMLQuantizationType.Q4_0
-                    out_bytes = int(tensor.n_elements) // 32 * 18
-                elif role in ("gate", "up"):
-                    new_kind = "Q2_K"
-                    new_ggml_type = gguf.GGMLQuantizationType.Q2_K
-                    out_bytes = int(tensor.n_elements) // 256 * 84
-                else:
-                    new_kind = "Q2_0"
-                    new_ggml_type = gguf.GGMLQuantizationType.Q2_0
-                    out_bytes = int(tensor.n_elements) // 64 * 18
+                new_kind = "Q4_0"
+                new_ggml_type = gguf.GGMLQuantizationType.Q4_0
+                out_bytes = int(tensor.n_elements) // 32 * 18
                 needs_rewrite = True
             elif (
                 (place == "device_weights" or (quantize_mtp and place == "skipped_mtp"))
@@ -991,9 +967,8 @@ def pack_quantize_mtp(
         rec_path = existing_profile_dir / "model-receipt.json"
     src_receipt = json.loads(rec_path.read_text(encoding="utf-8"))
     profile = src_receipt.get("profile", "q4_0_q8_resident")
-    if profile not in ("q4_0_q8_resident", "q2_mixed_q8_resident"):
+    if profile != "q4_0_q8_resident":
         raise ValueError(f"Unsupported profile in receipt: {profile}")
-    is_q4 = profile == "q4_0_q8_resident"
 
     enc_meta = json.loads(encoders_receipt_path.read_text(encoding="utf-8"))
     if file_record(Path(enc_meta["library"]["path"])) != enc_meta["library"]:
@@ -1079,19 +1054,9 @@ def pack_quantize_mtp(
             if place == "skipped_mtp" and orig_type == 30:  # GGML_TYPE_BF16
                 exp_m = EXPERT_RE.fullmatch(tname)
                 if exp_m:
-                    role = exp_m.group(2)
-                    if is_q4:
-                        new_kind = "Q4_0"
-                        new_ggml_type = 2
-                        out_bytes = (t["n_elements"] // 32) * 18
-                    elif role in ("gate", "up"):
-                        new_kind = "Q2_K"
-                        new_ggml_type = 10
-                        out_bytes = (t["n_elements"] // 256) * 84
-                    else:
-                        new_kind = "Q2_0"
-                        new_ggml_type = 42
-                        out_bytes = (t["n_elements"] // 64) * 18
+                    new_kind = "Q4_0"
+                    new_ggml_type = 2
+                    out_bytes = (t["n_elements"] // 32) * 18
                 else:
                     new_kind = "Q8_0"
                     new_ggml_type = 8
@@ -1228,7 +1193,7 @@ def main() -> None:
     pk.add_argument("--out", type=Path, required=True)
     pk.add_argument(
         "--profile",
-        choices=("q4_0_q8_resident", "q2_mixed_q8_resident"),
+        choices=("q4_0_q8_resident",),
         default="q4_0_q8_resident",
     )
 

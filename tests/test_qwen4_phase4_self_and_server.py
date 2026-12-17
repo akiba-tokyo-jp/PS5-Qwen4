@@ -162,7 +162,7 @@ class Qwen4Phase4SelfAndServerTests(unittest.TestCase):
         self.assertIn("qwen4-35b-a3b", app_js)
         self.assertIn("preadv_zero_copy_bundles", app_js)
 
-    def test_transform_qwen4_candidate_entry_profile_a_and_profile_b_and_fail_closed(self) -> None:
+    def test_transform_qwen4_candidate_entry_profile_a_and_fail_closed(self) -> None:
         tail = (ROOT / "native/app/qwen_api_tail.inc").read_text(encoding="utf-8")
 
         out_a = builder.transform_qwen4_candidate_entry(
@@ -188,15 +188,6 @@ class Qwen4Phase4SelfAndServerTests(unittest.TestCase):
         self.assertIn("struct Qwen4DirectBundleFdOwner", out_a)
         self.assertIn("qwen_app_route_begin(5u);", out_a)
         self.assertNotIn("Expert_Q2_paths.size()!=76", out_a)
-
-        out_b = builder.transform_qwen4_candidate_entry(
-            SYNTHETIC_QWEN4_CANDIDATE,
-            tail,
-            profile_name="profile_b_q2",
-        )
-        self.assertIn('#define QWEN_API_ARM_NAME "qwen4_q2_q8_top8_ub256_wave64"', out_b)
-        self.assertIn("std::uint32_t target_moe_slots = 6144u;", out_b)
-        self.assertIn("* 983040ull + (8ull << 20)", out_b)
 
         with self.assertRaises(ValueError):
             builder.transform_qwen4_candidate_entry(SYNTHETIC_QWEN4_CANDIDATE, tail, profile_name="unknown_profile")
@@ -227,7 +218,6 @@ class Qwen4Phase4SelfAndServerTests(unittest.TestCase):
 
         for fname, expected_profile, min_expected_slots in (
             ("qualification-profile-a-q4_0.json", "profile_a_q4_0", 3456),
-            ("qualification-profile-b-q2.json", "profile_b_q2", 6144),
         ):
             qpath = ROOT / "docs" / fname
             self.assertTrue(qpath.is_file(), f"Missing committed qualification report {fname}")
@@ -784,11 +774,11 @@ int main() {
                 workspace_dir=ws,
                 llama_src_dir=llama_src,
                 out_dir=out_dir,
-                profiles=["profile_a_q4_0", "profile_b_q2"],
+                profiles=["profile_a_q4_0"],
                 driver_root=drv_root,
                 driver_manifest=drv_manifest,
             )
-            self.assertEqual(len(receipts), 2)
+            self.assertEqual(len(receipts), 1)
             for rec in receipts:
                 self.assertEqual(rec["PS5_operations"], 0)
                 self.assertEqual(rec["title_id"], "PPSA99194")
@@ -802,8 +792,6 @@ int main() {
                 self.assertTrue(eboot_path.is_file())
                 self.assertEqual(eboot_path.read_bytes()[:4], PS5_PROSPERO_SELF_MAGIC)
             self.assertEqual(receipts[0]["max_active_moe_slots"], 3968)
-            self.assertEqual(receipts[1]["max_active_moe_slots"], 6144)
-            self.assertNotEqual(receipts[0]["eboot_sha256"], receipts[1]["eboot_sha256"])
 
 
 if __name__ == "__main__":

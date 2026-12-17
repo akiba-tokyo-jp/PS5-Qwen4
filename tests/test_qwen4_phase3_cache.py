@@ -429,7 +429,7 @@ int main(int argc, char ** argv) {
         maps.verify_completed();
     }
 
-    // 2. Q4MOER01 residency codec: 6,144 entries (> 4,096 Profile B capacity) + cross-title isolation.
+    // 2. Q4MOER01 residency codec: up to 6,144 entries + cross-title isolation.
     {
         const auto res_path = (scratch / "moe-residency.q4.bin").string();
         std::vector<std::int32_t> entries(6144);
@@ -555,23 +555,20 @@ int main(int argc, char ** argv) {
         if (rows.size() != 40u || rows[39].layer != 39u || rows[39].ids[7] != single[39 * 8 + 7]) return 43;
     }
 
-    // 5. DirectGpuBundlePool: 8-core O_DIRECT scatter-DMA for Profile A Q4_0 (1,769,472 B) & Profile B Q2 (983,040 B).
+    // 5. DirectGpuBundlePool: 8-core O_DIRECT scatter-DMA + worker-parallel fallback for Profile A Q4_0 (1,769,472 B).
     {
         const auto q4_dir = scratch / "qwen4-expert-bundles";
         std::filesystem::create_directories(q4_dir);
         const auto p0_q4 = q4_dir / "part-000.bin";
-        const auto p39_q2 = q4_dir / "part-039.bin";
+        const auto p39_q4 = q4_dir / "part-039.bin";
         constexpr std::size_t kQ4Role = 589824u;
         constexpr std::size_t kQ4Stride = 3u * kQ4Role; // 1,769,472 B (108 * 16 KiB)
-        constexpr std::size_t kQ2GateUp = 344064u;
-        constexpr std::size_t kQ2Down = 294912u;
-        constexpr std::size_t kQ2Stride = 2u * kQ2GateUp + kQ2Down; // 983,040 B (60 * 16 KiB)
 
         if (!write_bundle_file(p0_q4, 0u, {0u, 3u, 7u}, kQ4Role, kQ4Role, kQ4Role)) return 50;
-        if (!write_bundle_file(p39_q2, 39u, {1u, 4u, 9u}, kQ2GateUp, kQ2GateUp, kQ2Down)) return 51;
+        if (!write_bundle_file(p39_q4, 39u, {1u, 4u, 9u}, kQ4Role, kQ4Role, kQ4Role)) return 51;
 
         const int fd0 = __wrap_open(p0_q4.string().c_str(), O_RDONLY | O_DIRECT);
-        const int fd39 = __wrap_open(p39_q2.string().c_str(), O_RDONLY | O_DIRECT);
+        const int fd39 = __wrap_open(p39_q4.string().c_str(), O_RDONLY | O_DIRECT);
         if (fd0 < 0 || fd39 < 0) return 52;
 
         // Allocate 16 KiB-aligned Direct-RAM role banks for 6 slots.
@@ -622,36 +619,34 @@ int main(int argc, char ** argv) {
             }
         }
 
-        // 5b. Profile B Q2 worker-parallel fallback (pread into 2 MiB scratch lease + scatter).
+        // 5b. Profile A Q4_0 worker-parallel fallback (pread into 2 MiB scratch lease + scatter).
         g_force_preadv_einval.store(true, std::memory_order_relaxed);
         g_direct_bundle_preadv_mode.store(3, std::memory_order_relaxed);
-        const std::array<unsigned, 3> q2_ex{1u, 4u, 9u};
-        std::array<DirectBundleJob, 3> q2_jobs{};
+        const std::array<unsigned, 3> fb_ex{1u, 4u, 9u};
+        std::array<DirectBundleJob, 3> fb_jobs{};
         for (unsigned i = 0; i < 3; ++i) {
             int rfd = -1;
             std::uint64_t roff = 0;
-            if (!qwen_resolve_qwen4_bundle_fd_and_offset(39u, q2_ex[i], kQ2Stride, &rfd, &roff) || rfd != fd39) return 59;
-            q2_jobs[i] = {
+            if (!qwen_resolve_qwen4_bundle_fd_and_offset(39u, fb_ex[i], kQ4Stride, &rfd, &roff) || rfd != fd39) return 59;
+            fb_jobs[i] = {
                 rfd,
                 static_cast<int>(i),
                 roff,
-                bank0 + i * kQ2GateUp,
-                bank1 + i * kQ2GateUp,
-                bank2 + i * kQ2Down,
-                kQ2GateUp,
-                kQ2GateUp,
-                kQ2Down,
-                kQ2Stride,
+                bank0 + i * kQ4Role,
+                bank1 + i * kQ4Role,
+                bank2 + i * kQ4Role,
+                kQ4Role,
+                kQ4Role,
+                kQ4Role,
+                kQ4Stride,
             };
         }
-        if (!g_direct_bundle_pool.execute_batch(q2_jobs.data(), 3u, nullptr)) return 60;
+        if (!g_direct_bundle_pool.execute_batch(fb_jobs.data(), 3u, nullptr)) return 60;
         for (unsigned i = 0; i < 3; ++i) {
-            for (std::size_t off = 0; off < kQ2GateUp; off += 4093u) {
-                if (bank0[i * kQ2GateUp + off] != pattern_byte(39u, q2_ex[i], 0u, off)) return 61;
-                if (bank1[i * kQ2GateUp + off] != pattern_byte(39u, q2_ex[i], 1u, off)) return 62;
-            }
-            for (std::size_t off = 0; off < kQ2Down; off += 4093u) {
-                if (bank2[i * kQ2Down + off] != pattern_byte(39u, q2_ex[i], 2u, off)) return 63;
+            for (std::size_t off = 0; off < kQ4Role; off += 4093u) {
+                if (bank0[i * kQ4Role + off] != pattern_byte(39u, fb_ex[i], 0u, off)) return 61;
+                if (bank1[i * kQ4Role + off] != pattern_byte(39u, fb_ex[i], 1u, off)) return 62;
+                if (bank2[i * kQ4Role + off] != pattern_byte(39u, fb_ex[i], 2u, off)) return 63;
             }
         }
         QwenDirectBundleIoStats st{};
@@ -992,7 +987,7 @@ int main(int argc, char ** argv) {
             miss_cap = builder._defined_external_symbols(nm_exe, orig_cap_path, env) - cap_syms
             self.assertEqual(miss_cap, set(), f"Missing capture ELF symbols: {sorted(miss_cap)}")
 
-            # 2. Compile qwen_api_cache.o for BOTH Profile A Q4_0 (3,456 slots) and Profile B Q2 (6,144 slots).
+            # 2. Compile qwen_api_cache.o for Profile A Q4_0 (3,968 max slots).
             cache_rec = json.loads((cache_prov / "result.private.json").read_text(encoding="utf-8"))
             cache_vfs_rewritten = builder.rewrite_vfs_overlay(
                 json.loads((cache_prov / "selected-view.private.json").read_text(encoding="utf-8")),
@@ -1015,7 +1010,7 @@ int main(int argc, char ** argv) {
             )
             orig_cache_syms = builder._defined_external_symbols(nm_exe, orig_cache_path, env)
 
-            for label, slot_cap in (("profile_a_q4_0", 3968), ("profile_b_q2", 6144)):
+            for label, slot_cap in (("profile_a_q4_0", 3968),):
                 cache_cpp_out = out_dir / f"qwen4_cache_{label}.private.cpp"
                 cache_cpp_out.write_text(
                     builder.transform_cache_multigroup_and_continuous_decode(

@@ -563,7 +563,7 @@ def main() -> None:
     parser.add_argument("--out", type=Path, required=True, help="Output staging directory outside Git")
     parser.add_argument(
         "--profile",
-        choices=("profile_a_q4_0", "profile_b_q2"),
+        choices=("profile_a_q4_0",),
         default="profile_a_q4_0",
         help="Qwen4 runtime profile (default: profile_a_q4_0)",
     )

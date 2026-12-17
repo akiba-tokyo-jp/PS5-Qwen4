@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Layer-wide 8-core zero-copy O_DIRECT preadv scatter-DMA engine for Qwen4 Q4_0 ("Q4EXQ401",
-// 1,769,472 B stride, 40 parts) and Q2 ("Q4EXQ201", 983,040 B stride, 40 parts) expert bundles,
-// plus backward-compatible support for 66-part Q2 bundles.
+// 1,769,472 B stride, 40 parts) expert bundles, plus backward-compatible 66-part support.
 
 #include "direct_gpu_bundle_io.h"
 #include <algorithm>

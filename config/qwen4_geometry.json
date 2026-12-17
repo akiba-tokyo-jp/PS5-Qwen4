@@ -71,11 +71,12 @@
     "make_ngram_vocab_size_divisible_by": 128
   },
   "ps5_cache_layout_targets": {
-    "expert_slot_bytes_q2k_gate_up_q2_0_down": 983040,
+    "expert_slot_bytes_q4_0": 1769472,
     "direct_ram_banks": 3,
     "max_bank_bytes": 2133522432,
-    "target_active_expert_slots": 6144,
-    "target_residency_ratio": 0.6,
+    "target_active_expert_slots": 3456,
+    "target_residency_ratio": 0.3375,
+    "bundle_magic": "Q4EXQ401",
     "gdn_f32_recurrent_state_bytes_per_seq": 62914560,
     "os_direct_reserve_floor_mib": 1024,
     "os_flexible_reserve_floor_mib": 264,

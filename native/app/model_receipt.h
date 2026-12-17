@@ -41,8 +41,7 @@ inline std::uint64_t validate_model_receipt(const nlohmann::json & receipt) {
     if(schema=="ps5-qwen4-profile-conversion-v1") {
         const auto profile=receipt.at("profile").get<std::string>();
         const auto magic=receipt.at("bundle_magic").get<std::string>();
-        if(!((profile=="q4_0_q8_resident" && magic=="Q4EXQ401") ||
-             (profile=="q2_mixed_q8_resident" && magic=="Q4EXQ201")))
+        if(!(profile=="q4_0_q8_resident" && magic=="Q4EXQ401"))
             throw std::runtime_error("Unknown Qwen4 packed profile or bundle magic");
         receipt_flag(receipt,"ple_conv1d_preserved_bf16",true);
         receipt_flag(receipt,"ple_and_token_embd_preserved_bf16",true);

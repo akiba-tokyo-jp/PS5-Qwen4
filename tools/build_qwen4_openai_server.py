@@ -1,11 +1,9 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Build standalone PS5-Qwen4 (Title PPSA99194, :8087, qwen4-35b-a3b) OpenAI HTTP/SSE server SELFs.
+"""Build standalone PS5-Qwen4 (Title PPSA99194, :8087, qwen4-35b-a3b) OpenAI HTTP/SSE server SELF.
 
 Supports:
-  --profile profile_a_q4_0 : Primary production target (Q4_0 routed experts, 3,456 Direct-RAM slots, Top-8)
-  --profile profile_b_q2   : High-residency comparison arm (Gate/Up Q2_K + Down Q2_0, 6,144 slots, Top-8)
-  --profile all            : Build and sign both Profile A and Profile B SELFs in one pass
+  --profile profile_a_q4_0 : Production target (Q4_0 routed experts + 1-layer blk.40 MTP + Q8_0 resident, Top-8)
 
 Zero PS5 console network connections or deployments occur in this module.
 """
@@ -1102,7 +1100,7 @@ def main() -> None:
     parser.add_argument("--out", type=Path, required=True, help="Build output directory outside the Git repository")
     parser.add_argument(
         "--profile",
-        choices=("profile_a_q4_0", "profile_b_q2", "all"),
+        choices=("profile_a_q4_0",),
         default="profile_a_q4_0",
         help="Qwen4 precision/cache profile to build (default: profile_a_q4_0)",
     )
@@ -1117,7 +1115,7 @@ def main() -> None:
     parser.add_argument("--arm", default=None, help="Optional arm identifier override (single profile only)")
     args = parser.parse_args()
 
-    profiles = ["profile_a_q4_0", "profile_b_q2"] if args.profile == "all" else [args.profile]
+    profiles = [args.profile]
     receipts = build_qwen4_selfs(
         provenance_dir=args.provenance,
         workspace_dir=args.workspace,

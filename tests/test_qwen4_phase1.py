@@ -127,13 +127,6 @@ int main() {
     assert(Qwen4ExpertQ4BundleLayout::active_slots_3bank == 3456u);
     assert(Qwen4ExpertQ4BundleLayout::active_slots_4bank == 4096u);
 
-    auto loc2 = Qwen4ExpertQ2BundleLayout::locate(12, 7);
-    assert(loc2.part == 12);
-    assert(loc2.offset == 7ull * 983040ull);
-    assert(loc2.bytes == 983040ull);
-    assert(Qwen4ExpertQ2BundleLayout::part_bytes(39) == 251658240ull);
-    assert(Qwen4ExpertQ2BundleLayout::active_slots_3bank == 6144u);
-
     bool threw = false;
     try {
         (void)Qwen4ExpertQ4BundleLayout::locate(40, 0);
@@ -271,31 +264,6 @@ int main() {
             self.assertEqual(types_a["blk.0.attn_norm.weight"], gguf.GGMLQuantizationType.F32)
             convert_qwen4._close_gguf_reader(r2_a)
             del r2_a
-            gc.collect()
-
-            # Profile B: Gate/Up Q2_K + Down Q2_0 + Q8_0 resident + BF16 PLE/conv1d
-            out_b = tmp_dir / "profile_b"
-            rec_b = convert_qwen4.pack_profile(
-                bf16_dir,
-                UPSTREAM_CANDIDATE,
-                enc_dir / "encoders-receipt.json",
-                out_b,
-                profile="q2_mixed_q8_resident",
-                trunk_layers=trunk_layers,
-                experts=experts,
-                matrix_values=matrix_values,
-            )
-            self.assertTrue(rec_b["completed"])
-            self.assertEqual(rec_b["bundle_magic"], "Q4EXQ201")
-            r2_b = gguf.GGUFReader(out_b / split2.name, "r")
-            types_b = {t.name: t.tensor_type for t in r2_b.tensors}
-            self.assertEqual(types_b["blk.0.ffn_gate_exps.weight"], gguf.GGMLQuantizationType.Q2_K)
-            self.assertEqual(types_b["blk.0.ffn_up_exps.weight"], gguf.GGMLQuantizationType.Q2_K)
-            self.assertEqual(types_b["blk.0.ffn_down_exps.weight"], gguf.GGMLQuantizationType.Q2_0)
-            self.assertEqual(types_b["output.weight"], gguf.GGMLQuantizationType.Q8_0)
-            self.assertEqual(types_b["blk.1.ple_conv1d.weight"], gguf.GGMLQuantizationType.BF16)
-            convert_qwen4._close_gguf_reader(r2_b)
-            del r2_b
             gc.collect()
 
     def test_pack_quantize_mtp_pure_stdlib_hardlink_and_blk40_quantization(self) -> None:

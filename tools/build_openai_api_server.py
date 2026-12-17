@@ -39,12 +39,6 @@ QWEN4_PROFILES: dict[str, dict[str, int | str]] = {
         "slot_stride_bytes": 1769472,
         "bundle_magic": "Q4EXQ401",
     },
-    "profile_b_q2": {
-        "arm": "qwen4_q2_q8_top8_ub256_wave64",
-        "max_active_slots": 6144,
-        "slot_stride_bytes": 983040,
-        "bundle_magic": "Q4EXQ201",
-    },
 }
 
 IMPORT_STUBS = (

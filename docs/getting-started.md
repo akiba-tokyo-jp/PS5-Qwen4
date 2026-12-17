@@ -31,16 +31,16 @@ $UpstreamLlama = "<path-to-pinned-llama.cpp>"
 # 1. Inspect metadata, tokenizer-compat/, and all 33 safetensors shard headers
 python tools/qwen4.py prepare --cache $Qwen4Cache --jobs 4
 
-# 2. Zero-RAM GGUF tensor layout audit and Profile 0 / A / B memory pricing
+# 2. Zero-RAM GGUF tensor layout audit and Profile 0 / A memory pricing
 python tools/convert_qwen4.py audit-plan --cache $Qwen4Cache --upstream $UpstreamLlama --fetch-i64-constants
 
-# 3. Compile and self-test native C quantizers (Q4_0, Q8_0, Q2_K, Q2_0)
+# 3. Compile and self-test native C quantizers (Q4_0, Q8_0)
 python tools/convert_qwen4.py compile-encoders --out "$Qwen4Cache/host-encoders"
 
 # 4. Download all 33 shards (~113.65 GB; set HF_TOKEN for authenticated throughput)
 python tools/qwen4.py download --cache $Qwen4Cache --jobs 8
 
-# 5. Convert Profile 0 (unquantized BF16 reference) and pack Profile A (Q4_0) / Profile B (Q2)
+# 5. Convert Profile 0 (unquantized BF16 reference) and pack Profile A (Q4_0 + Q8_0 + 1-layer blk.40 MTP)
 python tools/convert_qwen4.py convert-bf16 --cache $Qwen4Cache --upstream $UpstreamLlama --out "$Qwen4Cache/converted-bf16"
 
 python tools/convert_qwen4.py pack-profile `
@@ -49,16 +49,9 @@ python tools/convert_qwen4.py pack-profile `
   --encoders-receipt "$Qwen4Cache/host-encoders/encoders-receipt.json" `
   --profile q4_0_q8_resident `
   --out "$Qwen4Cache/profile-a-q4-q8"
-
-python tools/convert_qwen4.py pack-profile `
-  --original-bf16 "$Qwen4Cache/converted-bf16" `
-  --upstream $UpstreamLlama `
-  --encoders-receipt "$Qwen4Cache/host-encoders/encoders-receipt.json" `
-  --profile q2_mixed_q8_resident `
-  --out "$Qwen4Cache/profile-b-q2-q8"
 ```
 
-## 3. Build standalone signed PS5 `eboot.bin` SELFs (`PPSA99194`, `:8087`)
+## 3. Build standalone signed PS5 `eboot.bin` SELF (`PPSA99194`, `:8087`)
 
 ```powershell
 $Ps5Workspace = "<path-to-ps5-toolchain-workspace>"
@@ -72,14 +65,13 @@ python tools/build_qwen4_openai_server.py `
   --llama-src $UpstreamLlama `
   --driver-root $DriverRoot `
   --driver-manifest $DriverManifest `
-  --profile all `
+  --profile profile_a_q4_0 `
   --out "$Qwen4Cache/build-selfs"
 ```
 
-This produces signed `eboot.bin` SELFs and build receipts (`PS5_operations: 0`,
-673 lossless driver tables verified) for both Profile A (`3,456` slots,
-`qwen4_q4_0_q8_top8_ub256_wave64`) and Profile B (`6,144` slots,
-`qwen4_q2_q8_top8_ub256_wave64`).
+This produces the signed `eboot.bin` SELF and build receipt (`PS5_operations: 0`,
+673 lossless driver tables verified) for Profile A (`3,463` trunk slots + `256`
+`blk.40` MTP experts, `qwen4_q4_0_q8_top8_ub256_wave64`).
 
 ## 4. Windows native cross-toolchain layout
 

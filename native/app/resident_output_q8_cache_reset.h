@@ -5,7 +5,7 @@
 #include <stdexcept>
 namespace qwen_app {
 // Active Direct-RAM MoE slot quota across the 3 role banks:
-// - Qwen4-35B-A3B (40 layers, 256 experts): [2048, 6144] slots (Profile A Q4_0 = 3,456; Profile B Q2 = 6,144)
+// - Qwen4-35B-A3B (40 layers, 256 experts): [2048, 3968] slots (Profile A Q4_0 = 3,463 unified slots)
 // - Legacy 48-layer / 512-expert fixture: [3072, 3968] slots
 // Only empty CPU metadata changes during reset; no GPU bank is allocated or released.
 template<class LRU> std::uint64_t reset_resident_output_Q8_cache(LRU & lru, unsigned layers, unsigned selected) {
