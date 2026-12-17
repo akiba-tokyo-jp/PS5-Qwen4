@@ -117,8 +117,15 @@ public:
     const ggml_tensor * device_map_tensor(std::size_t layer) const noexcept {
         return layer < maps_.size() ? maps_[layer] : nullptr;
     }
+    bool is_layer_valid(std::size_t layer) const noexcept {
+        return layer < valid_.size() && valid_[layer];
+    }
+    bool has_source(std::size_t layer) const noexcept {
+        return layer < sources_.size() && sources_[layer] != nullptr;
+    }
     bool bind_before_allocation_qwen4(ggml_backend_t backend, const ggml_tensor * source,
                                       ggml_tensor * destination, int copy) {
+        if (!source) return false;
         const auto found = std::find(sources_.begin(), sources_.end(), source);
         if (found == sources_.end()) return false;
         need(backend == backend_ && copy == 0 && geometry(source) && geometry(destination),

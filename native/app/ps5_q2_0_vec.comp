@@ -51,6 +51,19 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
 
     get_offsets(a_offset, b_offset, d_offset);
 
+#ifdef MUL_MAT_ID
+    if ((expert_id & 0x80000000u) != 0u) {
+        if (tid == 0u) {
+            [[unroll]] for (uint j = 0u; j < NUM_COLS; ++j) {
+                [[unroll]] for (uint n = 0u; n < num_rows; ++n) {
+                    data_d[j * p.batch_stride_d + d_offset + first_row + n] = D_TYPE(0);
+                }
+            }
+        }
+        return;
+    }
+#endif
+
     FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
     [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
         [[unroll]] for (uint i = 0; i < NUM_ROWS; ++i) {

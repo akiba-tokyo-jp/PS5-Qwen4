@@ -11,9 +11,10 @@ namespace qwen_app {
 template<class LRU> std::uint64_t reset_resident_output_Q8_cache(LRU & lru, unsigned layers, unsigned selected) {
     const unsigned ne = static_cast<unsigned>(lru.n_expert);
     const std::size_t total_maps = lru.slot_map.size();
-    const bool qwen4_ok = (layers == 40u && ne == 256u && (total_maps == 40u || total_maps == 41u) &&
-                           selected >= 2048u && selected <= 6144u &&
-                           lru.n_slots >= 2048 && lru.n_slots <= 6144);
+    const bool qwen4_ok = ((layers == 40u || layers == 41u || layers == 20u || layers == 21u) &&
+                           ne == 256u && (total_maps == 40u || total_maps == 41u) &&
+                           selected >= 1024u && selected <= 6144u &&
+                           lru.n_slots >= 1024 && lru.n_slots <= 6144);
     const bool legacy_ok = (layers == 48u && ne == 512u && total_maps == 49u &&
                             selected >= 3072u && selected <= 3968u &&
                             lru.n_slots >= 3072 && lru.n_slots <= 3968);

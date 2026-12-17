@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
+#ifndef QWEN_APP_MODEL_CPU_BUDGET_H
+#define QWEN_APP_MODEL_CPU_BUDGET_H
 #include "first_generation.h"
 #include "mapped_source.h"
 #include <cstdint>
@@ -13,7 +15,11 @@ namespace qwen_app {
 // their separate admission. Do not subtract the logical source span from the
 // physical heap budget a second time. Native setup verifies window ownership.
 // Fresh Flexible/kernel guards still apply.
+#if defined(QWEN4_NATIVE_TITLE)
+inline constexpr std::uint64_t model_CPU_budget_bytes = 672ull << 20;
+#else
 inline constexpr std::uint64_t model_CPU_budget_bytes = 512ull << 20;
+#endif
 inline constexpr std::uint64_t maximum_model_CPU_row_pages =
     3ull * (first_prompt_tokens + first_output_tokens) * (16 + 1) * 2;
 inline constexpr std::uint64_t maximum_addressed_model_CPU_bytes =
@@ -25,3 +31,4 @@ static_assert(160 * 2 < model_read_alignment && 2560 * 2 < model_read_alignment)
 static_assert(maximum_addressed_model_CPU_bytes == 160432128);
 static_assert(maximum_model_CPU_heap_bytes + maximum_resident_model_CPU_source_bytes == model_CPU_budget_bytes);
 }
+#endif // QWEN_APP_MODEL_CPU_BUDGET_H

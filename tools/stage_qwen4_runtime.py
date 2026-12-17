@@ -496,7 +496,7 @@ def stage_qwen4_runtime_tree(
             bman = src_bdir / "bundle-manifest.json"
             if bman.is_file():
                 shutil.copy2(bman, bundles_dir / "bundle-manifest.json")
-            for il in range(40):
+            for il in range(41):
                 part = src_bdir / f"part-{il:03d}.bin"
                 if part.is_file():
                     _link_or_copy(part, bundles_dir / part.name)

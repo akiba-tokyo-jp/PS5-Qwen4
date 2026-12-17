@@ -181,8 +181,11 @@ int main() {
             self.skipTest("Host clang not present")
 
         sys.path.insert(0, str(UPSTREAM_CANDIDATE / "gguf-py"))
-        import gguf
-        import numpy as np
+        try:
+            import gguf
+            import numpy as np
+        except ModuleNotFoundError as exc:
+            self.skipTest(f"Optional gguf/numpy not installed in active Python interpreter: {exc}")
 
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
@@ -294,6 +297,82 @@ int main() {
             convert_qwen4._close_gguf_reader(r2_b)
             del r2_b
             gc.collect()
+
+    def test_pack_quantize_mtp_pure_stdlib_hardlink_and_blk40_quantization(self) -> None:
+        import struct
+
+        def make_min_gguf(path: Path, tensors_spec: list[tuple[str, list[int], int, bytes]]) -> None:
+            buf = bytearray()
+            buf += struct.pack("<4sIQQ", b"GGUF", 3, len(tensors_spec), 1)
+            key = b"general.architecture"
+            val = b"qwen4exp"
+            buf += struct.pack("<Q", len(key)) + key + struct.pack("<IQ", 8, len(val)) + val
+            rel_offsets = []
+            cur = 0
+            for _, _, _, payload in tensors_spec:
+                rel_offsets.append(cur)
+                cur = (cur + len(payload) + 31) // 32 * 32
+            for (name, ne, ttype, _), roff in zip(tensors_spec, rel_offsets):
+                nb = name.encode("utf-8")
+                buf += struct.pack("<Q", len(nb)) + nb + struct.pack("<I", len(ne))
+                for d in ne:
+                    buf += struct.pack("<Q", d)
+                buf += struct.pack("<IQ", ttype, roff)
+            buf += bytes((-len(buf)) % 32)
+            for _, _, _, payload in tensors_spec:
+                buf += payload
+                buf += bytes((-len(buf)) % 32)
+            path.write_bytes(bytes(buf))
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            enc_dir = tmp / "enc"
+            convert_qwen4.compile_encoders(enc_dir)
+
+            src_dir = tmp / "src_prof_a"
+            (src_dir / "bundles").mkdir(parents=True)
+            b0 = src_dir / "bundles/part-000.bin"
+            b0.write_bytes(b"\x5A" * 16384)
+            (src_dir / "bundles/bundle-manifest.json").write_text('{"schema":"ps5-qwen4-expert-bundles-v1"}\n', encoding="utf-8")
+
+            s_trunk = src_dir / "split-01-trunk.gguf"
+            make_min_gguf(s_trunk, [("blk.0.attn_norm.weight", [64], 0, b"\x00\x00\x80\x3f" * 64)])
+
+            s_mtp = src_dir / "split-02-mtp.gguf"
+            bf16_one = b"\x00\x3c"
+            make_min_gguf(
+                s_mtp,
+                [
+                    ("blk.40.ffn_gate_exps.weight", [64, 4, 2], 30, bf16_one * (64 * 4 * 2)),
+                    ("blk.40.nextn.eh_proj.weight", [64, 32], 30, bf16_one * (64 * 32)),
+                    ("blk.40.nextn.hnorm.weight", [64], 0, b"\x00\x00\x80\x3f" * 64),
+                ],
+            )
+
+            rec_in = {
+                "schema": "ps5-qwen4-profile-conversion-v1",
+                "profile": "q4_0_q8_resident",
+                "files": [
+                    {"path": s_trunk.name, "bytes": s_trunk.stat().st_size, "sha256": convert_qwen4.file_sha256(s_trunk)},
+                    {"path": s_mtp.name, "bytes": s_mtp.stat().st_size, "sha256": convert_qwen4.file_sha256(s_mtp)},
+                ],
+            }
+            (src_dir / "model-receipt.private.json").write_text(json.dumps(rec_in), encoding="utf-8")
+
+            out_dir = tmp / "out_prof_a_mtp"
+            out_rec = convert_qwen4.pack_quantize_mtp(src_dir, enc_dir / "encoders-receipt.json", out_dir, trunk_layers=40)
+            self.assertTrue(out_rec["mtp_quantized"])
+            self.assertEqual(out_rec["mtp_quantized_tensors"], 2)
+            self.assertTrue(out_rec["files"][0]["reused_trunk_hardlink"])
+            self.assertFalse(out_rec["files"][1]["reused_trunk_hardlink"])
+            self.assertEqual(s_trunk.stat().st_ino, (out_dir / s_trunk.name).stat().st_ino)
+            self.assertEqual(b0.stat().st_ino, (out_dir / "bundles/part-000.bin").stat().st_ino)
+
+            _, _, _, out_tensors = convert_qwen4._parse_raw_gguf_header(out_dir / s_mtp.name)
+            tmap = {t["name"]: t["tensor_type"] for t in out_tensors}
+            self.assertEqual(tmap["blk.40.ffn_gate_exps.weight"], 2)   # GGML_TYPE_Q4_0
+            self.assertEqual(tmap["blk.40.nextn.eh_proj.weight"], 8)   # GGML_TYPE_Q8_0
+            self.assertEqual(tmap["blk.40.nextn.hnorm.weight"], 0)     # GGML_TYPE_F32
 
 
 if __name__ == "__main__":

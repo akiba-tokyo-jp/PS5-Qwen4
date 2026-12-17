@@ -1,6 +1,6 @@
 {
   "schema": "ps5-qwen4-live-qualification-v1",
-  "qualified_utc": "2026-12-16T21:55:04.330474+00:00",
+  "qualified_utc": "2026-12-17T02:05:37.305719+00:00",
   "profile": "profile_a_q4_0",
   "title_id": "PPSA99194",
   "port": 8087,
@@ -16,10 +16,10 @@
   "health_ok": true,
   "web_ui_ok": true,
   "startup_timings": {
-    "backend_init_ms": 84.628896,
-    "context_init_ms": 1498.654368,
-    "model_load_ms": 4925.611585,
-    "startup_to_ready_ms": 10112.145645
+    "backend_init_ms": 88.197387,
+    "context_init_ms": 1493.468536,
+    "model_load_ms": 5355.105626,
+    "startup_to_ready_ms": 10857.430883
   },
   "cases": {
     "case1_cold_en_json": {
@@ -29,81 +29,81 @@
         "total_tokens": 166
       },
       "timings": {
-        "decode_ms": 4914.048446,
-        "decode_tokens_per_second": 19.332328739520126,
-        "prefill_ms": 3914.440632,
-        "tokenize_ms": 0.253707,
-        "total_ms": 8858.5882,
-        "ttft_ms": 3917.12492
+        "decode_ms": 5515.293725,
+        "decode_tokens_per_second": 17.22483057781297,
+        "prefill_ms": 4464.995496,
+        "tokenize_ms": 0.256594,
+        "total_ms": 10044.298195,
+        "ttft_ms": 4466.923634
       },
-      "client_wall_ms": 8875.0,
+      "client_wall_ms": 10047.0,
       "output_preview": "- **Efficient expert weight streaming:** O_DIRECT NVMe scatter-DMA pulls non-contiguous expert weight shards directly into GDDR6 without CPU bounce buffers, minimizing latency when swapping in the sparse subset of experts activated per token.\n- **Reduced memory pressure:** Becaus",
       "expert_cache_after": {
-        "hits": 29639,
-        "misses": 6162,
-        "uploaded_bytes": 10903486464
+        "hits": 30994,
+        "misses": 6241,
+        "uploaded_bytes": 11043274752
       }
     },
     "case2_ja_sse_turn1": {
       "chunks": 131,
       "saw_done": true,
-      "client_ttft_ms": 3125.0,
-      "client_total_ms": 8969.0,
+      "client_ttft_ms": 2844.0,
+      "client_total_ms": 9640.0,
       "usage": {
         "completion_tokens": 128,
         "prompt_tokens": 77,
         "total_tokens": 205
       },
       "server_timings": {
-        "decode_ms": 5794.824111,
-        "decode_tokens_per_second": 21.916109543156416,
+        "decode_ms": 6750.007518,
+        "decode_tokens_per_second": 18.814793859315518,
         "generated_tokens": 128,
-        "prefill_ms": 2779.356665,
+        "prefill_ms": 2842.957816,
         "prompt_tokens": 77,
-        "tokenize_ms": 0.548548,
-        "total_ms": 8606.905167,
-        "ttft_ms": 2782.117288
+        "tokenize_ms": 0.557929,
+        "total_ms": 9631.120763,
+        "ttft_ms": 2845.820836
       },
-      "output_preview": "# PS5の統合メモリ(UMA)上でMoE言語モデルを動かす利点\n\n1. **大容量メモリへの一元的アクセス**\nPS5のGDDR6（約16GB利用可能）はCPU・GPUが共有するため、MoEの多数のエキスパート重みを separate なVRAMとシステムRAMに分散させる必要がなく、単一のアドレス空間から必要なエキスパートを直接参照できる。これにより、モデルパラメータ全体をメモリ上に展開しやすい。\n\n2. **帯域幅とレイテンシの低減**\nMoEは推論ごとにルーティングされたエキス",
+      "output_preview": "# PS5の統合メモリ(UMA)上でMoE言語モデルを動かす利点\n\n1. **大容量メモリへの効率的なアクセス**\n   PS5のGDDR6（約16GB利用可能）は帯域幅約448GB/sと非常に高く、MoEモデルの各エキスパート（専門家モジュール）への重みパラメータ読み出しを低レイテンシで高速実行できます。ディスクリートGPUのVRAM制約によるエキスパートの分割・転送オーバーヘッドが不要です。\n\n2. **Sparse活性化との相性が良い**\n  ",
       "expert_cache_after": {
-        "hits": 72717,
-        "misses": 10562,
-        "uploaded_bytes": 18689163264
+        "hits": 72223,
+        "misses": 10929,
+        "uploaded_bytes": 19338559488
       }
     },
     "case3_ja_multiturn_prefix_hit": {
-      "chunks": 63,
+      "chunks": 71,
       "saw_done": true,
-      "client_ttft_ms": 1406.0,
-      "client_total_ms": 3766.0,
+      "client_ttft_ms": 3547.0,
+      "client_total_ms": 7016.0,
       "usage": {
-        "completion_tokens": 60,
-        "prompt_tokens": 244,
-        "total_tokens": 304
+        "completion_tokens": 68,
+        "prompt_tokens": 241,
+        "total_tokens": 309
       },
       "server_timings": {
-        "decode_ms": 2283.732824,
-        "decode_tokens_per_second": 25.834896000076057,
-        "generated_tokens": 60,
-        "prefill_ms": 1394.948639,
-        "prompt_tokens": 244,
-        "tokenize_ms": 1.651419,
-        "total_ms": 3756.362293,
-        "ttft_ms": 1399.078991
+        "decode_ms": 3441.119646,
+        "decode_tokens_per_second": 19.470406987412257,
+        "generated_tokens": 68,
+        "prefill_ms": 3525.852541,
+        "prompt_tokens": 241,
+        "tokenize_ms": 1.536032,
+        "total_ms": 7009.715586,
+        "ttft_ms": 3529.315269
       },
       "prefix_cache_after": {
         "exact_hits": 0,
         "partial_hits": 1,
-        "turn_end_hits": 1,
-        "turn_end_captures": 2,
-        "last_reused_tokens": 204,
-        "total_reused_tokens": 204,
-        "last_hit_kind": 3,
-        "last_restore_ms": 16.415078,
-        "ssd_saves": 1,
+        "turn_end_hits": 0,
+        "turn_end_captures": 1,
+        "last_reused_tokens": 32,
+        "total_reused_tokens": 32,
+        "last_hit_kind": 1,
+        "last_restore_ms": 16.374184,
+        "ssd_saves": 0,
         "ssd_hits": 0
       },
-      "output_preview": " UMAから直接O_DIRECTストリーミングで読み込めるため、カーネルバッファを経由しないゼロコピー転送でエキスパート重みを即座にGPU compute unitに供給でき、MoEの稀疏アクティベーションごとのメモリアクセス遅延を最小化できる点です。"
+      "output_preview": "O_DIRECTストリーミングによりOSキャッシュを介さない直接I/OでSSDからエキスパート重みをPS5のGDDR6 UMAへ直接ロードできるため、MoEモデルで特定トークンにのみ必要なエキスパートをオンデマンドで低レイテンシかつ省メモリに切り替え読み込みが可能になります。"
     },
     "case4_sustained_prefill_and_decode": {
       "usage": {
@@ -112,14 +112,14 @@
         "total_tokens": 469
       },
       "timings": {
-        "decode_ms": 5948.934396,
-        "decode_tokens_per_second": 21.348361159503366,
-        "prefill_ms": 8583.735029,
-        "tokenize_ms": 0.769941,
-        "total_ms": 14556.992389,
-        "ttft_ms": 8587.005712
+        "decode_ms": 6542.879193,
+        "decode_tokens_per_second": 19.41041493412761,
+        "prefill_ms": 8750.194991,
+        "tokenize_ms": 0.836094,
+        "total_ms": 15328.220096,
+        "ttft_ms": 8753.353655
       },
-      "client_wall_ms": 14578.0,
+      "client_wall_ms": 15328.0,
       "output_preview": "# PS5-Qwen4 アーキテクチャ仕様書（PPSA99194 / ポート8087）技術概要\n\n---\n\n## 1. ハイブリッド層構造：Gated DeltaNet 30層 + QSA 全アテンション10層\n\n本モデル **Qwen4-35B-A3B** は全40層を、以下の2種類の層を混合配置するハイブリッド構造で構成される。\n\n| 層タイプ | 層数 | 役割 |\n|---|---|---|\n| **Gated DeltaNet"
     },
     "case5_qwen4_thinking_mode": {
@@ -130,37 +130,37 @@
         "total_tokens": 270
       },
       "timings": {
-        "decode_ms": 7422.702577,
-        "decode_tokens_per_second": 25.73186760733657,
-        "prefill_ms": 2611.591444,
-        "tokenize_ms": 0.478707,
-        "total_ms": 10052.511427,
-        "ttft_ms": 2614.818747
+        "decode_ms": 7006.697247,
+        "decode_tokens_per_second": 27.259633642909133,
+        "prefill_ms": 2679.371939,
+        "tokenize_ms": 0.487367,
+        "total_ms": 9732.414195,
+        "ttft_ms": 2682.137776
       },
-      "client_wall_ms": 10063.0,
-      "output_preview": "We need to compute 3,456 slots × 1,769,472 bytes.\n\n1,769,472 bytes = 1.6875 MiB? Let's check: 1 MiB = 1,048,576. 1,769,472 / 1,048,576 = 1.6875. Yes, 1.6875 MiB. Hmm, interesting. Actually 1,769,472 = 1,048,576 × 1.6875 = 1,769,472. Yes.\n\nActually 1,769,472 = 2^18 × 6.75? Let's factor: 1,769,"
+      "client_wall_ms": 9734.0,
+      "output_preview": "We need to compute 3,456 slots × 1,769,472 bytes = ?\n\n1,769,472 bytes = 1.75 MiB? Let's check: 1 MiB = 1,048,576. 1,769,472 / 1,048,576 = 1.6875. Hmm, 1,048,576 × 1.6875 = 1,769,472. Yes exactly 1.6875 MiB. Actually 1,769,472 = 1,728 × 1024 = 1,769,472. Yes 1728 KiB = 1.6875 Mi"
     }
   },
   "final_runtime_counters": {
     "requests_served": 5,
     "expert_cache": {
-      "hits": 202620,
-      "misses": 24747,
-      "uploaded_bytes": 43789123584
+      "hits": 193869,
+      "misses": 27286,
+      "uploaded_bytes": 48281812992
     },
     "direct_bundle_io": {
       "bank_ptrs_verified": true,
-      "batches": 5573,
+      "batches": 5343,
       "captured_fds": 40,
       "fallback_bundles": 0,
       "first_preadv_errno": 0,
       "has_shared_window": true,
-      "preadv_zero_copy_bundles": 24747,
+      "preadv_zero_copy_bundles": 27286,
       "worker_parallel_bundles": 0
     },
     "moe_prewarm": {
-      "active_slots": 3456,
-      "occupied_slots": 3456,
+      "active_slots": 3463,
+      "occupied_slots": 3463,
       "prewarm_enabled": true,
       "prewarm_ms": 0.0,
       "prewarmed_part_preadv_slots": 0,
@@ -169,19 +169,19 @@
       "residency_saves": 1
     },
     "prefix_cache": {
-      "available_direct_bytes": 2076377088,
-      "available_flexible_bytes": 442499072,
+      "available_direct_bytes": 1212219392,
+      "available_flexible_bytes": 443547648,
       "captures": 10,
       "direct_mapped_bytes": 457179136,
       "exact_hits": 0,
       "flexible_mapped_bytes": 0,
       "full_slot_tokens": 78,
-      "last_capture_ms": 8.71399,
+      "last_capture_ms": 8.770521,
       "last_hit_kind": 0,
       "last_restore_ms": 0.0,
       "last_reused_tokens": 0,
       "last_ssd_load_ms": 0.0,
-      "last_ssd_save_ms": 310.03284,
+      "last_ssd_save_ms": 327.417841,
       "misses": 4,
       "partial_hits": 1,
       "prefix_slot_tokens": 320,
@@ -190,65 +190,87 @@
       "ssd_hits": 0,
       "ssd_indexed_entries": 3,
       "ssd_saves": 3,
-      "total_reused_tokens": 204,
-      "turn_end_captures": 2,
-      "turn_end_hits": 1,
+      "total_reused_tokens": 32,
+      "turn_end_captures": 1,
+      "turn_end_hits": 0,
       "turn_slot_tokens": 0
     },
     "shader_cache": {
       "configured_enabled": true,
       "enabled_instances": 2,
-      "hits": 109,
-      "misses": 6,
+      "hits": 131,
+      "misses": 0,
       "profile_cache_id": "ps5-qwen4-cumulative-compute-gl2-cache-fastwait-d60e61b0912be441",
-      "puts_done": 12,
-      "puts_queued": 12,
+      "puts_done": 0,
+      "puts_queued": 0,
       "scoped_driver_id": "d33218f447f12a1b12993a73f682a679"
     },
     "gdn_wave64_fusion": {
-      "gdn_conv_silu_l2_batch_dispatches": 360,
-      "gdn_conv_silu_l2_dec1_dispatches": 18000,
-      "gdn_gates_dispatches": 18360,
-      "gdn_inplace_dispatches": 18360,
-      "rms_norm_gated128_dispatches": 18360
+      "gdn_conv_silu_l2_batch_dispatches": 11598,
+      "gdn_conv_silu_l2_dec1_dispatches": 120,
+      "gdn_gates_dispatches": 11718,
+      "gdn_inplace_dispatches": 11718,
+      "rms_norm_gated128_dispatches": 11718
     },
     "ple_fusion": {
-      "joined_kv_graph_hits": 1834,
-      "precast_graph_hits": 112,
-      "row_cache_hits": 4765,
-      "row_cache_misses": 15737,
-      "small_row_batches": 3089,
-      "small_row_logical_rows": 20502,
-      "small_row_physical_groups": 15731
+      "joined_kv_graph_hits": 16535,
+      "precast_graph_hits": 1596,
+      "row_cache_hits": 9742,
+      "row_cache_misses": 17532,
+      "small_row_batches": 3927,
+      "small_row_logical_rows": 27274,
+      "small_row_physical_groups": 17527
     },
     "vk_prefill_pipeline": {
       "bound": true,
       "decode_async_overlap": true,
-      "pipelined_batches": 12
+      "pipelined_batches": 13
     },
     "vk_desc_cache": {
-      "decode_passes": 600,
-      "prefill_batches": 12,
-      "preserved_cleanups": 59976,
+      "decode_passes": 376,
+      "prefill_batches": 13,
+      "preserved_cleanups": 44011,
       "prewarmed_sets": 16384
     },
+    "gpu_continuous_decode": {
+      "all_hit_windows": 2,
+      "elided_layer_syncs": 34,
+      "single_splits": 70,
+      "window_replays": 3,
+      "window_width": 1
+    },
+    "mtp_speculative": {
+      "acceptance_rate": 0.7682119205298014,
+      "accepted": 232,
+      "active": true,
+      "ckpt_individual_fallbacks": 0,
+      "ckpt_vk_batches": 372,
+      "ckpt_vk_tensors": 22692,
+      "configured": true,
+      "drafts": 302,
+      "fallback_requests": 0,
+      "gpu_rollbacks": 70,
+      "model_nextn_layers": 1,
+      "recovery_batches": 70,
+      "rejected": 70
+    },
     "m2a_uma_sync": {
-      "fallback_staged_reads": 36,
-      "fast_uma_bytes": 1352836608,
-      "fast_uma_reads": 25991,
-      "slot_map_reuses": 18907,
-      "slot_map_uploads": 5573
+      "fallback_staged_reads": 3384,
+      "fast_uma_bytes": 1778634176,
+      "fast_uma_reads": 14179,
+      "slot_map_reuses": 10219,
+      "slot_map_uploads": 5341
     },
     "m2b_fused_rank": {
-      "flops_cap_resets": 25088,
-      "fused_router_graph_layers": 360,
-      "gpu_cache_rank_dispatches": 24000,
+      "flops_cap_resets": 16214,
+      "fused_router_graph_layers": 15347,
+      "gpu_cache_rank_dispatches": 15104,
       "vk_flop_splits": 24,
-      "vk_graph_calls": 25120,
-      "vk_max_batch_nodes": 154,
-      "vk_node_cap_splits": 0,
-      "vk_submit_batches": 50212,
-      "vk_sync_calls": 65543
+      "vk_graph_calls": 16266,
+      "vk_max_batch_nodes": 604,
+      "vk_node_cap_splits": 16,
+      "vk_submit_batches": 32507,
+      "vk_sync_calls": 49472
     },
     "ps5_compute_shaders": {
       "l2_norm_f32": 0,
@@ -265,12 +287,12 @@
       "mul_mat_vec_q4_0_f32_f32_subgroup": 0,
       "mul_mat_vec_q4_0_f32_f32_subgroup_no_shmem": 0,
       "mul_mat_vec_q8_0_f32_f32_subgroup": 0,
-      "mul_mat_vec_q8_0_f32_f32_subgroup_no_shmem": 3,
+      "mul_mat_vec_q8_0_f32_f32_subgroup_no_shmem": 4,
       "rms_norm_f32": 1,
       "rms_norm_mul_add_f32": 0,
       "sum_rows_f32": 1,
       "topk_moe_f32": 1,
-      "total_preparations": 11
+      "total_preparations": 12
     }
   }
 }

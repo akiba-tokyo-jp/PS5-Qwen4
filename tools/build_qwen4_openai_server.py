@@ -25,7 +25,9 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "tools") not in sys.path:
     sys.path.insert(0, str(ROOT / "tools"))
 
+import additional_shader_source
 import build_openai_api_server as base
+import checkpoint_trial_source
 from driver_inputs import validate_driver
 from driver_table_storage import audit_linked_storage
 from native_driver import overlay_cold_tables_archive
@@ -40,6 +42,7 @@ API_OVERLAY_HEADERS = (
     "qwen_api_optim.h",
     "llama_engine.h",
     "model_identity_namespace.h",
+    "checkpoint_device_pool_trial.h",
     "completed_expert_routes.h",
     "decode_prefill_protection.h",
     "device_buffer_budget.h",
@@ -387,6 +390,44 @@ def build_qwen4_selfs(
     if miss_ss:
         raise RuntimeError(f"Qwen4 shader session object missing required symbols: {sorted(miss_ss)}")
 
+    # 0c1b. Qwen4 shader_assets object (admits 672 MiB two-context MTP CPU heap cap).
+    shader_assets_cpp = out_dir / "qwen4_api_shader_assets.private.cpp"
+    shader_assets_src = additional_shader_source.transform(
+        (app_inc / "shader_assets.cpp").read_text(encoding="utf-8")
+    ).replace('#include "../thirdparty/zlib/zlib.h"', '#include "zlib.h"')
+    shader_assets_cpp.write_text(shader_assets_src, encoding="utf-8", newline="\n")
+    shader_assets_obj = out_dir / "qwen4_api_shader_assets.o"
+    res_sa = subprocess.run(
+        [
+            *app_cxx_base,
+            "-I",
+            str(ROOT / "native/thirdparty/zlib"),
+            "-c",
+            str(shader_assets_cpp),
+            "-o",
+            str(shader_assets_obj),
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+        timeout=120,
+    )
+    if res_sa.returncode != 0:
+        raise RuntimeError(f"Qwen4 shader assets compile failed ({res_sa.returncode}):\n{res_sa.stderr[-3000:]}")
+    orig_shader_assets_path = Path(
+        next(
+            v
+            for k, v in remap.items()
+            if "6c25ab61460a459e-budget5.o" in v or "6c25ab61460a459e-budget5.o" in k
+        )
+    )
+    miss_sa = base._defined_external_symbols(nm_exe, orig_shader_assets_path, env) - base._defined_external_symbols(
+        nm_exe, shader_assets_obj, env
+    )
+    if miss_sa:
+        raise RuntimeError(f"Qwen4 shader assets object missing required symbols: {sorted(miss_sa)}")
+
     # 0c2. Qwen4 mapped_source owner object (7.00 GiB post-load device budget, 256B/4096B row cache, no legacy Q2 probe files).
     qwen4_reader_hdr = out_dir / "qwen4_mapped_source_reader.private.h"
     qwen4_reader_hdr.write_text(
@@ -567,6 +608,81 @@ def build_qwen4_selfs(
     )
     if res_ar.returncode != 0:
         raise RuntimeError(f"llvm-ar replacement of llama-vocab.cpp.o failed: {res_ar.stderr}")
+
+    # 0e. Qwen4 llama-context.o (1-layer MTP head graph_max_nodes pricing + non-overlapping sched/reserve reset).
+    ctx_src_text = checkpoint_trial_source.transform(
+        (llama_src / "src/llama-context.cpp").read_text(encoding="utf-8"), True
+    ).replace('#include "checkpoint_device_trial.h"', '#include "checkpoint_device_pool_trial.h"')
+    ctx_src_text = base._require_replace(
+        ctx_src_text,
+        "ggml_backend_alloc_ctx_tensors_from_buft(mbuf_cur.ctx.get(), buft)",
+        "qwen_checkpoint_trial::allocate(mbuf_cur,buft)",
+        "qwen4_ctx_pooled_checkpoint_alloc",
+    )
+    ctx_src_text = base._require_replace(
+        ctx_src_text,
+        "void llama_context::sched_new(size_t max_nodes, bool parallel) {",
+        "void llama_context::sched_new(size_t max_nodes, bool parallel) {\n    sched.reset();",
+        "qwen4_ctx_sched_reset_before_new",
+    )
+    ctx_src_text = base._require_replace(
+        ctx_src_text,
+        "    gf_res_reserve.reset(new llm_graph_result(max_nodes));\n    gf_res_prev_active = nullptr;",
+        "    gf_res_prev_active = nullptr;\n    gf_res_reserve.reset();\n    gf_res_reserve.reset(new llm_graph_result(max_nodes));",
+        "qwen4_ctx_gf_reserve_reset_before_new",
+    )
+    ctx_src_text = base._require_replace(
+        ctx_src_text,
+        "uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {",
+        "uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {\n"
+        "    if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && model.arch == LLM_ARCH_QWEN4EXP &&\n"
+        "        cparams.n_seq_max == 1 && !cparams.training && model.loras.empty()) {\n"
+        "        return std::max<uint32_t>(n_tokens * 40u, 2048u);\n"
+        "    }",
+        "qwen4_ctx_mtp_graph_max_nodes",
+    )
+    patched_ctx_cpp = vocab_work_dir / "qwen4_llama_context.private.cpp"
+    patched_ctx_cpp.write_text(ctx_src_text, encoding="utf-8", newline="\n")
+    llama_context_obj = out_dir / "qwen4_api_context.o"
+    cc_ctx = [
+        *[a for a in cc_vocab if a not in (str(patched_vocab_cpp), str(patched_vocab_obj))],
+    ]
+    # Strip trailing -c -o left after filtering paths and append include + -c/-o cleanly
+    cc_ctx_clean: list[str] = []
+    idx_c = 0
+    while idx_c < len(cc_vocab):
+        if cc_vocab[idx_c] in ("-c", "-o"):
+            idx_c += 2
+            continue
+        cc_ctx_clean.append(cc_vocab[idx_c])
+        idx_c += 1
+    cc_ctx_clean.extend([
+        "-I",
+        str(api_overlay),
+        "-I",
+        str(app_inc),
+        "-c",
+        str(patched_ctx_cpp),
+        "-o",
+        str(llama_context_obj),
+    ])
+    res_ctx = subprocess.run(
+        cc_ctx_clean, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=240
+    )
+    if res_ctx.returncode != 0:
+        raise RuntimeError(f"Qwen4 llama-context.cpp compile failed ({res_ctx.returncode}):\n{res_ctx.stderr[-3000:]}")
+    orig_ctx_path = Path(
+        next(
+            v
+            for k, v in remap.items()
+            if "308f364d82dca861-context.o" in v or "308f364d82dca861-context.o" in k
+        )
+    )
+    miss_ctx = base._defined_external_symbols(nm_exe, orig_ctx_path, env) - base._defined_external_symbols(
+        nm_exe, llama_context_obj, env
+    )
+    if miss_ctx:
+        raise RuntimeError(f"Qwen4 llama-context.o missing required symbols: {sorted(miss_ctx)}")
 
     # 1. Shared Qwen4 route-capture object (auto-detects 40-layer / top-8 / 256-expert geometry).
     capture_cpp = app_inc / "completed_expert_routes.cpp"
@@ -853,7 +969,10 @@ def build_qwen4_selfs(
 
         cache_cpp = out_dir / f"qwen4_cache_{profile_name}.private.cpp"
         cache_cpp.write_text(
-            base.transform_cache_expanded_moe_slots(pre_slots_cache_cpp, max_active_slots=slot_cap),
+            base.transform_cache_multigroup_and_continuous_decode(
+                base.transform_cache_expanded_moe_slots(pre_slots_cache_cpp, max_active_slots=slot_cap),
+                max_active_slots=slot_cap,
+            ),
             encoding="utf-8",
             newline="\n",
         )
@@ -891,6 +1010,8 @@ def build_qwen4_selfs(
             startup_obj=startup_obj,
             bootstrap_obj=bootstrap_obj,
             shader_session_obj=shader_session_obj,
+            shader_assets_obj=shader_assets_obj,
+            llama_context_obj=llama_context_obj,
             llama_archive=qwen4_libllama,
         )
         res_ld = subprocess.run(ld, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=600)

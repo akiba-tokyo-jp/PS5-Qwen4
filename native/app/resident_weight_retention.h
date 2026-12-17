@@ -12,7 +12,8 @@ std::uint64_t validate_retained_weight_cache(const LRU & lru, unsigned layers,
     const unsigned ne = static_cast<unsigned>(lru.n_expert);
     const std::size_t total_maps = lru.slot_map.size();
     const bool geom_ok =
-        (layers == 40u && ne == 256u && (total_maps == 40u || total_maps == 41u)) ||
+        ((layers == 40u || layers == 41u || layers == 20u || layers == 21u) &&
+         ne == 256u && (total_maps == 40u || total_maps == 41u)) ||
         (layers == 48u && ne == 512u && total_maps == 49u);
     if (!geom_ok || lru.n_slots != int(selected) ||
         lru.key_of.size() != selected ||

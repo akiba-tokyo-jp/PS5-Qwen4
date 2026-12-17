@@ -35,7 +35,7 @@ QWEN4_DEFAULT_PROFILE_CACHE_ID = "ps5-qwen4-cumulative-compute-gl2-cache-fastwai
 QWEN4_PROFILES: dict[str, dict[str, int | str]] = {
     "profile_a_q4_0": {
         "arm": "qwen4_q4_0_q8_top8_ub256_wave64",
-        "max_active_slots": 3456,
+        "max_active_slots": 3968,
         "slot_stride_bytes": 1769472,
         "bundle_magic": "Q4EXQ401",
     },
@@ -103,11 +103,19 @@ def transform_candidate_entry(
         'extern "C" __attribute__((weak)) void qwen_post_submit_stats(std::uint64_t * out_stats);',
         'extern "C" __attribute__((weak)) void qwen_vk_desc_cache_stats(std::uint64_t * out4) noexcept;',
         'extern "C" __attribute__((weak)) void qwen_vk_prewarm_persistent_descriptors() noexcept;',
+        'extern "C" __attribute__((weak)) void qwen_vk_init_continuous_decode_buffers(bool enable_mtp_slice) noexcept;',
+        'extern "C" __attribute__((weak)) void qwen_vk_continuous_decode_stats(std::uint64_t * out5) noexcept;',
+        'extern "C" __attribute__((weak)) bool qwen_vk_mtp_snapshot_tensors(const ggml_tensor * const * tensors, std::size_t n_tensors) noexcept;',
+        'extern "C" __attribute__((weak)) bool qwen_vk_mtp_restore_tensors() noexcept;',
         'extern "C" __attribute__((weak)) void qwen_gdn_fused_stats(std::uint64_t * out3) noexcept;',
         'extern "C" __attribute__((weak)) void qwen_gdn_conv_l2_stats(std::uint64_t * out2) noexcept;',
         'extern "C" __attribute__((weak)) void qwen_app_small_rows_select(bool);',
         'extern "C" __attribute__((weak)) void qwen_app_small_rows_stats(std::uint64_t *);',
         'extern "C" __attribute__((weak)) void qwen_app_row_cache_stats(std::uint64_t *);',
+        'extern "C" __attribute__((weak)) void qwen_checkpoint_trial_select(unsigned);',
+        'extern "C" __attribute__((weak)) void qwen_checkpoint_trial_stats(std::uint64_t *);',
+        'extern "C" __attribute__((weak)) void qwen_vk_begin_batched_buffer_copy() noexcept;',
+        'extern "C" __attribute__((weak)) void qwen_vk_flush_batched_buffer_copy() noexcept;',
         "int main(int argc, char ** argv) {",
         "    const auto qwen_d2_t_main_entry = std::chrono::steady_clock::now();",
         "    bool qwen_d2_shader_cache_enabled = true;",
@@ -396,23 +404,67 @@ def transform_qwen4_candidate_entry(
     )
     out = _require_replace(
         out,
+        "        const auto qwen_d2_t_model0 = std::chrono::steady_clock::now();\n"
+        "        model = llama_model_load_from_splits(Expert_Q2_cpaths.data(),Expert_Q2_cpaths.size(),model_params);",
+        "        static llama_model_tensor_buft_override qwen4_trunk_moe_overrides[2];\n"
+        '        qwen4_trunk_moe_overrides[0] = {"^blk\\\\.([0-9]|[1-3][0-9])\\\\.ffn_(gate|up|down|gate_up)_exps\\\\.weight$", ggml_backend_cpu_buffer_type()};\n'
+        "        qwen4_trunk_moe_overrides[1] = {nullptr, nullptr};\n"
+        "        model_params.tensor_buft_overrides = qwen4_trunk_moe_overrides;\n"
+        "        model_params.load_mtp = true;\n"
+        "        const auto qwen_d2_t_model0 = std::chrono::steady_clock::now();\n"
+        "        model = llama_model_load_from_splits(Expert_Q2_cpaths.data(),Expert_Q2_cpaths.size(),model_params);",
+        "qwen4_enable_load_mtp",
+    )
+    out = _require_replace(
+        out,
         "        std::uint32_t target_moe_slots = 3968u;",
-        f"        std::uint32_t target_moe_slots = {default_slots}u;",
+        f"        std::uint32_t target_moe_slots = {default_slots}u;\n        bool qwen4_explicit_moe_slots = false;",
         "qwen4_default_target_moe_slots",
     )
     out = _require_replace(
         out,
         "                    if (sv >= 3072u && sv <= 3968u) target_moe_slots = sv;",
-        "                    if (sv >= 2048u && sv <= 6144u) target_moe_slots = sv;",
+        "                    if (sv >= 2048u && sv <= 6144u) { target_moe_slots = sv; qwen4_explicit_moe_slots = true; }",
         "qwen4_configurable_moe_slots_range",
     )
     out = _require_replace(
         out,
+        "        std::size_t expanded_cache_bytes = cache_bytes;\n"
         "        if (target_moe_slots > 3712u) {\n"
-        "            const std::size_t req_bytes = std::size_t(target_moe_slots + 1u) * 1536000ull + (4ull << 20);",
-        "        if (target_moe_slots >= 2048u) {\n"
-        f"            const std::size_t req_bytes = std::size_t(target_moe_slots + 1u) * {slot_stride_bytes}ull + (4ull << 20);",
+        "            const std::size_t req_bytes = std::size_t(target_moe_slots + 1u) * 1536000ull + (4ull << 20);\n"
+        "            const std::size_t cand_bytes = qwen_app::native_direct_cache_budget(\n"
+        "                req_bytes, driver_free - remaining, observed_system_headroom(), memory_budget.flexible_reserve);\n"
+        "            if (cand_bytes >= req_bytes) expanded_cache_bytes = cand_bytes;\n"
+        "        }",
+        "\n".join([
+            "        const bool qwen4_model_has_mtp = (model && llama_model_n_layer_nextn(model) > 0);",
+            "        const std::size_t qwen4_post_moe_direct_reserve =",
+            "            qwen4_model_has_mtp ? (2752ull << 20) : (2240ull << 20);",
+            "        const std::size_t qwen4_avail_for_moe =",
+            "            (driver_free > qwen4_post_moe_direct_reserve)",
+            "                ? (driver_free - qwen4_post_moe_direct_reserve)",
+            "                : ((driver_free > remaining) ? (driver_free - remaining) : 0ull);",
+            "        std::size_t expanded_cache_bytes = cache_bytes;",
+            "        for (std::uint32_t cand_slots = target_moe_slots; cand_slots >= 2048u; ) {",
+            f"            const std::size_t req_bytes = std::size_t(cand_slots + 4u) * {slot_stride_bytes}ull + (8ull << 20);",
+            "            const std::size_t cand_bytes = qwen_app::native_direct_cache_budget(",
+            "                req_bytes, qwen4_avail_for_moe, observed_system_headroom(), memory_budget.flexible_reserve);",
+            "            if (cand_bytes >= req_bytes) {",
+            "                expanded_cache_bytes = cand_bytes;",
+            "                target_moe_slots = cand_slots;",
+            "                break;",
+            "            }",
+            "            if (cand_slots < 2048u + 64u) break;",
+            "            cand_slots -= 64u;",
+            "        }",
+        ]),
         "qwen4_moe_cache_budget_pricing",
+    )
+    out = _require_replace(
+        out,
+        "        ctx_params.n_ubatch = configured_prefill_tokens;",
+        "        ctx_params.n_ubatch = configured_prefill_tokens;\n        ctx_params.n_outputs_max = 4u;",
+        "qwen4_cap_n_outputs_max",
     )
 
     if "        if (true && startup.port != 8086)" in out:
@@ -569,7 +621,7 @@ def transform_qwen4_candidate_entry(
         ),
         (
             'static_assert(qwen_app::model_postload_device_budget==6199160832ull,"Original3072 device budget required");',
-            'static_assert(qwen_app::model_postload_device_budget==7516192768ull,"Qwen4 7.00GiB post-load device budget required");',
+            'static_assert(qwen_app::model_postload_device_budget==8858370048ull,"Qwen4 8.25GiB post-load device budget required");',
             "qwen4_postload_device_budget_static_assert",
         ),
         (
@@ -810,6 +862,8 @@ def build_link_command(
     startup_obj: Path | None = None,
     bootstrap_obj: Path | None = None,
     shader_session_obj: Path | None = None,
+    shader_assets_obj: Path | None = None,
+    llama_context_obj: Path | None = None,
     llama_archive: Path | None = None,
 ) -> list[str]:
     """Construct the PS5 ld.lld link command preserving --wrap=llama_process and removing one-shot sampler wraps."""
@@ -869,6 +923,12 @@ def build_link_command(
             continue
         if shader_session_obj is not None and ("a4a1f0ff1a7056db-budget6.o" in arg or "a4a1f0ff1a7056db-budget6.o" in resolved):
             ld.append(str(shader_session_obj))
+            continue
+        if shader_assets_obj is not None and ("6c25ab61460a459e-budget5.o" in arg or "6c25ab61460a459e-budget5.o" in resolved):
+            ld.append(str(shader_assets_obj))
+            continue
+        if llama_context_obj is not None and ("308f364d82dca861-context.o" in arg or "308f364d82dca861-context.o" in resolved):
+            ld.append(str(llama_context_obj))
             continue
         if llama_archive is not None and ("5068d29839697c48-libllama.a" in arg or "5068d29839697c48-libllama.a" in resolved):
             ld.append(str(llama_archive))
@@ -2245,6 +2305,729 @@ def transform_cache_expanded_moe_slots(cache_text: str, max_active_slots: int = 
     return out
 
 
+def transform_cache_multigroup_and_continuous_decode(cache_text: str, max_active_slots: int = 3968) -> str:
+    """Partition 40-layer Qwen4 MoE cache into 2x20-layer groups (<=1.12 GiB/bank << 2 GiB) and expose Route 2 continuous-decode C hooks."""
+    out = _require_replace(
+        cache_text,
+        "auto it = std::find_if(groups.begin(), groups.end(), [&](const group & g) { return g.id == id && llama_moe_cache_same_layout(g.ref, experts); });",
+        "\n".join([
+            "size_t max_group_layers = SIZE_MAX;",
+            "            if (experts.size() == 3 && experts[0]->ne[2] == 256 && model.layers.size() >= 40) {",
+            "                const size_t exp_stride = experts[0]->nb[2] + experts[1]->nb[2] + experts[2]->nb[2];",
+            "                const size_t max_role_nb2 = std::max(experts[0]->nb[2], std::max(experts[1]->nb[2], experts[2]->nb[2]));",
+            f"                const size_t est_slots = std::min<size_t>(size / std::max<size_t>(exp_stride, 1u), size_t({max_active_slots}));",
+            "                if (est_slots * max_role_nb2 > (2000ull << 20)) {",
+            "                    max_group_layers = 20u;",
+            "                }",
+            "            }",
+            "            auto it = std::find_if(groups.begin(), groups.end(), [&](const group & g) {",
+            "                return g.id == id && g.layers.size() < max_group_layers && llama_moe_cache_same_layout(g.ref, experts);",
+            "            });",
+        ]),
+        "cache_multigroup_20_layer_partition",
+    )
+
+    old_slot_loop = "\n".join([
+        "        std::vector<size_t> n_tensors(devices.size(), 0);",
+        "        size_t n_tensors_host = 0;",
+        "        for (group & g : groups) {",
+        "            const device & d = devices[g.id];",
+        "            const int32_t n_expert  = g.ref[0]->ne[2];",
+        "            const size_t  budget    = (size_t) ((double) size*d.split/split_sum*g.host_bytes/d.host_bytes);",
+        "            const int32_t max_slots = g.layers.size()*n_expert;",
+        f"            while (g.n_slots < max_slots && g.n_slots < {max_active_slots} && alloc_size(g, g.n_slots + 1) <= budget) {{",
+        "                g.n_slots++;",
+        "            }",
+        "            if (g.n_slots < n_expert_used) {",
+        '                LLAMA_LOG_WARN("%s: MoE cache budget is too small for %zu layers, they are not cached\\n", __func__, g.layers.size());',
+        "                g.n_slots = 0;",
+        "                continue;",
+        "            }",
+        "            if(qwen_app_padded_cache_enabled()&&g.n_slots!=static_cast<int32_t>(qwen_app::selected_padded_cache_geometry().active_slots))",
+        '                throw std::runtime_error("Padded cache must retain exactly the selected active slots");',
+        "            g.slru.init(model.layers.size(), n_expert, g.n_slots, g.layers.size());",
+        "            speed_history.configure(model.layers.size(), g.layers.size(), std::size_t(n_expert));",
+        "            output_Q8_selected_slots = unsigned(g.n_slots);",
+        "            g_qwen_moe_actual_slots.store(std::uint32_t(g.n_slots), std::memory_order_relaxed);",
+        "            n_tensors[g.id] += g.ref.size()*(1 + g.layers.size());",
+        "            n_tensors_host  += g.layers.size();",
+        "        }",
+    ])
+    new_slot_loop = "\n".join([
+        "        std::vector<size_t> n_tensors(devices.size(), 0);",
+        "        size_t n_tensors_host = 0;",
+        "        std::uint32_t total_active_slots = 0;",
+        f"        const int32_t per_group_cap = int32_t(({max_active_slots} + int32_t(groups.size()) - 1) / std::max<int32_t>(1, int32_t(groups.size())));",
+        "        for (group & g : groups) {",
+        "            const device & d = devices[g.id];",
+        "            const int32_t n_expert  = g.ref[0]->ne[2];",
+        "            const size_t  budget    = (size_t) ((double) size*d.split/split_sum*g.host_bytes/d.host_bytes);",
+        "            const int32_t max_slots = g.layers.size()*n_expert;",
+        "            while (g.n_slots < max_slots && g.n_slots < per_group_cap && alloc_size(g, g.n_slots + 1) <= budget) {",
+        "                g.n_slots++;",
+        "            }",
+        "            if (g.n_slots < n_expert_used) {",
+        '                LLAMA_LOG_WARN("%s: MoE cache budget is too small for %zu layers, they are not cached\\n", __func__, g.layers.size());',
+        "                g.n_slots = 0;",
+        "                continue;",
+        "            }",
+        "            if(qwen_app_padded_cache_enabled()&&g.n_slots!=static_cast<int32_t>(qwen_app::selected_padded_cache_geometry().active_slots))",
+        '                throw std::runtime_error("Padded cache must retain exactly the selected active slots");',
+        "            g.slru.init(model.layers.size(), n_expert, g.n_slots, g.layers.size());",
+        "            total_active_slots += std::uint32_t(g.n_slots);",
+        "            n_tensors[g.id] += g.ref.size()*(1 + g.layers.size());",
+        "            n_tensors_host  += g.layers.size();",
+        "        }",
+        "        if (n_tensors_host > 0) {",
+        "            speed_history.configure(model.layers.size(), n_tensors_host, std::size_t(groups[0].ref[0]->ne[2]));",
+        "            output_Q8_selected_slots = unsigned(total_active_slots);",
+        "            g_qwen_moe_actual_slots.store(total_active_slots, std::memory_order_relaxed);",
+        "        }",
+    ])
+    out = _require_replace(out, old_slot_loop, new_slot_loop, "cache_multigroup_slot_pricing")
+
+    out = _require_replace(
+        out,
+        '        if(groups.size()==1&&groups[0].id>=0&&std::strncmp(ggml_backend_name(devices[groups[0].id].backend),"Vulkan",6)==0){\n'
+        "            std::vector<const ggml_tensor*> sources;for(const auto&layer:layers)sources.push_back(layer.slot_map);\n"
+        "            scheduler_slot_maps=std::make_unique<qwen_app::SchedulerSlotMaps>(devices[groups[0].id].backend,std::move(sources),groups[0].n_slots);\n"
+        "        }",
+        '        if(!groups.empty()&&groups.size()<=2&&groups[0].id>=0&&std::all_of(groups.begin(),groups.end(),[&](const group&gg){return gg.id==groups[0].id&&gg.n_slots>0;})&&std::strncmp(ggml_backend_name(devices[groups[0].id].backend),"Vulkan",6)==0){\n'
+        "            int32_t max_group_slots = 0;\n"
+        "            for (const auto & gg : groups) max_group_slots = std::max(max_group_slots, gg.n_slots);\n"
+        "            std::vector<const ggml_tensor*> sources;for(const auto&layer:layers)sources.push_back(layer.slot_map);\n"
+        "            scheduler_slot_maps=std::make_unique<qwen_app::SchedulerSlotMaps>(devices[groups[0].id].backend,std::move(sources),std::size_t(max_group_slots));\n"
+        "        }",
+        "cache_multigroup_scheduler_slot_maps",
+    )
+
+    min_slot = 3072 if max_active_slots == 3968 else 2048
+    max_slot = 3968 if max_active_slots == 3968 else 6144
+    out = _require_replace(
+        out,
+        f"        if(!out||!resident_original_geometry||groups.size()!=1||predicted_layer>=0||\n"
+        f"           groups[0].banks.size()!=3||(groups[0].n_slots<{min_slot}||groups[0].n_slots>{max_slot}))",
+        "        if(!out||!resident_original_geometry||(groups.size()!=1&&groups.size()!=2)||predicted_layer>=0||\n"
+        f"           !std::all_of(groups.begin(),groups.end(),[](const group&gg){{return gg.banks.size()==3&&gg.n_slots>=1024&&gg.n_slots<={max_slot};}}))",
+        "cache_multigroup_reset_guard",
+    )
+    out = _require_replace(
+        out,
+        "        for(auto &g:groups){result.occupied_before+=(keep_weight_cache?qwen_app::validate_retained_weight_cache(g.slru,unsigned(g.layers.size()),output_Q8_selected_slots):(g.ref[0]->type==GGML_TYPE_Q2_K||g.ref[0]->type==GGML_TYPE_Q4_0)?qwen_app::reset_resident_output_Q8_cache(g.slru,unsigned(g.layers.size()),output_Q8_selected_slots):qwen_app::reset_resident_cache_metadata(g.slru,unsigned(g.layers.size())));\n"
+        "            g.n_slots=int32_t(output_Q8_selected_slots);",
+        "        for(auto &g:groups){const unsigned g_slots=unsigned(g.n_slots);result.occupied_before+=(keep_weight_cache?qwen_app::validate_retained_weight_cache(g.slru,unsigned(g.layers.size()),g_slots):(g.ref[0]->type==GGML_TYPE_Q2_K||g.ref[0]->type==GGML_TYPE_Q4_0)?qwen_app::reset_resident_output_Q8_cache(g.slru,unsigned(g.layers.size()),g_slots):qwen_app::reset_resident_cache_metadata(g.slru,unsigned(g.layers.size())));\n"
+        "            g.n_slots=int32_t(g_slots);",
+        "cache_multigroup_reset_per_group_slots",
+    )
+
+    out = _require_replace(
+        out,
+        "                    if (slot < 0 || slot >= int(output_Q8_selected_slots) || ex >= 256u) continue;",
+        "                    if (slot < 0 || slot >= int(g.n_slots) || ex >= 256u) continue;",
+        "cache_multigroup_qwen4_direct_bundle_slot_bound",
+    )
+
+    # Replace single-group occupied / save / prewarm methods with multi-group + continuous-decode impl methods.
+    old_occ_start = "    unsigned count_occupied_slots() const noexcept {"
+    old_occ_end = "    ggml_backend_t backend(int32_t il) const {"
+    idx_s = out.find(old_occ_start)
+    idx_e = out.find(old_occ_end)
+    if idx_s < 0 or idx_e < 0 or idx_e <= idx_s:
+        raise ValueError("Failed to locate count_occupied_slots..backend span in cache_text")
+
+    multigroup_methods = r'''    unsigned count_occupied_slots() const noexcept {
+        unsigned occ = 0;
+        for (const auto & g : groups) {
+            for (int32_t k : g.slru.key_of) {
+                if (k >= 0) ++occ;
+            }
+        }
+        return occ;
+    }
+
+    int32_t slot_map_layer_index(const ggml_tensor * src) const noexcept {
+        if (!src) return -1;
+        const auto it = layer_of.find(src);
+        return it != layer_of.end() ? it->second : -1;
+    }
+
+    bool check_all_hit_readonly(int32_t il, const int32_t * ids_ptr, size_t n_ids) const noexcept {
+        if (!ids_ptr || n_ids == 0u || il < 0 || il >= int32_t(layers.size())) return false;
+        const int32_t ig = layers[size_t(il)].ig;
+        if (ig < 0 || ig >= int32_t(groups.size())) return false;
+        const auto & g = groups[size_t(ig)];
+        if (size_t(il) >= g.slru.slot_map.size()) return false;
+        const int32_t * slots = g.slru.slot_map[size_t(il)];
+        if (!slots) return false;
+        const int32_t n_exp = g.slru.n_expert;
+        for (size_t i = 0; i < n_ids; ++i) {
+            const int32_t e = ids_ptr[i];
+            if (e < 0 || e >= n_exp || slots[e] < 0) return false;
+        }
+        return true;
+    }
+
+    bool commit_all_hit_layer(
+        ggml_backend_t backend_arg,
+        int32_t il,
+        const ggml_tensor * src,
+        ggml_tensor * dst,
+        const int32_t * ids_ptr,
+        size_t n_ids) noexcept
+    {
+        try {
+            if (!check_all_hit_readonly(il, ids_ptr, n_ids)) return false;
+            group & g = groups[size_t(layers[size_t(il)].ig)];
+            size_t n_hit = 0;
+            bool planned = false;
+            {
+                qwen_app::ProfileScope timer(cold_plan_ns);
+                ++cold_plan_calls;
+                planned = g.slru.plan(il, ids_ptr, n_ids, fills, n_hit);
+            }
+            if (!planned || !fills.empty()) return false;
+            stats & st = n_ids <= size_t(8 * n_expert_used) ? stats_small : stats_large;
+            st.hits += n_hit;
+            if (g.slru.adaptive) {
+                app_hits.fetch_add(n_hit, std::memory_order_relaxed);
+            }
+            if (scheduler_slot_maps && scheduler_slot_maps->try_skip_unchanged(backend_arg, unsigned(il), src, dst)) {
+                return true;
+            }
+            if (scheduler_slot_maps && scheduler_slot_maps->publish(backend_arg, unsigned(il), src, dst)) {
+                return true;
+            }
+            ggml_backend_tensor_set_async(backend_arg, dst, src->data, 0, ggml_nbytes(src));
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
+
+    bool refill_and_publish_layer_from_ids(
+        ggml_backend_t backend_arg,
+        int32_t il,
+        const ggml_tensor * src,
+        ggml_tensor * dst,
+        const int32_t * ids_ptr,
+        size_t n_ids) noexcept
+    {
+        try {
+            if (!ids_ptr || n_ids == 0u || il < 0 || il >= int32_t(layers.size())) return false;
+            const layer & l = layers[size_t(il)];
+            if (l.ig < 0 || l.ig >= int32_t(groups.size())) return false;
+            group & g = groups[size_t(l.ig)];
+            if (backend_arg != devices[size_t(g.id)].backend) return false;
+            for (size_t i = 0; i < n_ids; ++i) {
+                if (ids_ptr[i] < 0 || ids_ptr[i] >= g.slru.n_expert) return false;
+            }
+            size_t n_hit = 0;
+            bool planned = false;
+            {
+                qwen_app::ProfileScope timer(cold_plan_ns);
+                ++cold_plan_calls;
+                planned = g.slru.plan(il, ids_ptr, n_ids, fills, n_hit);
+            }
+            if (!planned) return false;
+
+            size_t bytes = 0;
+            if (!fills.empty()) {
+                std::array<bool, 512> delivered{};
+                const bool qwen4_direct_bundle =
+                    (g.banks.size() == 3 && l.experts.size() == 3 &&
+                     unsigned(il) < 40u && l.experts[0]->ne[2] == 256 &&
+                     g_direct_bundle_part_fd_plus1[unsigned(il)].load(std::memory_order_relaxed) > 0);
+                if (qwen4_direct_bundle && fills.size() <= delivered.size()) {
+                    std::array<ggml_tensor *, 3> role_banks{};
+                    std::array<std::size_t, 3> role_bytes{};
+                    std::array<std::size_t, 3> role_residues{};
+                    std::array<bool, 3> role_seen{};
+                    bool layout_ok = true;
+                    for (unsigned ip = 0; ip < 3; ++ip) {
+                        const auto * w = l.experts[ip];
+                        unsigned role = 3;
+                        if (std::strstr(w->name, "ffn_gate_exps.weight")) role = 0;
+                        else if (std::strstr(w->name, "ffn_up_exps.weight")) role = 1;
+                        else if (std::strstr(w->name, "ffn_down_exps.weight")) role = 2;
+                        if (role > 2 || role_seen[role] || g.banks[ip]->nb[2] != w->nb[2]) {
+                            layout_ok = false;
+                            break;
+                        }
+                        role_seen[role] = true;
+                        role_banks[role] = g.banks[ip];
+                        role_bytes[role] = w->nb[2];
+                        role_residues[role] = bindings.at(w).cached->view_offs;
+                    }
+                    if (layout_ok) {
+                        const std::size_t bundle_stride = role_bytes[0] + role_bytes[1] + role_bytes[2];
+                        std::array<std::uint8_t *, 3> bank_bases{};
+                        std::array<std::size_t, 3> bank_avails{};
+                        bool banks_direct_ok = true;
+                        for (unsigned r = 0; r < 3; ++r) {
+                            bank_bases[r] = resolve_vk_direct_bank_base(role_banks[r], &bank_avails[r]);
+                            if (!bank_bases[r]) banks_direct_ok = false;
+                        }
+                        auto * shared_win = qwen_get_or_alloc_direct_bundle_window();
+                        if (banks_direct_ok && shared_win != nullptr) {
+                            std::array<DirectBundleJob, 512> q4_jobs{};
+                            std::array<std::size_t, 512> q4_fill_idx{};
+                            unsigned q4_count = 0;
+                            for (std::size_t fi = 0; fi < fills.size(); ++fi) {
+                                const int slot = fills[fi].slot;
+                                const unsigned ex = unsigned(fills[fi].expert);
+                                if (slot < 0 || slot >= int(g.n_slots) || ex >= 256u) continue;
+                                int pfd = -1;
+                                std::uint64_t foff = 0;
+                                const std::size_t off0 = std::size_t(slot) * role_bytes[0] + role_residues[0];
+                                const std::size_t off1 = std::size_t(slot) * role_bytes[1] + role_residues[1];
+                                const std::size_t off2 = std::size_t(slot) * role_bytes[2] + role_residues[2];
+                                if (qwen_resolve_qwen4_bundle_fd_and_offset(unsigned(il), ex, bundle_stride, &pfd, &foff) &&
+                                    off0 + role_bytes[0] <= bank_avails[0] &&
+                                    off1 + role_bytes[1] <= bank_avails[1] &&
+                                    off2 + role_bytes[2] <= bank_avails[2]) {
+                                    q4_jobs[q4_count] = {
+                                        pfd, slot, foff,
+                                        bank_bases[0] + off0, bank_bases[1] + off1, bank_bases[2] + off2,
+                                        role_bytes[0], role_bytes[1], role_bytes[2], bundle_stride,
+                                    };
+                                    q4_fill_idx[q4_count] = fi;
+                                    ++q4_count;
+                                }
+                            }
+                            if (q4_count > 0) {
+                                std::array<unsigned, 512> order{};
+                                for (unsigned j = 0; j < q4_count; ++j) order[j] = j;
+                                std::sort(order.begin(), order.begin() + q4_count, [&](unsigned a, unsigned b) {
+                                    return q4_jobs[a].file_offset < q4_jobs[b].file_offset;
+                                });
+                                std::array<DirectBundleJob, 512> sorted_jobs{};
+                                for (unsigned j = 0; j < q4_count; ++j) sorted_jobs[j] = q4_jobs[order[j]];
+                                if (g_direct_bundle_pool.execute_batch(sorted_jobs.data(), q4_count, shared_win)) {
+                                    for (unsigned j = 0; j < q4_count; ++j) {
+                                        delivered[q4_fill_idx[order[j]]] = true;
+                                        bytes += bundle_stride;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                    const ggml_tensor * w = l.experts[ip];
+                    ggml_tensor * bank = g.banks[ip];
+                    const size_t expert_size = w->nb[2];
+                    for (size_t i = 0; i < fills.size();) {
+                        if (delivered[i]) { ++i; continue; }
+                        size_t n = 1;
+                        while (i + n < fills.size() && !delivered[i + n] &&
+                               fills[i + n].expert == fills[i].expert + int32_t(n) &&
+                               fills[i + n].slot == fills[i].slot + int32_t(n)) {
+                            ++n;
+                        }
+                        ggml_backend_tensor_set_async(
+                            backend_arg, bank,
+                            static_cast<const uint8_t *>(w->data) + fills[i].expert * expert_size,
+                            fills[i].slot * expert_size, n * expert_size);
+                        bytes += n * expert_size;
+                        i += n;
+                    }
+                }
+            }
+
+            stats & st = n_ids <= size_t(8 * n_expert_used) ? stats_small : stats_large;
+            st.hits += n_hit;
+            st.misses += fills.size();
+            st.bytes += bytes;
+            if (g.slru.adaptive) {
+                app_hits.fetch_add(n_hit, std::memory_order_relaxed);
+                app_misses.fetch_add(fills.size(), std::memory_order_relaxed);
+                app_upload.fetch_add(bytes, std::memory_order_relaxed);
+            }
+            if (fills.empty() && scheduler_slot_maps &&
+                scheduler_slot_maps->try_skip_unchanged(backend_arg, unsigned(il), src, dst)) {
+                return true;
+            }
+            if (scheduler_slot_maps && scheduler_slot_maps->publish(backend_arg, unsigned(il), src, dst)) {
+                return true;
+            }
+            ggml_backend_tensor_set_async(backend_arg, dst, src->data, 0, ggml_nbytes(src));
+            ggml_backend_synchronize(backend_arg);
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
+
+    bool save_residency_to_file(const char * path) noexcept {
+        try {
+            if (!path || !*path || (groups.size() != 1 && groups.size() != 2)) return false;
+            unsigned total_layers = 0;
+            unsigned total_slots = 0;
+            const unsigned n_exp = static_cast<unsigned>(groups[0].slru.n_expert);
+            for (const auto & g : groups) {
+                if (g.n_slots <= 0 || unsigned(g.slru.n_expert) != n_exp ||
+                    g.slru.key_of.size() != std::size_t(g.n_slots) ||
+                    g.slru.is_protected.size() != std::size_t(g.n_slots)) {
+                    return false;
+                }
+                total_layers += static_cast<unsigned>(g.layers.size());
+                total_slots += static_cast<unsigned>(g.n_slots);
+            }
+            if (!((total_layers == 40u && n_exp == 256u) || (total_layers == 48u && n_exp == 512u))) {
+                return false;
+            }
+            const bool is_qwen4 = (total_layers == 40u && n_exp == 256u);
+            std::vector<std::int32_t> entries;
+            entries.reserve(total_slots);
+            for (const auto & g : groups) {
+                for (int seg = 0; seg < 2; ++seg) {
+                    for (int32_t s = g.slru.head[seg]; s >= 0; s = g.slru.next[std::size_t(s)]) {
+                        const int32_t k = g.slru.key_of[std::size_t(s)];
+                        if (k < 0 || std::uint32_t(k) >= total_layers * n_exp) continue;
+                        const unsigned il = unsigned(k) / n_exp;
+                        const unsigned ex = unsigned(k) % n_exp;
+                        if (is_qwen4) {
+                            if (g_direct_bundle_part_fd_plus1[il].load(std::memory_order_relaxed) <= 0) continue;
+                        } else {
+                            if (qwen_app_Q2_bundle_index(il, ex) < 0) continue;
+                        }
+                        const std::uint32_t packed = static_cast<std::uint32_t>(k) |
+                            (g.slru.is_protected[std::size_t(s)] ? qwen_app::kMoeResidencyProtectedBit : 0u);
+                        entries.push_back(static_cast<std::int32_t>(packed));
+                    }
+                }
+            }
+            const bool ok = qwen_app::qwen_moe_residency_write_entries_with(
+                path,
+                entries.data(),
+                entries.size(),
+                total_layers,
+                n_exp,
+                is_qwen4 ? 64u : 256u,
+                [](const char * p, bool wr) noexcept -> int {
+                    return wr ? __real_open(p, O_WRONLY | O_CREAT | O_TRUNC, 0644) : __real_open(p, O_RDONLY, 0);
+                },
+                [](int fd) noexcept { (void)__real_close(fd); });
+            if (ok) {
+                g_qwen_moe_residency_saves.fetch_add(1, std::memory_order_relaxed);
+            }
+            return ok;
+        } catch (...) {
+            return false;
+        }
+    }
+
+    std::uint32_t prewarm_residency_from_file(const char * path) noexcept {
+        try {
+            if (!path || !*path || (groups.size() != 1 && groups.size() != 2)) return 0u;
+            unsigned total_layers = 0;
+            const unsigned n_exp = static_cast<unsigned>(groups[0].slru.n_expert);
+            for (const auto & g : groups) {
+                if (g.n_slots <= 0 || g.banks.size() != 3 || unsigned(g.slru.n_expert) != n_exp) return 0u;
+                for (int32_t k : g.slru.key_of) {
+                    if (k >= 0) return 0u;
+                }
+                total_layers += static_cast<unsigned>(g.layers.size());
+            }
+            const bool is_qwen4 = (total_layers == 40u && n_exp == 256u);
+            const bool is_legacy = (total_layers == 48u && n_exp == 512u);
+            if ((!is_qwen4 && !is_legacy) || layers.size() < total_layers) return 0u;
+
+            std::vector<std::int32_t> raw_entries;
+            if (!qwen_app::qwen_moe_residency_read_entries_with(
+                    path,
+                    total_layers,
+                    n_exp,
+                    raw_entries,
+                    [](const char * p, bool wr) noexcept -> int {
+                        return wr ? __real_open(p, O_WRONLY | O_CREAT | O_TRUNC, 0644) : __real_open(p, O_RDONLY, 0);
+                    },
+                    [](int fd) noexcept { (void)__real_close(fd); })) {
+                return 0u;
+            }
+
+            const auto t0 = std::chrono::steady_clock::now();
+            auto * shared_win = qwen_get_or_alloc_direct_bundle_window();
+            if (!shared_win) return 0u;
+
+            struct CandidateWarm {
+                int key;
+                bool prot;
+                int bidx;
+                int pfd;
+                std::uint64_t file_off;
+            };
+            std::vector<bool> seen_key(std::size_t(total_layers) * n_exp, false);
+            std::vector<std::vector<CandidateWarm>> cands_by_group(groups.size());
+            for (std::size_t ig = 0; ig < groups.size(); ++ig) {
+                cands_by_group[ig].reserve(std::size_t(groups[ig].n_slots));
+            }
+
+            std::uint32_t total_confirmed = 0;
+            std::uint32_t total_primary = 0;
+            std::size_t total_preadv_jobs = 0;
+
+            for (std::size_t ig = 0; ig < groups.size(); ++ig) {
+                auto & g = groups[ig];
+                if (g.layers.empty()) continue;
+                const auto & l_ref = layers[std::size_t(g.layers[0])];
+                if (l_ref.experts.size() != 3) return 0u;
+
+                std::array<ggml_tensor *, 3> role_banks{};
+                std::array<std::size_t, 3> role_bytes{};
+                std::array<std::size_t, 3> residues{};
+                std::array<bool, 3> role_seen{};
+                for (unsigned ip = 0; ip < 3; ++ip) {
+                    const auto * w = l_ref.experts[ip];
+                    unsigned role = 3;
+                    if (std::strstr(w->name, "ffn_gate_exps.weight")) role = 0;
+                    else if (std::strstr(w->name, "ffn_up_exps.weight")) role = 1;
+                    else if (std::strstr(w->name, "ffn_down_exps.weight")) role = 2;
+                    if (role > 2 || role_seen[role]) return 0u;
+                    role_seen[role] = true;
+                    role_banks[role] = g.banks[ip];
+                    role_bytes[role] = g.banks[ip]->nb[2];
+                    residues[role] = bindings.at(w).cached->view_offs;
+                }
+                const std::size_t bundle_stride =
+                    is_qwen4 ? (role_bytes[0] + role_bytes[1] + role_bytes[2]) : 1540096u;
+
+                std::array<std::uint8_t *, 3> bank_bases{};
+                std::array<std::size_t, 3> bank_avails{};
+                for (unsigned r = 0; r < 3; ++r) {
+                    bank_bases[r] = resolve_vk_direct_bank_base(role_banks[r], &bank_avails[r]);
+                    if (!bank_bases[r]) return 0u;
+                }
+
+                auto & cands = cands_by_group[ig];
+                for (std::int32_t packed_i : raw_entries) {
+                    if (cands.size() >= std::size_t(g.n_slots)) break;
+                    const std::uint32_t u = static_cast<std::uint32_t>(packed_i);
+                    const bool prot = (u & qwen_app::kMoeResidencyProtectedBit) != 0u;
+                    const int key = static_cast<int>(u & qwen_app::kMoeResidencyKeyMask);
+                    if (key < 0 || std::uint32_t(key) >= total_layers * n_exp || seen_key[std::size_t(key)]) continue;
+                    const unsigned il = unsigned(key) / n_exp;
+                    const unsigned ex = unsigned(key) % n_exp;
+                    if (il >= layers.size() || layers[il].ig != int32_t(ig) || !g.slru.slot_map[std::size_t(il)]) continue;
+                    int bidx = 0;
+                    int pfd = -1;
+                    std::uint64_t foff = 0;
+                    if (is_qwen4) {
+                        if (!qwen_resolve_qwen4_bundle_fd_and_offset(il, ex, bundle_stride, &pfd, &foff)) {
+                            continue;
+                        }
+                        bidx = static_cast<int>(il * n_exp + ex);
+                    } else {
+                        bidx = qwen_app_Q2_bundle_index(il, ex);
+                        if (bidx < 0) continue;
+                        if (!qwen_resolve_bundle_fd_and_offset(bidx, &pfd, &foff) && bidx >= 4096) {
+                            continue;
+                        }
+                    }
+                    seen_key[std::size_t(key)] = true;
+                    cands.push_back({ key, prot, bidx, pfd, foff });
+                }
+                if (cands.empty()) continue;
+
+                struct SlotAssign {
+                    int slot;
+                    CandidateWarm c;
+                };
+                std::vector<SlotAssign> assigned;
+                assigned.reserve(cands.size());
+                for (std::size_t i = 0; i < cands.size(); ++i) {
+                    const int slot = static_cast<int>(i);
+                    const std::size_t off0 = std::size_t(slot) * role_bytes[0] + residues[0];
+                    const std::size_t off1 = std::size_t(slot) * role_bytes[1] + residues[1];
+                    const std::size_t off2 = std::size_t(slot) * role_bytes[2] + residues[2];
+                    if (off0 + role_bytes[0] > bank_avails[0] ||
+                        off1 + role_bytes[1] > bank_avails[1] ||
+                        off2 + role_bytes[2] > bank_avails[2]) {
+                        break;
+                    }
+                    assigned.push_back({ slot, cands[i] });
+                }
+                if (assigned.empty()) continue;
+
+                std::vector<DirectBundleJob> jobs;
+                jobs.reserve(assigned.size());
+                for (const auto & a : assigned) {
+                    if (a.c.pfd >= 0) {
+                        jobs.push_back({
+                            a.c.pfd, a.slot, a.c.file_off,
+                            bank_bases[0] + std::size_t(a.slot) * role_bytes[0] + residues[0],
+                            bank_bases[1] + std::size_t(a.slot) * role_bytes[1] + residues[1],
+                            bank_bases[2] + std::size_t(a.slot) * role_bytes[2] + residues[2],
+                            role_bytes[0], role_bytes[1], role_bytes[2], bundle_stride,
+                        });
+                    }
+                }
+                std::sort(jobs.begin(), jobs.end(), [](const DirectBundleJob & a, const DirectBundleJob & b) {
+                    if (a.fd != b.fd) return a.fd < b.fd;
+                    return a.file_offset < b.file_offset;
+                });
+                for (std::size_t cur = 0; cur < jobs.size(); cur += 512u) {
+                    const unsigned batch_n = static_cast<unsigned>(std::min<std::size_t>(512u, jobs.size() - cur));
+                    if (!g_direct_bundle_pool.execute_batch(jobs.data() + cur, batch_n, shared_win)) {
+                        return 0u;
+                    }
+                }
+                total_preadv_jobs += jobs.size();
+
+                std::vector<SlotAssign> confirmed;
+                confirmed.reserve(assigned.size());
+                for (const auto & a : assigned) {
+                    if (a.c.pfd >= 0) confirmed.push_back(a);
+                }
+                if (confirmed.empty()) continue;
+
+                std::sort(confirmed.begin(), confirmed.end(), [](const SlotAssign & x, const SlotAssign & y) {
+                    return x.slot < y.slot;
+                });
+                std::array<std::vector<std::int32_t>, 48> all_by_layer{};
+                std::array<std::vector<std::int32_t>, 48> prot_by_layer{};
+                for (const auto & a : confirmed) {
+                    const unsigned il = unsigned(a.c.key) / n_exp;
+                    const int ex = static_cast<int>(unsigned(a.c.key) % n_exp);
+                    all_by_layer[std::size_t(il)].push_back(ex);
+                    if (a.c.prot) prot_by_layer[std::size_t(il)].push_back(ex);
+                }
+                if (g.slru.adaptive) {
+                    for (unsigned il = 0; il < total_layers; ++il) {
+                        if (!all_by_layer[std::size_t(il)].empty()) {
+                            g.slru.policy.observe(int(il), all_by_layer[std::size_t(il)]);
+                        }
+                    }
+                }
+                for (const auto & a : confirmed) {
+                    const int s = a.slot;
+                    const int key = a.c.key;
+                    const unsigned il = unsigned(key) / n_exp;
+                    const unsigned ex = unsigned(key) % n_exp;
+                    qwen_app_route_resident(il, ex, true);
+                    if (g.slru.adaptive) {
+                        g.slru.policy.replaced(s, -1, key);
+                    }
+                    g.slru.key_of[std::size_t(s)] = key;
+                    g.slru.slot_map[std::size_t(il)][ex] = s;
+                    g.slru.move(s, false);
+                }
+                if (g.slru.adaptive) {
+                    for (unsigned il = 0; il < total_layers; ++il) {
+                        if (!prot_by_layer[std::size_t(il)].empty()) {
+                            g.slru.policy.observe(int(il), prot_by_layer[std::size_t(il)]);
+                        }
+                    }
+                }
+                for (const auto & a : confirmed) {
+                    if (a.c.prot) {
+                        g.slru.touch(a.slot);
+                    }
+                }
+                total_confirmed += static_cast<std::uint32_t>(confirmed.size());
+            }
+
+            _mm_sfence();
+            if (total_confirmed == 0u) return 0u;
+            if (scheduler_slot_maps) {
+                scheduler_slot_maps->prime_from_sources();
+            }
+            const auto dt_us = static_cast<std::uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
+            g_qwen_moe_prewarmed_slots.store(total_confirmed, std::memory_order_relaxed);
+            g_qwen_moe_prewarmed_primary.store(total_primary, std::memory_order_relaxed);
+            g_qwen_moe_prewarmed_part_preadv.store(static_cast<std::uint32_t>(total_preadv_jobs), std::memory_order_relaxed);
+            g_qwen_moe_prewarm_us.store(dt_us, std::memory_order_relaxed);
+            return total_confirmed;
+        } catch (...) {
+            return 0u;
+        }
+    }
+
+'''
+    out = out[:idx_s] + multigroup_methods + out[idx_e:]
+
+    out = _require_replace(
+        out,
+        "            g_qwen_moe_prewarm_fn=[](void *v, const char *p) noexcept -> std::uint32_t { return static_cast<impl *>(v)->prewarm_residency_from_file(p); };",
+        "\n".join([
+            "            g_qwen_moe_prewarm_fn=[](void *v, const char *p) noexcept -> std::uint32_t { return static_cast<impl *>(v)->prewarm_residency_from_file(p); };",
+            "            g_qwen_moe_slot_layer_fn=[](void *v, const ggml_tensor *s) noexcept -> int32_t { return static_cast<impl *>(v)->slot_map_layer_index(s); };",
+            "            g_qwen_moe_check_hit_fn=[](void *v, int32_t il, const int32_t *ids_p, size_t n) noexcept -> bool { return static_cast<impl *>(v)->check_all_hit_readonly(il, ids_p, n); };",
+            "            g_qwen_moe_commit_hit_fn=[](void *v, ggml_backend_t b, int32_t il, const ggml_tensor *s, ggml_tensor *d, const int32_t *ids_p, size_t n) noexcept -> bool { return static_cast<impl *>(v)->commit_all_hit_layer(b, il, s, d, ids_p, n); };",
+            "            g_qwen_moe_refill_pub_fn=[](void *v, ggml_backend_t b, int32_t il, const ggml_tensor *s, ggml_tensor *d, const int32_t *ids_p, size_t n) noexcept -> bool { return static_cast<impl *>(v)->refill_and_publish_layer_from_ids(b, il, s, d, ids_p, n); };",
+        ]),
+        "cache_bind_continuous_decode_callbacks",
+    )
+    out = _require_replace(
+        out,
+        "static std::uint32_t (*g_qwen_moe_prewarm_fn)(void *, const char *) noexcept = nullptr;",
+        "\n".join([
+            "static std::uint32_t (*g_qwen_moe_prewarm_fn)(void *, const char *) noexcept = nullptr;",
+            "static int32_t (*g_qwen_moe_slot_layer_fn)(void *, const ggml_tensor *) noexcept = nullptr;",
+            "static bool (*g_qwen_moe_check_hit_fn)(void *, int32_t, const int32_t *, size_t) noexcept = nullptr;",
+            "static bool (*g_qwen_moe_commit_hit_fn)(void *, ggml_backend_t, int32_t, const ggml_tensor *, ggml_tensor *, const int32_t *, size_t) noexcept = nullptr;",
+            "static bool (*g_qwen_moe_refill_pub_fn)(void *, ggml_backend_t, int32_t, const ggml_tensor *, ggml_tensor *, const int32_t *, size_t) noexcept = nullptr;",
+        ]),
+        "cache_declare_continuous_decode_fn_ptrs",
+    )
+
+    cont_c_exports = r'''extern "C" __attribute__((visibility("default"))) int32_t qwen_app_moe_slot_map_layer(const ggml_tensor * src) noexcept;
+extern "C" __attribute__((visibility("default"))) bool qwen_app_moe_check_all_hit_readonly(
+    int32_t il, const int32_t * ids_ptr, size_t n_ids) noexcept;
+extern "C" __attribute__((visibility("default"))) bool qwen_app_moe_commit_all_hit_layer(
+    ggml_backend_t backend_arg, int32_t il, const ggml_tensor * src, ggml_tensor * dst,
+    const int32_t * ids_ptr, size_t n_ids) noexcept;
+extern "C" __attribute__((visibility("default"))) bool qwen_app_moe_refill_and_publish_layer(
+    ggml_backend_t backend_arg, int32_t il, const ggml_tensor * src, ggml_tensor * dst,
+    const int32_t * ids_ptr, size_t n_ids) noexcept;
+extern "C" __attribute__((visibility("default"))) uint64_t qwen_app_moe_total_misses() noexcept;
+
+extern "C" __attribute__((visibility("default"))) uint64_t qwen_app_moe_total_misses() noexcept {
+    return app_misses.load(std::memory_order_relaxed);
+}
+
+extern "C" __attribute__((visibility("default"))) int32_t qwen_app_moe_slot_map_layer(const ggml_tensor * src) noexcept {
+    return (resident_reuse_owner && g_qwen_moe_slot_layer_fn)
+        ? g_qwen_moe_slot_layer_fn(resident_reuse_owner, src)
+        : -1;
+}
+
+extern "C" __attribute__((visibility("default"))) bool qwen_app_moe_check_all_hit_readonly(
+    int32_t il, const int32_t * ids_ptr, size_t n_ids) noexcept
+{
+    return (resident_reuse_owner && g_qwen_moe_check_hit_fn)
+        ? g_qwen_moe_check_hit_fn(resident_reuse_owner, il, ids_ptr, n_ids)
+        : false;
+}
+
+extern "C" __attribute__((visibility("default"))) bool qwen_app_moe_commit_all_hit_layer(
+    ggml_backend_t backend_arg, int32_t il, const ggml_tensor * src, ggml_tensor * dst,
+    const int32_t * ids_ptr, size_t n_ids) noexcept
+{
+    return (resident_reuse_owner && g_qwen_moe_commit_hit_fn)
+        ? g_qwen_moe_commit_hit_fn(resident_reuse_owner, backend_arg, il, src, dst, ids_ptr, n_ids)
+        : false;
+}
+
+extern "C" __attribute__((visibility("default"))) bool qwen_app_moe_refill_and_publish_layer(
+    ggml_backend_t backend_arg, int32_t il, const ggml_tensor * src, ggml_tensor * dst,
+    const int32_t * ids_ptr, size_t n_ids) noexcept
+{
+    return (resident_reuse_owner && g_qwen_moe_refill_pub_fn)
+        ? g_qwen_moe_refill_pub_fn(resident_reuse_owner, backend_arg, il, src, dst, ids_ptr, n_ids)
+        : false;
+}
+'''
+    out = _require_replace(
+        out,
+        "llama_moe_cache::llama_moe_cache(",
+        cont_c_exports + "\nllama_moe_cache::llama_moe_cache(",
+        "cache_inject_continuous_decode_c_exports",
+    )
+    return out
+
+
 def apply_unified_patch(base_text: str, patch_text: str) -> str:
     """Apply a single-file unified diff deterministically, failing closed on any context mismatch."""
     src_lines = base_text.replace("\r\n", "\n").splitlines(keepends=True)
@@ -2332,16 +3115,45 @@ def transform_vk_buffers_uma_stream_read(vk_buffers_text: str) -> str:
         '#include "uma_stream_read.h"',
         "",
         "static std::atomic<ggml_backend_vk_context *> g_qwen_registered_vk_ctx{nullptr};",
+        "static std::atomic<ggml_backend_vk_context *> g_qwen_aux_vk_ctxs[4]{};",
         "static std::atomic<uint64_t> g_qwen_uma_read_fast_calls{0};",
         "static std::atomic<uint64_t> g_qwen_uma_read_fast_bytes{0};",
         "static std::atomic<uint64_t> g_qwen_uma_read_fallback_calls{0};",
         "static std::atomic<uint64_t> g_qwen_flops_cap_resets{0};",
         "",
+        "static inline void qwen_note_vk_ctx(ggml_backend_vk_context * c) noexcept {",
+        "    if (!c) return;",
+        "    for (auto & slot : g_qwen_aux_vk_ctxs) {",
+        "        ggml_backend_vk_context * cur = slot.load(std::memory_order_acquire);",
+        "        if (cur == c) return;",
+        "        if (cur == nullptr) {",
+        "            ggml_backend_vk_context * exp = nullptr;",
+        "            if (slot.compare_exchange_strong(exp, c, std::memory_order_acq_rel)) return;",
+        "            if (exp == c) return;",
+        "        }",
+        "    }",
+        "}",
+        "",
+        "static inline bool qwen_single_vk_ctx_idle(ggml_backend_vk_context * c) noexcept {",
+        "    if (!c || !c->device) return true;",
+        "    const bool transfer_idle = !c->device->async_use_transfer_queue ||",
+        "                               (c->transfer_semaphore_last_submitted == c->transfer_semaphore.value);",
+        "    return c->compute_ctx.expired() &&",
+        "           c->transfer_ctx.expired() &&",
+        "           !c->submit_pending &&",
+        "           !c->almost_ready_fence_pending &&",
+        "           transfer_idle &&",
+        "           c->compute_cmd_pool.buffers_in_use() == 0 &&",
+        "           c->transfer_cmd_pool.buffers_in_use() == 0;",
+        "}",
+        "",
         'extern "C" __attribute__((visibility("default"))) void qwen_register_vk_backend_for_uma_read(ggml_backend_t backend) noexcept {',
         "    if (!backend) return;",
         "    const char * nm = ggml_backend_name(backend);",
         '    if (nm && strncmp(nm, "Vulkan", 6) == 0) {',
-        "        g_qwen_registered_vk_ctx.store(static_cast<ggml_backend_vk_context *>(backend->context), std::memory_order_release);",
+        "        auto * c = static_cast<ggml_backend_vk_context *>(backend->context);",
+        "        g_qwen_registered_vk_ctx.store(c, std::memory_order_release);",
+        "        qwen_note_vk_ctx(c);",
         "    }",
         "}",
         "",
@@ -2350,6 +3162,13 @@ def transform_vk_buffers_uma_stream_read(vk_buffers_text: str) -> str:
         "    if (vk_ctx != nullptr && vk_ctx->device) {",
         "        if (vk_ctx->last_total_flops != 0) {",
         "            vk_ctx->last_total_flops = 0;",
+        "            g_qwen_flops_cap_resets.fetch_add(1, std::memory_order_relaxed);",
+        "        }",
+        "    }",
+        "    for (auto & slot : g_qwen_aux_vk_ctxs) {",
+        "        ggml_backend_vk_context * aux = slot.load(std::memory_order_acquire);",
+        "        if (aux && aux != vk_ctx && aux->device && aux->last_total_flops != 0) {",
+        "            aux->last_total_flops = 0;",
         "            g_qwen_flops_cap_resets.fetch_add(1, std::memory_order_relaxed);",
         "        }",
         "    }",
@@ -2415,15 +3234,15 @@ def transform_vk_buffers_uma_stream_read(vk_buffers_text: str) -> str:
         "            (height - 1u) <= (src->size - offset) / std::max<size_t>(spitch, 1u) &&",
         "            offset + (height - 1u) * spitch + width <= src->size)",
         "        {",
-        "            const bool transfer_idle = !src->device->async_use_transfer_queue ||",
-        "                                       (vk_ctx->transfer_semaphore_last_submitted == vk_ctx->transfer_semaphore.value);",
-        "            const bool gpu_idle = vk_ctx->compute_ctx.expired() &&",
-        "                                  vk_ctx->transfer_ctx.expired() &&",
-        "                                  !vk_ctx->submit_pending &&",
-        "                                  !vk_ctx->almost_ready_fence_pending &&",
-        "                                  transfer_idle &&",
-        "                                  vk_ctx->compute_cmd_pool.buffers_in_use() == 0 &&",
-        "                                  vk_ctx->transfer_cmd_pool.buffers_in_use() == 0 &&",
+        "            bool all_ctxs_idle = qwen_single_vk_ctx_idle(vk_ctx);",
+        "            for (auto & slot : g_qwen_aux_vk_ctxs) {",
+        "                ggml_backend_vk_context * aux = slot.load(std::memory_order_acquire);",
+        "                if (aux && aux != vk_ctx && aux->device == src->device && !qwen_single_vk_ctx_idle(aux)) {",
+        "                    all_ctxs_idle = false;",
+        "                    break;",
+        "                }",
+        "            }",
+        "            const bool gpu_idle = all_ctxs_idle &&",
         "                                  src->device->compute_queue->cmd_pool.buffers_in_use() == 0 &&",
         "                                  src->device->transfer_queue->cmd_pool.buffers_in_use() == 0;",
         "            if (gpu_idle) {",
@@ -2492,6 +3311,16 @@ def transform_vk_buffers_uma_stream_read(vk_buffers_text: str) -> str:
         "};",
         "} // namespace",
         "",
+        'extern "C" void qwen_vk_init_continuous_decode_buffers(bool enable_mtp_slice) noexcept;',
+        "static ggml_backend_vk_context * qwen_sched_find_vk_ctx(ggml_backend_sched_t sched, ggml_backend_t * out_backend) noexcept;",
+        "static bool qwen_sched_uses_backend(ggml_backend_sched_t sched, ggml_backend_t target) noexcept;",
+        "static bool qwen_try_run_continuous_decode_sched(",
+        "    ggml_backend_sched_t sched,",
+        "    struct ggml_cgraph * graph,",
+        "    ggml_backend_t vk_backend,",
+        "    ggml_backend_vk_context * vk_ctx,",
+        "    enum ggml_status * out_status);",
+        "",
         'extern "C" __attribute__((visibility("default"))) void qwen_vk_prewarm_persistent_descriptors() noexcept {',
         "    auto * owner = qwen_app::scheduler_slot_map_owner;",
         "    if (!owner || !owner->backend()) return;",
@@ -2503,6 +3332,7 @@ def transform_vk_buffers_uma_stream_read(vk_buffers_text: str) -> str:
         "    vk_ctx->pipeline_descriptor_set_requirements = 0u;",
         "    vk_ctx->descriptor_set_idx = 0u;",
         "    g_qwen_vk_prewarmed_sets.store(vk_ctx->descriptor_sets.size(), std::memory_order_relaxed);",
+        "    qwen_vk_init_continuous_decode_buffers(false);",
         "}",
         "",
         'extern "C" __attribute__((visibility("default"))) void qwen_vk_desc_cache_stats(uint64_t * out4) noexcept {',
@@ -2536,6 +3366,26 @@ def transform_vk_buffers_uma_stream_read(vk_buffers_text: str) -> str:
         "    ggml_backend_sched_t sched, struct ggml_cgraph * graph) {",
         "    auto * owner = qwen_app::scheduler_slot_map_owner;",
         "    if (owner && owner->backend()) {",
+        "        if (!qwen_sched_uses_backend(sched, owner->backend())) {",
+        "            ggml_backend_synchronize(owner->backend());",
+        "            ggml_backend_t aux_vk_backend = nullptr;",
+        "            if (auto * aux_vk_ctx = qwen_sched_find_vk_ctx(sched, &aux_vk_backend)) {",
+        "                qwen_note_vk_ctx(aux_vk_ctx);",
+        "                ggml_backend_synchronize(aux_vk_backend);",
+        "                constexpr uint32_t kQwenAuxPrewarmDescSets = 2048u;",
+        "                if (aux_vk_ctx->descriptor_sets.size() < kQwenAuxPrewarmDescSets) {",
+        "                    aux_vk_ctx->pipeline_descriptor_set_requirements = kQwenAuxPrewarmDescSets;",
+        "                    _Z38ggml_pipeline_allocate_descriptor_setsP23ggml_backend_vk_context(aux_vk_ctx);",
+        "                }",
+        "                aux_vk_ctx->last_total_flops = 0;",
+        "                aux_vk_ctx->descriptor_set_idx = 0u;",
+        "                aux_vk_ctx->pipeline_descriptor_set_requirements = 0u;",
+        "                QwenVkPreserveDescGuard guard(true);",
+        "                return __real_ggml_backend_sched_graph_compute_async(sched, graph);",
+        "            }",
+        "            QwenVkPreserveDescGuard guard(false);",
+        "            return __real_ggml_backend_sched_graph_compute_async(sched, graph);",
+        "        }",
         "        auto * vk_ctx = static_cast<ggml_backend_vk_context *>(owner->backend()->context);",
         "        if (vk_ctx) {",
         "            ggml_backend_synchronize(owner->backend());",
@@ -2550,6 +3400,12 @@ def transform_vk_buffers_uma_stream_read(vk_buffers_text: str) -> str:
         "                g_qwen_vk_decode_passes.fetch_add(1, std::memory_order_relaxed);",
         "            }",
         "            QwenVkPreserveDescGuard guard(true);",
+        "            if (is_dec) {",
+        "                enum ggml_status cont_status = GGML_STATUS_SUCCESS;",
+        "                if (qwen_try_run_continuous_decode_sched(sched, graph, owner->backend(), vk_ctx, &cont_status)) {",
+        "                    return cont_status;",
+        "                }",
+        "            }",
         "            return __real_ggml_backend_sched_graph_compute_async(sched, graph);",
         "        }",
         "    }",
@@ -2557,6 +3413,61 @@ def transform_vk_buffers_uma_stream_read(vk_buffers_text: str) -> str:
         "}",
         "",
     ])
+    old_buf_copy = "\n".join([
+        "void ggml_vk_buffer_copy(vk_buffer& dst, size_t dst_offset, vk_buffer& src, size_t src_offset, size_t size) {",
+        "    if (src->device == dst->device) {",
+    ])
+    new_buf_copy = "\n".join([
+        "namespace {",
+        "struct QwenVkDeferredBufCopy {",
+        "    vk_buffer dst;",
+        "    size_t dst_offset;",
+        "    vk_buffer src;",
+        "    size_t src_offset;",
+        "    size_t size;",
+        "};",
+        "thread_local bool g_qwen_vk_batch_buf_copy_active = false;",
+        "thread_local std::vector<QwenVkDeferredBufCopy> g_qwen_vk_batched_buf_copies;",
+        "} // namespace",
+        "",
+        'extern "C" __attribute__((visibility("default"))) void qwen_vk_begin_batched_buffer_copy() noexcept {',
+        "    g_qwen_vk_batched_buf_copies.clear();",
+        "    g_qwen_vk_batch_buf_copy_active = true;",
+        "}",
+        "",
+        'extern "C" __attribute__((visibility("default"))) void qwen_vk_flush_batched_buffer_copy() noexcept {',
+        "    g_qwen_vk_batch_buf_copy_active = false;",
+        "    if (g_qwen_vk_batched_buf_copies.empty()) return;",
+        "    vk_device dev = g_qwen_vk_batched_buf_copies[0].src->device;",
+        "    {",
+        "        std::lock_guard<std::recursive_mutex> guard(dev->mutex);",
+        "        vk_context subctx = ggml_vk_create_temporary_context(dev->transfer_queue->cmd_pool);",
+        "        ggml_vk_ctx_begin(dev, subctx);",
+        "        for (auto & c : g_qwen_vk_batched_buf_copies) {",
+        "            if (c.size > 0 && c.src->device == dev && c.dst->device == dev) {",
+        "                ggml_vk_buffer_copy_async(subctx, c.dst, c.dst_offset, c.src, c.src_offset, c.size);",
+        "            }",
+        "        }",
+        "        ggml_vk_ctx_end(subctx);",
+        "        ggml_vk_submit(subctx, dev->fence);",
+        '        VK_CHECK(dev->device.waitForFences({ dev->fence }, true, UINT64_MAX), "qwen_vk_flush_batched_buffer_copy waitForFences", dev);',
+        "        dev->device.resetFences({ dev->fence });",
+        "        ggml_vk_queue_command_pools_cleanup(dev);",
+        "    }",
+        "    g_qwen_vk_batched_buf_copies.clear();",
+        "}",
+        "",
+        "void ggml_vk_buffer_copy(vk_buffer& dst, size_t dst_offset, vk_buffer& src, size_t src_offset, size_t size) {",
+        "    if (src->device == dst->device) {",
+        "        if (g_qwen_vk_batch_buf_copy_active) {",
+        "            if (size > 0) {",
+        "                g_qwen_vk_batched_buf_copies.push_back({ dst, dst_offset, src, src_offset, size });",
+        "            }",
+        "            return;",
+        "        }",
+    ])
+    if old_buf_copy in out:
+        out = _require_replace(out, old_buf_copy, new_buf_copy, "vk_buffers_batched_device_copy")
     return _require_replace(out, old_read, new_read, "vk_buffers_read_2d_uma_fastpath") + persistent_desc_block + '\n#include "qwen_vk_fused_hooks.inc"\n'
 
 
@@ -3100,7 +4011,7 @@ def transform_model_graph_qsa_and_decode_pairs(post_trunk_text: str) -> str:
         "            model.layers[il].ffn_gate_shexp->ne[1] == model.layers[il].ffn_up_shexp->ne[1] &&",
         "            !model.layers[il].ffn_up_shexp_s && !model.layers[il].ffn_gate_shexp_s && !model.layers[il].ffn_down_shexp_s &&",
         "            hparams.swiglu_clamp_shexp[il] <= 1e-6f &&",
-        "            n_tokens == 1) {",
+        "            n_tokens <= 2) {",
         "            if (ggml_tensor * jw = qwen_try_join_adjacent_2d_weights(",
         '                    ctx0, model.layers[il].ffn_gate_shexp, model.layers[il].ffn_up_shexp, loras->empty(), hdmd, "joined_up_shexp")) {',
         "                ggml_tensor * gate_up = build_lora_mm(jw, cur);",

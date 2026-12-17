@@ -49,7 +49,7 @@ extern "C" ssize_t __wrap_pread(int fd, void * buf, std::size_t nbyte, qwen_io_o
 
 namespace {
 
-static constexpr int kCapturedBundleSlotCount = 69; // 0..39 = Qwen4 part-000..039 (or 0..65 legacy), 66..68 = probes
+static constexpr int kCapturedBundleSlotCount = 69; // 0..40 = Qwen4 part-000..040 (or 0..65 legacy), 66..68 = probes
 static std::atomic<int> g_direct_bundle_part_fd_plus1[kCapturedBundleSlotCount]{}; // 0 = unset, otherwise fd + 1
 static std::atomic<void *> g_direct_bundle_shared_window{nullptr};
 static std::mutex g_direct_bundle_alloc_win_mtx;
@@ -121,7 +121,7 @@ struct VerifiedBankCacheEntry {
     std::uint8_t * base = nullptr;
     std::size_t avail = 0;
 };
-static std::array<VerifiedBankCacheEntry, 4> g_verified_direct_banks{};
+static std::array<VerifiedBankCacheEntry, 16> g_verified_direct_banks{};
 
 static std::uint8_t * resolve_vk_direct_bank_base(ggml_tensor * tensor, std::size_t * out_avail_bytes) noexcept {
     if (!tensor || tensor->view_src || tensor->view_offs || !tensor->buffer) {
@@ -215,7 +215,7 @@ static inline bool qwen_resolve_qwen4_bundle_fd_and_offset(
     int * out_fd,
     std::uint64_t * out_offset) noexcept
 {
-    if (!out_fd || !out_offset || il >= 40u || ex >= 256u || bundle_stride == 0u) return false;
+    if (!out_fd || !out_offset || il >= 41u || ex >= 256u || bundle_stride == 0u) return false;
     const int fd_p1 = g_direct_bundle_part_fd_plus1[il].load(std::memory_order_relaxed);
     if (fd_p1 <= 0) return false;
     *out_fd = fd_p1 - 1;

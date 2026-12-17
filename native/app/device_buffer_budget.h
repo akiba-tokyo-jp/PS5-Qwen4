@@ -9,7 +9,7 @@
 
 namespace qwen_app {
 #if defined(QWEN4_NATIVE_TITLE)
-inline constexpr std::uint64_t model_postload_device_budget = 7516192768ull;
+inline constexpr std::uint64_t model_postload_device_budget = 8858370048ull;
 inline constexpr std::uint64_t model_postload_single_buffer = 2147483648ull;
 inline constexpr std::uint64_t model_internal_workspace_budget = 256ull << 20;
 #else

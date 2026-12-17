@@ -957,6 +957,7 @@ int main(int argc, char ** argv) {
                 "ple_precast_fusion.inc",
                 "moe_residency_codec.h",
                 "resident_output_q8_cache_reset.h",
+                "resident_weight_retention.h",
                 "qwen_vk_fused_hooks.inc",
             ):
                 shutil.copy2(app_inc / header_name, api_overlay / header_name)
@@ -1001,10 +1002,13 @@ int main(int argc, char ** argv) {
             )
             orig_cache_syms = builder._defined_external_symbols(nm_exe, orig_cache_path, env)
 
-            for label, slot_cap in (("profile_a_q4_0", 3456), ("profile_b_q2", 6144)):
+            for label, slot_cap in (("profile_a_q4_0", 3968), ("profile_b_q2", 6144)):
                 cache_cpp_out = out_dir / f"qwen4_cache_{label}.private.cpp"
                 cache_cpp_out.write_text(
-                    builder.transform_cache_expanded_moe_slots(pre_slots_cache_cpp, max_active_slots=slot_cap),
+                    builder.transform_cache_multigroup_and_continuous_decode(
+                        builder.transform_cache_expanded_moe_slots(pre_slots_cache_cpp, max_active_slots=slot_cap),
+                        max_active_slots=slot_cap,
+                    ),
                     encoding="utf-8",
                     newline="\n",
                 )
@@ -1026,6 +1030,10 @@ int main(int argc, char ** argv) {
                     "qwen_app_moe_save_residency",
                     "qwen_app_moe_prewarm_residency",
                     "qwen_direct_bundle_io_stats",
+                    "qwen_app_moe_slot_map_layer",
+                    "qwen_app_moe_check_all_hit_readonly",
+                    "qwen_app_moe_commit_all_hit_layer",
+                    "qwen_app_moe_refill_and_publish_layer",
                 ):
                     self.assertIn(expected_export, new_syms, f"{label} missing export {expected_export}")
 

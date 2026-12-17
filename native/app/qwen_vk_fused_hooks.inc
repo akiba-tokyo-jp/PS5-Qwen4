@@ -9,6 +9,8 @@
 #include <cstdint>
 #include <cstring>
 #include <mutex>
+#include <unordered_map>
+#include <unordered_set>
 
 vk_subbuffer _Z24ggml_vk_tensor_subbufferPK23ggml_backend_vk_contextPK11ggml_tensorb(
     const ggml_backend_vk_context * ctx, const ggml_tensor * t, bool allow_misaligned)
@@ -145,6 +147,104 @@ static QwenGdnFusedPipelines g_qwen_gdn_pipes;
 static std::mutex g_qwen_gdn_pipe_mtx;
 static std::atomic<uint64_t> g_qwen_gdn_counts[5]{};
 static std::atomic<uint64_t> g_qwen_gpu_cache_rank_dispatches{0};
+
+// === Route ② & ①: Coherent UMA Router Trace + GPU Checkpoint Buffers ===
+static constexpr size_t kQwenSpecSelStrideBytes   = 64u;
+static constexpr size_t kQwenSpecSelMaxLayers     = 64u;
+static constexpr size_t kQwenSpecSelBufBytes      = kQwenSpecSelStrideBytes * kQwenSpecSelMaxLayers; // 4 KiB
+static constexpr size_t kQwenSpecWindowCkptBytes  = 72ull << 20;  // 72 MiB covers full 40-layer GDN/conv + live-in galloc window
+static constexpr size_t kQwenMtpRecrCkptOffset    = kQwenSpecWindowCkptBytes;
+static constexpr size_t kQwenMtpRecrCkptBytes     = 32ull << 20;  // optional MTP slice (not allocated when enable_mtp_slice=false)
+
+static vk_buffer g_qwen_spec_sel_buf;
+static vk_buffer g_qwen_spec_ckpt_buf;
+static std::mutex g_qwen_spec_buf_mtx;
+static thread_local bool g_qwen_spec_sel_trace_active = false;
+static thread_local uint32_t g_qwen_spec_traced_mask_lo = 0u;
+static thread_local uint32_t g_qwen_spec_traced_mask_hi = 0u;
+
+static inline void qwen_mark_layer_traced(unsigned il) noexcept {
+    if (il < 32u) g_qwen_spec_traced_mask_lo |= (1u << il);
+    else if (il < 64u) g_qwen_spec_traced_mask_hi |= (1u << (il - 32u));
+}
+static inline bool qwen_is_layer_traced(unsigned il) noexcept {
+    if (il < 32u) return (g_qwen_spec_traced_mask_lo & (1u << il)) != 0u;
+    if (il < 64u) return (g_qwen_spec_traced_mask_hi & (1u << (il - 32u))) != 0u;
+    return false;
+}
+static inline void qwen_clear_traced_layers() noexcept {
+    g_qwen_spec_traced_mask_lo = 0u;
+    g_qwen_spec_traced_mask_hi = 0u;
+}
+
+static void qwen_record_topk_sel_trace(
+    vk_context & subctx,
+    const vk_subbuffer & ids_buf,
+    const ggml_tensor * ids,
+    unsigned il) noexcept
+{
+    if (!g_qwen_spec_sel_trace_active || !g_qwen_spec_sel_buf || !ids || il >= kQwenSpecSelMaxLayers ||
+        ids->type != GGML_TYPE_I32 || ids->nb[0] != sizeof(int32_t) ||
+        ids->ne[0] <= 0 || ids->ne[1] < 1 || ids->ne[1] > 2 || ids->ne[2] != 1 || ids->ne[3] != 1 ||
+        !ids_buf.buffer || !subctx || !subctx->s || !subctx->s->buffer) {
+        return;
+    }
+    const size_t row_bytes = static_cast<size_t>(ids->ne[0]) * sizeof(int32_t);
+    const size_t n_rows    = static_cast<size_t>(ids->ne[1]);
+    const size_t dst_bytes = row_bytes * n_rows;
+    if (dst_bytes == 0u || dst_bytes > kQwenSpecSelStrideBytes || ids->nb[1] < row_bytes) {
+        return;
+    }
+    const size_t src_span = (n_rows - 1u) * ids->nb[1] + row_bytes;
+    if (ids_buf.offset + src_span > ids_buf.buffer->size) {
+        return;
+    }
+
+    vk::CommandBuffer & cmd = subctx->s->buffer->buf;
+    vk::BufferMemoryBarrier b_pre(
+        vk::AccessFlagBits::eShaderWrite,
+        vk::AccessFlagBits::eTransferRead,
+        VK_QUEUE_FAMILY_IGNORED,
+        VK_QUEUE_FAMILY_IGNORED,
+        ids_buf.buffer->buffer,
+        ids_buf.offset,
+        src_span);
+    cmd.pipelineBarrier(
+        vk::PipelineStageFlagBits::eComputeShader,
+        vk::PipelineStageFlagBits::eTransfer,
+        {},
+        {},
+        { b_pre },
+        {});
+
+    const vk::DeviceSize dst_base = static_cast<vk::DeviceSize>(il) * kQwenSpecSelStrideBytes;
+    if (n_rows == 1u || ids->nb[1] == row_bytes) {
+        vk::BufferCopy bc(ids_buf.offset, dst_base, dst_bytes);
+        cmd.copyBuffer(ids_buf.buffer->buffer, g_qwen_spec_sel_buf->buffer, { bc });
+    } else {
+        vk::BufferCopy bc0(ids_buf.offset, dst_base, row_bytes);
+        vk::BufferCopy bc1(ids_buf.offset + ids->nb[1], dst_base + row_bytes, row_bytes);
+        cmd.copyBuffer(ids_buf.buffer->buffer, g_qwen_spec_sel_buf->buffer, { bc0, bc1 });
+    }
+
+    vk::BufferMemoryBarrier b_post(
+        vk::AccessFlagBits::eTransferWrite,
+        vk::AccessFlagBits::eHostRead,
+        VK_QUEUE_FAMILY_IGNORED,
+        VK_QUEUE_FAMILY_IGNORED,
+        g_qwen_spec_sel_buf->buffer,
+        dst_base,
+        dst_bytes);
+    cmd.pipelineBarrier(
+        vk::PipelineStageFlagBits::eTransfer,
+        vk::PipelineStageFlagBits::eHost,
+        {},
+        {},
+        { b_post },
+        {});
+
+    qwen_mark_layer_traced(il);
+}
 
 static vk_pipeline qwen_create_raw_spv_pipeline(
     vk_device & device,
@@ -618,7 +718,8 @@ void __wrap__Z16ggml_vk_topk_moeP23ggml_backend_vk_contextRNSt3__110shared_ptrI1
         ggml_tensor * prob_node = cgraph->nodes[node_idx];
         ggml_tensor * clamp = cgraph->nodes[node_idx + 7];
         auto * owner = qwen_app::scheduler_slot_map_owner;
-        if (prob_node && clamp && clamp->op == GGML_OP_CLAMP && owner &&
+        if (prob_node && clamp && clamp->op == GGML_OP_CLAMP && owner && owner->backend() &&
+            ctx == static_cast<ggml_backend_vk_context *>(owner->backend()->context) &&
             std::strncmp(prob_node->name, "ffn_moe_probs-", 14) == 0)
         {
             const float clamp_max = ggml_get_op_params_f32(clamp, 1);
@@ -630,7 +731,8 @@ void __wrap__Z16ggml_vk_topk_moeP23ggml_backend_vk_contextRNSt3__110shared_ptrI1
                 ++p;
                 if (il >= 64u) ok_il = false;
             }
-            if (ok_il && *p == '\0' && std::isfinite(clamp_max) && il < owner->layer_count()) {
+            if (ok_il && *p == '\0' && std::isfinite(clamp_max) &&
+                il < owner->layer_count() && owner->has_source(il)) {
                 const ggml_tensor * slot_map = owner->device_map_tensor(il);
                 ggml_tensor * logits = prob_node->src[0];
                 ggml_tensor * weights = cgraph->nodes[node_idx + ctx->num_additional_fused_ops];
@@ -678,6 +780,7 @@ void __wrap__Z16ggml_vk_topk_moeP23ggml_backend_vk_contextRNSt3__110shared_ptrI1
                             { logits_buf, slot_buf, weights_buf, ids_buf },
                             pc,
                             { (pc.n_rows + 3u) / 4u, 1u, 1u });
+                        qwen_record_topk_sel_trace(subctx, ids_buf, ids, il);
                         g_qwen_gpu_cache_rank_dispatches.fetch_add(1, std::memory_order_relaxed);
                         return;
                     }
@@ -687,4 +790,755 @@ void __wrap__Z16ggml_vk_topk_moeP23ggml_backend_vk_contextRNSt3__110shared_ptrI1
     }
     __real__Z16ggml_vk_topk_moeP23ggml_backend_vk_contextRNSt3__110shared_ptrI17vk_context_structEEP11ggml_cgraphi(
         ctx, subctx, cgraph, node_idx);
+    if (g_qwen_spec_sel_trace_active && ctx && cgraph && node_idx >= 0 && node_idx + 3 < cgraph->n_nodes &&
+        ctx->fused_topk_moe_mode == TOPK_MOE_EARLY_SOFTMAX_NORM) {
+        ggml_tensor * prob_node = cgraph->nodes[node_idx];
+        ggml_tensor * ids = cgraph->nodes[node_idx + 3];
+        if (prob_node && ids && ids->type == GGML_TYPE_I32 &&
+            std::strncmp(prob_node->name, "ffn_moe_probs-", 14) == 0) {
+            const char * p = prob_node->name + 14;
+            unsigned il = 0;
+            bool ok_il = (*p >= '0' && *p <= '9');
+            while (ok_il && *p >= '0' && *p <= '9') {
+                il = il * 10u + unsigned(*p - '0');
+                ++p;
+                if (il >= kQwenSpecSelMaxLayers) ok_il = false;
+            }
+            if (ok_il && *p == '\0') {
+                const vk_subbuffer ids_buf =
+                    _Z24ggml_vk_tensor_subbufferPK23ggml_backend_vk_contextPK11ggml_tensorb(ctx, ids, false);
+                qwen_record_topk_sel_trace(subctx, ids_buf, ids, il);
+            }
+        }
+    }
+}
+
+// === Route ②: All-Hit Layer Continuous GPU Multi-Split Execution + Route ① Fast GPU Recurrent Snapshot ===
+extern "C" __attribute__((weak)) bool qwen_completed_routes_is_active() noexcept;
+extern "C" __attribute__((weak)) int32_t qwen_app_moe_slot_map_layer(const ggml_tensor * src) noexcept;
+extern "C" __attribute__((weak)) bool qwen_app_moe_check_all_hit_readonly(
+    int32_t il, const int32_t * ids_ptr, size_t n_ids) noexcept;
+extern "C" __attribute__((weak)) bool qwen_app_moe_commit_all_hit_layer(
+    ggml_backend_t backend, int32_t il, const ggml_tensor * src, ggml_tensor * dst,
+    const int32_t * ids_ptr, size_t n_ids) noexcept;
+extern "C" __attribute__((weak)) bool qwen_app_moe_refill_and_publish_layer(
+    ggml_backend_t backend, int32_t il, const ggml_tensor * src, ggml_tensor * dst,
+    const int32_t * ids_ptr, size_t n_ids) noexcept;
+extern "C" __attribute__((weak)) uint64_t qwen_app_moe_total_misses() noexcept;
+
+namespace {
+
+struct QwenSchedSplitCompat {
+    int backend_id;
+    int i_start;
+    int i_end;
+    struct ggml_tensor ** inputs;
+    int n_inputs;
+    int inputs_capacity;
+    struct ggml_cgraph graph;
+};
+
+struct QwenSchedCompat {
+    bool is_reset;
+    bool is_alloc;
+    int n_backends;
+    ggml_backend_t backends[16];
+    ggml_backend_buffer_type_t bufts[16];
+    ggml_gallocr_t galloc;
+    struct ggml_hash_set hash_set;
+    int * hv_tensor_backend_ids;
+    struct ggml_tensor ** hv_tensor_copies;
+    int * node_backend_ids;
+    int * leaf_backend_ids;
+    int * prev_node_backend_ids;
+    int * prev_leaf_backend_ids;
+    struct ggml_cgraph graph;
+    struct QwenSchedSplitCompat * splits;
+    int n_splits;
+    int splits_capacity;
+    int n_copies;
+    int cur_copy;
+    int next_copy;
+    ggml_backend_event_t events[16][4];
+    struct ggml_tensor ** graph_inputs;
+    int n_graph_inputs;
+    int graph_inputs_capacity;
+    struct ggml_context * ctx;
+    ggml_backend_sched_eval_callback callback_eval;
+    void * callback_eval_user_data;
+    ggml_backend_sched_copy_callback callback_copy;
+    void * callback_copy_user_data;
+    ggml_backend_sched_realloc_callback callback_realloc;
+    void * callback_realloc_user_data;
+    char * context_buffer;
+    size_t context_buffer_size;
+    bool op_offload;
+    int debug;
+    int graph_size;
+    int prev_graph_size;
+    int debug_realloc;
+};
+
+static_assert(offsetof(QwenSchedCompat, n_splits) == 0x1c0, "ggml_backend_sched n_splits offset mismatch");
+static_assert(offsetof(QwenSchedCompat, callback_eval) == 0x3f0, "ggml_backend_sched callback_eval offset mismatch");
+static_assert(offsetof(QwenSchedCompat, callback_copy) == 0x400, "ggml_backend_sched callback_copy offset mismatch");
+
+static std::atomic<uint64_t> g_qwen_cont_windows_all_hit{0};
+static std::atomic<uint64_t> g_qwen_cont_elided_syncs{0};
+static std::atomic<uint64_t> g_qwen_cont_window_replays{0};
+static std::atomic<uint64_t> g_qwen_cont_single_splits{0};
+static std::atomic<uint32_t> g_qwen_cont_window_width{1};
+static std::atomic<uint32_t> g_qwen_cont_clean_pass_streak{0};
+static std::atomic<uint64_t> g_qwen_mtp_gpu_snapshots{0};
+static std::atomic<uint64_t> g_qwen_mtp_gpu_restores{0};
+
+struct QwenCkptSpan {
+    vk_buffer buf;
+    size_t src_off;
+    size_t ckpt_off;
+    size_t size;
+};
+
+static std::vector<QwenCkptSpan> g_qwen_mtp_saved_spans;
+
+static inline const ggml_tensor * qwen_unwrap_view_root(const ggml_tensor * t) noexcept {
+    while (t && t->view_src) t = t->view_src;
+    return t;
+}
+
+static inline bool qwen_is_view_like_op(enum ggml_op op) noexcept {
+    return op == GGML_OP_VIEW || op == GGML_OP_RESHAPE || op == GGML_OP_PERMUTE || op == GGML_OP_TRANSPOSE;
+}
+
+static void qwen_record_ckpt_copies(
+    ggml_backend_vk_context * vk_ctx,
+    const std::vector<QwenCkptSpan> & spans,
+    bool to_checkpoint)
+{
+    if (spans.empty() || !vk_ctx || !g_qwen_spec_ckpt_buf) return;
+    vk_context subctx = ggml_vk_get_compute_ctx(vk_ctx);
+    vk::CommandBuffer & cmd = subctx->s->buffer->buf;
+
+    vk::MemoryBarrier mb_pre(
+        vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferWrite | vk::AccessFlagBits::eHostWrite,
+        vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eTransferWrite);
+    cmd.pipelineBarrier(
+        vk::PipelineStageFlagBits::eComputeShader | vk::PipelineStageFlagBits::eTransfer | vk::PipelineStageFlagBits::eHost,
+        vk::PipelineStageFlagBits::eTransfer,
+        {},
+        { mb_pre },
+        {},
+        {});
+
+    for (const auto & sp : spans) {
+        if (!sp.buf || sp.size == 0u) continue;
+        if (to_checkpoint) {
+            vk::BufferCopy bc(sp.src_off, sp.ckpt_off, sp.size);
+            cmd.copyBuffer(sp.buf->buffer, g_qwen_spec_ckpt_buf->buffer, { bc });
+        } else {
+            vk::BufferCopy bc(sp.ckpt_off, sp.src_off, sp.size);
+            cmd.copyBuffer(g_qwen_spec_ckpt_buf->buffer, sp.buf->buffer, { bc });
+        }
+    }
+
+    vk::MemoryBarrier mb_post(
+        vk::AccessFlagBits::eTransferWrite,
+        vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite |
+        vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eTransferWrite);
+    cmd.pipelineBarrier(
+        vk::PipelineStageFlagBits::eTransfer,
+        vk::PipelineStageFlagBits::eComputeShader | vk::PipelineStageFlagBits::eTransfer,
+        {},
+        { mb_post },
+        {},
+        {});
+}
+
+struct QwenRawBufRange {
+    vk_buffer_struct * raw_ptr;
+    vk_buffer buf;
+    size_t off;
+    size_t end;
+};
+
+static bool qwen_build_merged_ckpt_spans(
+    std::vector<QwenRawBufRange> & raw_ranges,
+    size_t ckpt_base_offset,
+    size_t ckpt_capacity,
+    std::vector<QwenCkptSpan> & out_spans)
+{
+    out_spans.clear();
+    if (raw_ranges.empty()) return true;
+    std::sort(raw_ranges.begin(), raw_ranges.end(), [](const QwenRawBufRange & a, const QwenRawBufRange & b) {
+        if (a.raw_ptr != b.raw_ptr) return a.raw_ptr < b.raw_ptr;
+        if (a.off != b.off) return a.off < b.off;
+        return a.end < b.end;
+    });
+    size_t cursor = 0u;
+    QwenRawBufRange cur = raw_ranges[0];
+    auto flush_cur = [&]() -> bool {
+        const size_t sz = cur.end - cur.off;
+        const size_t aligned_cursor = (cursor + 15u) & ~size_t(15u);
+        if (aligned_cursor > ckpt_capacity || sz > ckpt_capacity - aligned_cursor) {
+            return false;
+        }
+        out_spans.push_back({ cur.buf, cur.off, ckpt_base_offset + aligned_cursor, sz });
+        cursor = aligned_cursor + sz;
+        return true;
+    };
+    for (size_t i = 1; i < raw_ranges.size(); ++i) {
+        const auto & nxt = raw_ranges[i];
+        if (nxt.raw_ptr == cur.raw_ptr && nxt.off <= cur.end) {
+            if (nxt.end > cur.end) cur.end = nxt.end;
+        } else {
+            if (!flush_cur()) return false;
+            cur = nxt;
+        }
+    }
+    return flush_cur();
+}
+
+struct QwenSpecTraceScope {
+    bool prev_;
+    explicit QwenSpecTraceScope(bool en) noexcept : prev_(g_qwen_spec_sel_trace_active) {
+        g_qwen_spec_sel_trace_active = en;
+        if (en) qwen_clear_traced_layers();
+    }
+    ~QwenSpecTraceScope() {
+        g_qwen_spec_sel_trace_active = prev_;
+    }
+};
+
+struct QwenSchedSplitsRestoreGuard {
+    QwenSchedCompat * sc_;
+    QwenSchedSplitCompat * orig_splits_;
+    int orig_n_splits_;
+    explicit QwenSchedSplitsRestoreGuard(QwenSchedCompat * sc) noexcept
+        : sc_(sc), orig_splits_(sc->splits), orig_n_splits_(sc->n_splits) {}
+    ~QwenSchedSplitsRestoreGuard() {
+        sc_->splits = orig_splits_;
+        sc_->n_splits = orig_n_splits_;
+    }
+};
+
+} // namespace
+
+extern "C" __attribute__((visibility("default"))) void qwen_vk_init_continuous_decode_buffers(bool enable_mtp_slice) noexcept {
+    auto * owner = qwen_app::scheduler_slot_map_owner;
+    if (!owner || !owner->backend()) return;
+    auto * vk_ctx = static_cast<ggml_backend_vk_context *>(owner->backend()->context);
+    if (!vk_ctx || !vk_ctx->device) return;
+    std::lock_guard<std::mutex> lk(g_qwen_spec_buf_mtx);
+    try {
+        ggml_backend_synchronize(owner->backend());
+        if (vk_ctx->prealloc_size_add_rms_partials < 16384u) {
+            vk_ctx->prealloc_size_add_rms_partials = 16384u;
+        }
+        if (!g_qwen_spec_sel_buf) {
+            g_qwen_spec_sel_buf = ggml_vk_create_buffer_check(
+                vk_ctx->device,
+                kQwenSpecSelBufBytes,
+                vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent | vk::MemoryPropertyFlagBits::eHostCached,
+                vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent);
+            if (g_qwen_spec_sel_buf && g_qwen_spec_sel_buf->ptr) {
+                std::memset(g_qwen_spec_sel_buf->ptr, 0xff, kQwenSpecSelBufBytes);
+            }
+        }
+        const size_t want_ckpt = kQwenSpecWindowCkptBytes + (enable_mtp_slice ? kQwenMtpRecrCkptBytes : 0u);
+        if (!g_qwen_spec_ckpt_buf || g_qwen_spec_ckpt_buf->size < want_ckpt) {
+            if (g_qwen_spec_ckpt_buf) {
+                ggml_vk_destroy_buffer(g_qwen_spec_ckpt_buf);
+            }
+            g_qwen_spec_ckpt_buf = ggml_vk_create_buffer_device(vk_ctx->device, want_ckpt);
+        }
+    } catch (...) {
+        // Non-fatal: falls back to single-split execution if Direct-RAM cannot admit checkpoint buffer.
+    }
+}
+
+extern "C" __attribute__((visibility("default"))) void qwen_vk_continuous_decode_stats(uint64_t * out5) noexcept {
+    if (!out5) return;
+    out5[0] = g_qwen_cont_windows_all_hit.load(std::memory_order_relaxed);
+    out5[1] = g_qwen_cont_elided_syncs.load(std::memory_order_relaxed);
+    out5[2] = g_qwen_cont_window_replays.load(std::memory_order_relaxed);
+    out5[3] = g_qwen_cont_single_splits.load(std::memory_order_relaxed);
+    out5[4] = g_qwen_cont_window_width.load(std::memory_order_relaxed);
+}
+
+extern "C" __attribute__((visibility("default"))) bool qwen_vk_mtp_snapshot_tensors(
+    const ggml_tensor * const * tensors, size_t n_tensors) noexcept
+{
+    try {
+        auto * owner = qwen_app::scheduler_slot_map_owner;
+        if (!owner || !owner->backend() || !tensors || n_tensors == 0u || !g_qwen_spec_ckpt_buf) return false;
+        if (g_qwen_spec_ckpt_buf->size < kQwenMtpRecrCkptOffset + kQwenMtpRecrCkptBytes) return false;
+        ggml_backend_t vk_backend = owner->backend();
+        auto * vk_ctx = static_cast<ggml_backend_vk_context *>(vk_backend->context);
+        if (!vk_ctx) return false;
+        ggml_backend_buffer_type_t vk_buft = ggml_backend_get_default_buffer_type(vk_backend);
+
+        std::vector<QwenRawBufRange> ranges;
+        ranges.reserve(n_tensors);
+        for (size_t i = 0; i < n_tensors; ++i) {
+            const ggml_tensor * t = tensors[i];
+            const ggml_tensor * r = qwen_unwrap_view_root(t);
+            if (!t || !r || !r->buffer || ggml_backend_buffer_get_type(r->buffer) != vk_buft) return false;
+            const size_t nb = ggml_nbytes(t);
+            if (nb == 0u) continue;
+            const vk_subbuffer sb =
+                _Z24ggml_vk_tensor_subbufferPK23ggml_backend_vk_contextPK11ggml_tensorb(vk_ctx, t, true);
+            if (!sb.buffer || sb.offset + nb > sb.buffer->size) return false;
+            ranges.push_back({ sb.buffer.get(), sb.buffer, sb.offset, sb.offset + nb });
+        }
+        if (!qwen_build_merged_ckpt_spans(ranges, kQwenMtpRecrCkptOffset, kQwenMtpRecrCkptBytes, g_qwen_mtp_saved_spans)) {
+            g_qwen_mtp_saved_spans.clear();
+            return false;
+        }
+        qwen_record_ckpt_copies(vk_ctx, g_qwen_mtp_saved_spans, /*to_checkpoint=*/true);
+        ggml_backend_synchronize(vk_backend);
+        g_qwen_mtp_gpu_snapshots.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    } catch (...) {
+        g_qwen_mtp_saved_spans.clear();
+        return false;
+    }
+}
+
+extern "C" __attribute__((visibility("default"))) bool qwen_vk_mtp_restore_tensors() noexcept {
+    try {
+        auto * owner = qwen_app::scheduler_slot_map_owner;
+        if (!owner || !owner->backend() || g_qwen_mtp_saved_spans.empty() || !g_qwen_spec_ckpt_buf) return false;
+        ggml_backend_t vk_backend = owner->backend();
+        auto * vk_ctx = static_cast<ggml_backend_vk_context *>(vk_backend->context);
+        if (!vk_ctx) return false;
+        qwen_record_ckpt_copies(vk_ctx, g_qwen_mtp_saved_spans, /*to_checkpoint=*/false);
+        ggml_backend_synchronize(vk_backend);
+        g_qwen_mtp_gpu_restores.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+static ggml_backend_vk_context * qwen_sched_find_vk_ctx(
+    ggml_backend_sched_t sched, ggml_backend_t * out_backend) noexcept
+{
+    if (out_backend) *out_backend = nullptr;
+    if (!sched) return nullptr;
+    const auto * sc = reinterpret_cast<const QwenSchedCompat *>(sched);
+    for (int b = 0; b < sc->n_backends; ++b) {
+        ggml_backend_t be = sc->backends[b];
+        if (!be) continue;
+        const char * nm = ggml_backend_name(be);
+        if (nm && std::strncmp(nm, "Vulkan", 6) == 0 && be->context) {
+            if (out_backend) *out_backend = be;
+            return static_cast<ggml_backend_vk_context *>(be->context);
+        }
+    }
+    return nullptr;
+}
+
+static bool qwen_sched_uses_backend(ggml_backend_sched_t sched, ggml_backend_t target) noexcept {
+    if (!sched || !target) return false;
+    const auto * sc = reinterpret_cast<const QwenSchedCompat *>(sched);
+    for (int b = 0; b < sc->n_backends; ++b) {
+        if (sc->backends[b] == target) return true;
+    }
+    return false;
+}
+
+static bool qwen_try_run_continuous_decode_sched(
+    ggml_backend_sched_t sched,
+    struct ggml_cgraph * graph,
+    ggml_backend_t vk_backend,
+    ggml_backend_vk_context * vk_ctx,
+    enum ggml_status * out_status)
+{
+    if (!sched || !graph || !vk_backend || !vk_ctx || !out_status) return false;
+    if (!g_qwen_spec_sel_buf || !g_qwen_spec_sel_buf->ptr || !g_qwen_spec_ckpt_buf) return false;
+    if (!qwen_app_moe_slot_map_layer || !qwen_app_moe_check_all_hit_readonly ||
+        !qwen_app_moe_commit_all_hit_layer || !qwen_app_moe_refill_and_publish_layer) {
+        return false;
+    }
+    if (qwen_completed_routes_is_active && qwen_completed_routes_is_active()) return false;
+
+    uint32_t win_w = g_qwen_cont_window_width.load(std::memory_order_relaxed);
+    if (win_w < 1u) win_w = 1u;
+    if (win_w > 40u) win_w = 40u;
+
+    // Fast zero-overhead hysteresis during cold / cache-warming passes:
+    // keep normal single-call scheduler execution (0 checkpoint copies, 0 replays, 100% idle UMA reads)
+    // until one full 40-layer pass completes with 0 MoE misses, then ramp 1 -> 8 -> 40.
+    if (win_w <= 1u && qwen_app_moe_total_misses) {
+        const uint64_t misses_before = qwen_app_moe_total_misses();
+        const enum ggml_status st = __real_ggml_backend_sched_graph_compute_async(sched, graph);
+        if (st == GGML_STATUS_SUCCESS) {
+            const uint64_t misses_after = qwen_app_moe_total_misses();
+            if (misses_after == misses_before) {
+                const uint32_t streak = g_qwen_cont_clean_pass_streak.fetch_add(1u, std::memory_order_relaxed) + 1u;
+                if (streak >= 1u) {
+                    g_qwen_cont_window_width.store(8u, std::memory_order_relaxed);
+                }
+            } else {
+                g_qwen_cont_clean_pass_streak.store(0u, std::memory_order_relaxed);
+            }
+        }
+        *out_status = st;
+        return true;
+    }
+
+    auto * sc = reinterpret_cast<QwenSchedCompat *>(sched);
+    if (sc->callback_eval != nullptr || sc->n_copies != 1) return false;
+
+    if (!sc->is_reset && !sc->is_alloc) {
+        ggml_backend_sched_reset(sched);
+    }
+    if (!sc->is_alloc) {
+        if (!ggml_backend_sched_alloc_graph(sched, graph)) {
+            *out_status = GGML_STATUS_ALLOC_FAILED;
+            return true;
+        }
+    }
+
+    const int n_splits = sc->n_splits;
+    if (n_splits < 4 || n_splits > 64) return false;
+
+    int vk_backend_id = -1;
+    for (int b = 0; b < sc->n_backends; ++b) {
+        if (sc->backends[b] == vk_backend) {
+            vk_backend_id = b;
+            break;
+        }
+    }
+    if (vk_backend_id < 0) return false;
+
+    auto * owner = qwen_app::scheduler_slot_map_owner;
+    if (!owner) return false;
+
+    struct SplitMeta {
+        bool eligible = false;
+        int32_t il = -1;
+        const ggml_tensor * slot_src = nullptr;
+        ggml_tensor * slot_dst = nullptr;
+        size_t n_ids = 0;
+    };
+    std::array<SplitMeta, 64> meta{};
+    int eligible_count = 0;
+
+    for (int s = 1; s < n_splits; ++s) {
+        QwenSchedSplitCompat & sp = sc->splits[s];
+        if (sp.backend_id != vk_backend_id || sp.n_inputs != 1 || sp.i_start != sc->splits[s - 1].i_end) {
+            continue;
+        }
+        const ggml_tensor * slot_src = sp.inputs[0];
+        const int32_t il = qwen_app_moe_slot_map_layer(slot_src);
+        if (il < 0 || il >= int32_t(kQwenSpecSelMaxLayers) || !owner->is_layer_valid(static_cast<size_t>(il))) {
+            continue;
+        }
+        const ggml_tensor * dev_map = owner->device_map_tensor(static_cast<size_t>(il));
+        if (!dev_map || !dev_map->data) continue;
+
+        ggml_tensor * slot_dst = nullptr;
+        size_t n_ids = 0;
+        for (int j = 0; j < sp.graph.n_nodes; ++j) {
+            ggml_tensor * node = sp.graph.nodes[j];
+            if (node && node->op == GGML_OP_GET_ROWS && node->src[0] && node->src[0]->data == dev_map->data &&
+                node->src[1] && ggml_is_contiguous(node->src[1])) {
+                slot_dst = node->src[0];
+                n_ids = static_cast<size_t>(ggml_nelements(node->src[1]));
+                break;
+            }
+        }
+        if (!slot_dst || n_ids == 0u || n_ids * sizeof(int32_t) > kQwenSpecSelStrideBytes) {
+            continue;
+        }
+        meta[static_cast<size_t>(s)] = { true, il, slot_src, slot_dst, n_ids };
+        ++eligible_count;
+    }
+    if (eligible_count < 2) return false;
+
+    ggml_backend_buffer_type_t vk_buft = ggml_backend_get_default_buffer_type(vk_backend);
+    ggml_backend_buffer_t galloc_buf = nullptr;
+    for (int i = 0; i < graph->n_nodes; ++i) {
+        const ggml_tensor * n = graph->nodes[i];
+        if (n && !n->view_src && n->buffer && !qwen_is_view_like_op(n->op) && n->op != GGML_OP_NONE &&
+            (n->flags & GGML_TENSOR_FLAG_COMPUTE) &&
+            ggml_backend_buffer_get_type(n->buffer) == vk_buft &&
+            ggml_backend_buffer_get_usage(n->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+            galloc_buf = n->buffer;
+            break;
+        }
+    }
+    if (!galloc_buf) return false;
+
+    // Precompute first node index that produces each root tensor in O(N) for sub-50us window span collection.
+    std::unordered_map<const ggml_tensor *, int> first_produced_idx;
+    first_produced_idx.reserve(static_cast<size_t>(graph->n_nodes) * 2u);
+    for (int i = 0; i < graph->n_nodes; ++i) {
+        const ggml_tensor * n = graph->nodes[i];
+        if (!n || n->view_src || qwen_is_view_like_op(n->op) || n->op == GGML_OP_NONE) continue;
+        first_produced_idx.emplace(n, i);
+    }
+
+    QwenSpecTraceScope trace_scope(true);
+    QwenSchedSplitsRestoreGuard splits_guard(sc);
+    QwenSchedSplitCompat * const orig_splits = splits_guard.orig_splits_;
+
+    auto run_single_split_slice = [&](int start_s, int count_s) -> enum ggml_status {
+        if (start_s > 0) {
+            ggml_backend_synchronize(vk_backend);
+        }
+        sc->splits = orig_splits + start_s;
+        sc->n_splits = count_s;
+        vk_ctx->last_total_flops = 0;
+        return __real_ggml_backend_sched_graph_compute_async(sched, graph);
+    };
+
+    auto reset_desc_if_high = [&]() noexcept {
+        if (vk_ctx->descriptor_set_idx > 2800u && vk_ctx->descriptor_set_idx < kQwenPrefillDescBase) {
+            vk_ctx->descriptor_set_idx = 0u;
+            vk_ctx->pipeline_descriptor_set_requirements = 0u;
+        }
+    };
+
+    uint32_t misses_this_pass = 0u;
+
+    std::vector<QwenRawBufRange> raw_ranges;
+    std::vector<QwenCkptSpan> ckpt_spans;
+    raw_ranges.reserve(96);
+    ckpt_spans.reserve(64);
+
+    int s = 0;
+    while (s < n_splits) {
+        if (!meta[static_cast<size_t>(s)].eligible || win_w <= 1u) {
+            int run_end = s;
+            if (win_w <= 1u) {
+                run_end = n_splits - 1;
+            } else {
+                while (run_end + 1 < n_splits && !meta[static_cast<size_t>(run_end + 1)].eligible) {
+                    ++run_end;
+                }
+            }
+            const int cnt = run_end - s + 1;
+            const enum ggml_status st = run_single_split_slice(s, cnt);
+            if (st != GGML_STATUS_SUCCESS) {
+                *out_status = st;
+                return true;
+            }
+            for (int k = s; k <= run_end; ++k) {
+                if (meta[static_cast<size_t>(k)].eligible) {
+                    g_qwen_cont_single_splits.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+            s = run_end + 1;
+            continue;
+        }
+
+        int s_end = s;
+        while (s_end + 1 < n_splits &&
+               meta[static_cast<size_t>(s_end + 1)].eligible &&
+               uint32_t(s_end + 1 - s + 1) <= win_w) {
+            ++s_end;
+        }
+        if (s_end == s) {
+            const enum ggml_status st = run_single_split_slice(s, 1);
+            if (st != GGML_STATUS_SUCCESS) {
+                *out_status = st;
+                return true;
+            }
+            g_qwen_cont_single_splits.fetch_add(1, std::memory_order_relaxed);
+            ++s;
+            continue;
+        }
+
+        // Collect pre-window GPU checkpoint spans:
+        // 1) All live-in galloc_buf tensors read in [i_win_start .. graph->n_nodes) not produced in [i_win_start .. reader).
+        // 2) All recurrent/conv state slices mutated in-place inside [i_win_start .. i_win_end).
+        const int i_win_start = orig_splits[s].i_start;
+        const int i_win_end   = orig_splits[s_end].i_end;
+        raw_ranges.clear();
+        bool spans_ok = true;
+        std::unordered_set<const ggml_tensor *> seen_live_in;
+        seen_live_in.reserve(64u);
+
+        auto add_tensor_span = [&](const ggml_tensor * t) {
+            if (!t || !spans_ok) return;
+            const ggml_tensor * r = qwen_unwrap_view_root(t);
+            if (!r || !r->buffer || ggml_backend_buffer_get_type(r->buffer) != vk_buft) return;
+            const size_t nb = ggml_nbytes(t);
+            if (nb == 0u) return;
+            const vk_subbuffer sb =
+                _Z24ggml_vk_tensor_subbufferPK23ggml_backend_vk_contextPK11ggml_tensorb(vk_ctx, t, true);
+            if (!sb.buffer || sb.offset + nb > sb.buffer->size) {
+                spans_ok = false;
+                return;
+            }
+            raw_ranges.push_back({ sb.buffer.get(), sb.buffer, sb.offset, sb.offset + nb });
+        };
+
+        for (int idx = i_win_start; idx < graph->n_nodes && spans_ok; ++idx) {
+            const ggml_tensor * node = graph->nodes[idx];
+            if (!node) continue;
+            if (idx < i_win_end) {
+                if (std::strncmp(node->name, "qwen_gdn_cs1_", 13) == 0 && node->src[3]) {
+                    add_tensor_span(node->src[3]);
+                } else if (std::strncmp(node->name, "qwen_gdn_ip_", 12) == 0 && node->src[6]) {
+                    add_tensor_span(node->src[6]);
+                } else if (node->op == GGML_OP_CPY && node->src[1]) {
+                    const ggml_tensor * dst_r = qwen_unwrap_view_root(node->src[1]);
+                    if (dst_r && dst_r->buffer && dst_r->buffer != galloc_buf &&
+                        ggml_backend_buffer_get_type(dst_r->buffer) == vk_buft &&
+                        ggml_backend_buffer_get_usage(dst_r->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+                        add_tensor_span(node->src[1]);
+                    }
+                }
+            }
+            for (int k = 0; k < GGML_MAX_SRC; ++k) {
+                const ggml_tensor * src = node->src[k];
+                if (!src) continue;
+                const ggml_tensor * r = qwen_unwrap_view_root(src);
+                if (!r || r->buffer != galloc_buf || seen_live_in.count(r) != 0u) continue;
+                const auto it_p = first_produced_idx.find(r);
+                const bool produced_in_tail =
+                    (it_p != first_produced_idx.end() && it_p->second >= i_win_start && it_p->second < idx);
+                if (!produced_in_tail) {
+                    seen_live_in.insert(r);
+                    add_tensor_span(r);
+                }
+            }
+        }
+
+        if (!spans_ok ||
+            !qwen_build_merged_ckpt_spans(raw_ranges, 0u, kQwenSpecWindowCkptBytes, ckpt_spans)) {
+            win_w = (win_w > 2u) ? (win_w / 2u) : 1u;
+            if (win_w > 1u) {
+                continue;
+            }
+            const enum ggml_status st = run_single_split_slice(s, n_splits - s);
+            if (st != GGML_STATUS_SUCCESS) {
+                *out_status = st;
+                return true;
+            }
+            for (int k = s; k < n_splits; ++k) {
+                if (meta[static_cast<size_t>(k)].eligible) {
+                    g_qwen_cont_single_splits.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+            s = n_splits;
+            continue;
+        }
+
+        qwen_record_ckpt_copies(vk_ctx, ckpt_spans, /*to_checkpoint=*/true);
+
+        struct ggml_cgraph merged_graph = ggml_graph_view(graph, i_win_start, i_win_end);
+        vk_ctx->last_total_flops = 0;
+        enum ggml_status ec = ggml_backend_graph_compute_async(vk_backend, &merged_graph);
+        if (ec != GGML_STATUS_SUCCESS) {
+            *out_status = ec;
+            return true;
+        }
+        ggml_backend_synchronize(vk_backend);
+        vk_ctx->last_total_flops = 0;
+        reset_desc_if_high();
+
+        const uint8_t * sel_base = static_cast<const uint8_t *>(g_qwen_spec_sel_buf->ptr);
+        int s_miss = -1;
+        bool trace_valid = true;
+        for (int s_chk = s; s_chk <= s_end; ++s_chk) {
+            const auto & m = meta[static_cast<size_t>(s_chk)];
+            if (!qwen_is_layer_traced(static_cast<unsigned>(m.il))) {
+                trace_valid = false;
+                s_miss = s_chk;
+                break;
+            }
+            const auto * ids_ptr = reinterpret_cast<const int32_t *>(
+                sel_base + static_cast<size_t>(m.il) * kQwenSpecSelStrideBytes);
+            if (!qwen_app_moe_check_all_hit_readonly(m.il, ids_ptr, m.n_ids)) {
+                s_miss = s_chk;
+                break;
+            }
+        }
+
+        if (s_miss < 0 && trace_valid) {
+            // 100% All-Hit window! Commit SLRU metadata on CPU with zero GPU syncs.
+            for (int s_chk = s; s_chk <= s_end; ++s_chk) {
+                const auto & m = meta[static_cast<size_t>(s_chk)];
+                const auto * ids_ptr = reinterpret_cast<const int32_t *>(
+                    sel_base + static_cast<size_t>(m.il) * kQwenSpecSelStrideBytes);
+                (void)qwen_app_moe_commit_all_hit_layer(
+                    vk_backend, m.il, m.slot_src, m.slot_dst, ids_ptr, m.n_ids);
+            }
+            g_qwen_cont_windows_all_hit.fetch_add(1, std::memory_order_relaxed);
+            g_qwen_cont_elided_syncs.fetch_add(static_cast<uint64_t>(s_end - s), std::memory_order_relaxed);
+            win_w = (win_w < 8u) ? 8u : 40u;
+            s = s_end + 1;
+            continue;
+        }
+
+        // Miss (or untraced fallback) at s_miss: restore pre-window GPU checkpoint cleanly and drop back to win_w = 1 until next 0-miss pass.
+        ++misses_this_pass;
+        g_qwen_cont_clean_pass_streak.store(0u, std::memory_order_relaxed);
+        g_qwen_cont_window_replays.fetch_add(1, std::memory_order_relaxed);
+        qwen_record_ckpt_copies(vk_ctx, ckpt_spans, /*to_checkpoint=*/false);
+
+        if (s_miss > s) {
+            // Replay confirmed all-hit prefix [s .. s_miss - 1] BEFORE refilling s_miss so s_miss eviction
+            // cannot overwrite any slot still read by [s .. s_miss - 1].
+            struct ggml_cgraph hit_prefix = ggml_graph_view(graph, i_win_start, orig_splits[s_miss - 1].i_end);
+            vk_ctx->last_total_flops = 0;
+            ec = ggml_backend_graph_compute_async(vk_backend, &hit_prefix);
+            if (ec != GGML_STATUS_SUCCESS) {
+                *out_status = ec;
+                return true;
+            }
+            ggml_backend_synchronize(vk_backend);
+            vk_ctx->last_total_flops = 0;
+            reset_desc_if_high();
+            for (int s_chk = s; s_chk < s_miss; ++s_chk) {
+                const auto & m = meta[static_cast<size_t>(s_chk)];
+                const auto * ids_ptr = reinterpret_cast<const int32_t *>(
+                    sel_base + static_cast<size_t>(m.il) * kQwenSpecSelStrideBytes);
+                (void)qwen_app_moe_commit_all_hit_layer(
+                    vk_backend, m.il, m.slot_src, m.slot_dst, ids_ptr, m.n_ids);
+            }
+            if (s_miss - 1 > s) {
+                g_qwen_cont_elided_syncs.fetch_add(static_cast<uint64_t>(s_miss - 1 - s), std::memory_order_relaxed);
+            }
+        } else {
+            ggml_backend_synchronize(vk_backend);
+        }
+
+        if (trace_valid && s_miss >= s) {
+            const auto & m_miss = meta[static_cast<size_t>(s_miss)];
+            const int32_t * miss_ids_ptr = reinterpret_cast<const int32_t *>(
+                sel_base + static_cast<size_t>(m_miss.il) * kQwenSpecSelStrideBytes);
+            std::array<int32_t, 16> miss_ids_copy{};
+            std::memcpy(miss_ids_copy.data(), miss_ids_ptr, m_miss.n_ids * sizeof(int32_t));
+            if (qwen_app_moe_refill_and_publish_layer(
+                    vk_backend, m_miss.il, m_miss.slot_src, m_miss.slot_dst, miss_ids_copy.data(), m_miss.n_ids)) {
+                vk_ctx->last_total_flops = 0;
+                ec = ggml_backend_graph_compute_async(vk_backend, &orig_splits[s_miss].graph);
+                if (ec != GGML_STATUS_SUCCESS) {
+                    *out_status = ec;
+                    return true;
+                }
+                win_w = 1u;
+                s = s_miss + 1;
+                continue;
+            }
+        }
+
+        // Fallback: execute s_miss via upstream single-split runner.
+        const enum ggml_status st = run_single_split_slice(s_miss, 1);
+        if (st != GGML_STATUS_SUCCESS) {
+            *out_status = st;
+            return true;
+        }
+        win_w = 1u;
+        s = s_miss + 1;
+    }
+
+    g_qwen_cont_window_width.store(win_w, std::memory_order_relaxed);
+    *out_status = GGML_STATUS_SUCCESS;
+    return true;
 }

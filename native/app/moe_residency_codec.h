@@ -30,7 +30,7 @@ struct QwenMoeResidencyHeader {
 };
 
 inline constexpr char kQwenMoeResidencyMagic[8] = {'Q', '4', 'M', 'O', 'E', 'R', '0', '1'};
-inline constexpr std::uint32_t kMaxMoeResidencyEntries = 10240u;
+inline constexpr std::uint32_t kMaxMoeResidencyEntries = 10496u;
 inline constexpr std::uint32_t kMoeResidencyProtectedBit = 0x40000000u;
 inline constexpr std::uint32_t kMoeResidencyKeyMask = 0x3fffffffu;
 
@@ -139,10 +139,18 @@ inline bool qwen_moe_residency_read_entries_with(
         };
 
         QwenMoeResidencyHeader hdr{};
+        const auto layers_compat = [&](std::uint32_t file_layers) noexcept -> bool {
+            if (file_layers == expected_layers) return true;
+            if (expected_expert == 256u && (file_layers == 40u || file_layers == 41u) &&
+                (expected_layers == 40u || expected_layers == 41u)) {
+                return true;
+            }
+            return false;
+        };
         if (!read_all(&hdr, sizeof(hdr)) ||
             std::memcmp(hdr.magic, kQwenMoeResidencyMagic, 8) != 0 ||
             hdr.version != 1u ||
-            hdr.n_layers != expected_layers ||
+            !layers_compat(hdr.n_layers) ||
             hdr.n_expert != expected_expert ||
             hdr.count == 0u || hdr.count > kMaxMoeResidencyEntries) {
             close_fn(fd);

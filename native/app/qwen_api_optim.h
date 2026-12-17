@@ -6,6 +6,9 @@
 
 #include "llama.h"
 #include "llama-batch.h"
+#if __has_include("llama-ext.h")
+#include "llama-ext.h"
+#endif
 #include "llama_engine.h"
 
 #include <algorithm>
@@ -20,6 +23,9 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 
 #if defined(_WIN32)
 #include <direct.h>
@@ -41,7 +47,12 @@
 
 #if defined(__ELF__)
 extern "C" void qwen_load_tail_select(bool) __attribute__((weak));
+extern "C" void qwen_checkpoint_trial_select(unsigned) __attribute__((weak));
+extern "C" void qwen_vk_begin_batched_buffer_copy() noexcept __attribute__((weak));
+extern "C" void qwen_vk_flush_batched_buffer_copy() noexcept __attribute__((weak));
+extern "C" void qwen_reset_vk_serialized_flops_cap() noexcept __attribute__((weak));
 #endif
+extern "C" void qwen_app_protection_commit();
 
 namespace qwen_api_opt {
 
@@ -52,6 +63,9 @@ inline void enable_single_submit_decode_tail() noexcept {
 #if defined(__ELF__)
     if (qwen_load_tail_select) {
         qwen_load_tail_select(true);
+    }
+    if (qwen_checkpoint_trial_select) {
+        qwen_checkpoint_trial_select(2u);
     }
 #endif
 }
@@ -261,6 +275,8 @@ struct PrefixSlot {
     }
     llama_pos min_pos = -1;
     llama_pos max_pos = -1;
+    std::vector<std::uint8_t> mtp_state;
+    std::vector<float> mtp_pending_h;
 
     void invalidate() noexcept {
         valid = false;
@@ -275,12 +291,16 @@ struct PrefixSlot {
         logits_count = 0;
         min_pos = -1;
         max_pos = -1;
+        mtp_state.clear();
+        mtp_pending_h.clear();
     }
 
     void clear_all() noexcept {
         invalidate();
         state_buf.reset();
         logits_buf.reset();
+        std::vector<std::uint8_t>().swap(mtp_state);
+        std::vector<float>().swap(mtp_pending_h);
     }
 };
 
@@ -301,6 +321,362 @@ struct PrefixCacheStats {
     std::uint64_t ssd_indexed_entries = 0;
     double last_ssd_load_ms = 0.0;
     double last_ssd_save_ms = 0.0;
+};
+
+struct BatchedDeviceCopyGuard {
+    BatchedDeviceCopyGuard() noexcept {
+#if defined(__ELF__)
+        if (qwen_vk_begin_batched_buffer_copy) qwen_vk_begin_batched_buffer_copy();
+#endif
+    }
+    ~BatchedDeviceCopyGuard() {
+#if defined(__ELF__)
+        if (qwen_vk_flush_batched_buffer_copy) qwen_vk_flush_batched_buffer_copy();
+#endif
+    }
+    BatchedDeviceCopyGuard(const BatchedDeviceCopyGuard &) = delete;
+    BatchedDeviceCopyGuard & operator=(const BatchedDeviceCopyGuard &) = delete;
+};
+
+struct MtpSpeculativeStats {
+    bool configured = false;
+    bool active = false;
+    std::uint64_t drafts = 0;
+    std::uint64_t accepted = 0;
+    std::uint64_t rejected = 0;
+    std::uint64_t gpu_rollbacks = 0;
+    std::uint64_t recovery_batches = 0;
+    std::uint64_t fallback_requests = 0;
+};
+
+class MtpSpeculativeDecoder {
+public:
+    llama_model * model_ = nullptr;
+    llama_context * ctx_tgt_ = nullptr;
+    llama_context * ctx_dft_ = nullptr;
+    const llama_vocab * vocab_ = nullptr;
+    llama_batch_ext * batch_tgt_ = nullptr;
+    llama_batch_ext * batch_dft_ = nullptr;
+    std::size_t n_embd_out_ = 0;
+    int n_vocab_ = 0;
+    std::vector<float> pending_h_;
+    std::vector<float> h0_scratch_;
+    std::vector<float> h1_scratch_;
+    std::vector<std::uint8_t> recr_meta_;
+    std::size_t recr_meta_size_ = 0;
+    llama_pos synced_pos_ = -1;
+    MtpSpeculativeStats stats_{};
+
+    MtpSpeculativeDecoder() = default;
+    ~MtpSpeculativeDecoder() { shutdown(); }
+    MtpSpeculativeDecoder(const MtpSpeculativeDecoder &) = delete;
+    MtpSpeculativeDecoder & operator=(const MtpSpeculativeDecoder &) = delete;
+
+    void shutdown() noexcept {
+#if __has_include("llama-ext.h")
+        if (batch_dft_) { llama_batch_ext_free(batch_dft_); batch_dft_ = nullptr; }
+        if (batch_tgt_) { llama_batch_ext_free(batch_tgt_); batch_tgt_ = nullptr; }
+        if (ctx_dft_) { llama_free(ctx_dft_); ctx_dft_ = nullptr; }
+#endif
+        ctx_tgt_ = nullptr;
+        model_ = nullptr;
+        vocab_ = nullptr;
+        synced_pos_ = -1;
+        stats_.active = false;
+    }
+
+    bool init(llama_model * model, llama_context * ctx_tgt,
+              std::uint32_t n_ctx, std::uint32_t prefill_tokens, bool enable_cfg) noexcept {
+        stats_.configured = enable_cfg;
+        if (!enable_cfg || !model || !ctx_tgt) return false;
+#if __has_include("llama-ext.h")
+        if (llama_model_n_layer_nextn(model) <= 0) return false;
+        const int32_t embd_out = llama_model_n_embd_out(model);
+        const llama_vocab * vocab = llama_model_get_vocab(model);
+        const int nv = vocab ? llama_vocab_n_tokens(vocab) : 0;
+        if (embd_out <= 0 || nv <= 0) return false;
+        try {
+            auto dft_params = llama_context_default_params();
+            dft_params.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+            dft_params.n_ctx = n_ctx;
+            dft_params.n_batch = std::max<std::uint32_t>(prefill_tokens, 256u);
+            dft_params.n_ubatch = prefill_tokens;
+            dft_params.n_seq_max = 1;
+            dft_params.n_rs_seq = 0;
+            dft_params.n_outputs_max = 2u;
+            dft_params.n_threads = dft_params.n_threads_batch = 6;
+            dft_params.offload_kqv = true;
+            dft_params.op_offload = true;
+            dft_params.moe_cache_size = 0;
+            dft_params.no_perf = false;
+            dft_params.type_k = dft_params.type_v = GGML_TYPE_F16;
+
+            ctx_dft_ = llama_init_from_model(model, dft_params);
+            if (!ctx_dft_) return false;
+            batch_tgt_ = llama_batch_ext_init(ctx_tgt);
+            batch_dft_ = llama_batch_ext_init(ctx_dft_);
+            if (!batch_tgt_ || !batch_dft_) {
+                shutdown();
+                return false;
+            }
+            llama_set_embeddings_nextn(ctx_tgt, true, /*masked=*/false);
+
+            model_ = model;
+            ctx_tgt_ = ctx_tgt;
+            vocab_ = vocab;
+            n_embd_out_ = static_cast<std::size_t>(embd_out);
+            n_vocab_ = nv;
+            pending_h_.assign(n_embd_out_, 0.0f);
+            h0_scratch_.assign(n_embd_out_, 0.0f);
+            h1_scratch_.assign(n_embd_out_, 0.0f);
+            recr_meta_.reserve(8192u);
+            synced_pos_ = -1;
+            stats_.active = true;
+            return true;
+        } catch (...) {
+            shutdown();
+            return false;
+        }
+#else
+        (void)n_ctx;
+        (void)prefill_tokens;
+        return false;
+#endif
+    }
+
+    bool active() const noexcept { return stats_.active && ctx_dft_ != nullptr; }
+    bool is_synced_at(llama_pos pos) const noexcept { return active() && synced_pos_ == pos; }
+    void mark_unsynced() noexcept { synced_pos_ = -1; }
+
+    void reset_for_fresh_prompt() noexcept {
+        if (!active()) return;
+        llama_memory_clear(llama_get_memory(ctx_dft_), true);
+        std::fill(pending_h_.begin(), pending_h_.end(), 0.0f);
+        synced_pos_ = 0;
+    }
+
+    bool on_target_prefill_chunk(const llama_token * tokens, std::uint32_t count, llama_pos pos) noexcept {
+#if __has_include("llama-ext.h")
+        if (!active() || !tokens || count == 0 || synced_pos_ != pos) {
+            synced_pos_ = -1;
+            return false;
+        }
+        const float * h_tgt = llama_get_embeddings_nextn(ctx_tgt_);
+        if (!h_tgt) {
+            synced_pos_ = -1;
+            return false;
+        }
+        llama_batch_ext_clear(batch_dft_);
+        for (std::uint32_t k = 0; k < count; ++k) {
+            const int32_t idx = llama_batch_ext_add_token(batch_dft_, 0, tokens[k]);
+            const llama_pos p = pos + llama_pos(k);
+            const float * h_row = (k == 0) ? pending_h_.data() : (h_tgt + std::size_t(k - 1) * n_embd_out_);
+            const llama_embd embd_st{ h_row, 1u, n_embd_out_ };
+            if (idx < 0 ||
+                !llama_batch_ext_set_pos(batch_dft_, idx, &p) ||
+                !llama_batch_ext_set_output_logits(batch_dft_, idx, false) ||
+                !llama_batch_ext_set_embd_state(batch_dft_, idx, embd_st)) {
+                synced_pos_ = -1;
+                return false;
+            }
+        }
+        if (llama_process(ctx_dft_, LLAMA_PROCESS_TYPE_DECODE, batch_dft_) != 0) {
+            synced_pos_ = -1;
+            return false;
+        }
+        llama_synchronize(ctx_dft_);
+        std::memcpy(pending_h_.data(), h_tgt + std::size_t(count - 1) * n_embd_out_, n_embd_out_ * sizeof(float));
+        synced_pos_ = pos + llama_pos(count);
+        return true;
+#else
+        (void)tokens; (void)count; (void)pos;
+        return false;
+#endif
+    }
+
+    void capture_slot(std::vector<std::uint8_t> & out_state, std::vector<float> & out_h, llama_pos expected_pos) noexcept {
+        out_state.clear();
+        out_h.clear();
+        if (!is_synced_at(expected_pos) || expected_pos <= 0) return;
+        try {
+            const std::size_t sz = llama_state_seq_get_size_ext(ctx_dft_, 0, LLAMA_STATE_SEQ_FLAGS_NONE);
+            if (sz == 0) return;
+            out_state.resize(sz);
+            const std::size_t got = llama_state_seq_get_data_ext(ctx_dft_, out_state.data(), sz, 0, LLAMA_STATE_SEQ_FLAGS_NONE);
+            llama_synchronize(ctx_dft_);
+            if (got != sz) {
+                out_state.clear();
+                return;
+            }
+            out_h = pending_h_;
+        } catch (...) {
+            out_state.clear();
+            out_h.clear();
+        }
+    }
+
+    bool restore_slot(const std::vector<std::uint8_t> & in_state, const std::vector<float> & in_h, llama_pos restored_pos) noexcept {
+        if (!active()) return false;
+        if (in_state.empty() || in_h.size() != n_embd_out_ || restored_pos <= 0) {
+            mark_unsynced();
+            return false;
+        }
+        try {
+            const auto mem = llama_get_memory(ctx_dft_);
+            llama_memory_clear(mem, true);
+            const std::size_t got = llama_state_seq_set_data_ext(ctx_dft_, in_state.data(), in_state.size(), 0, LLAMA_STATE_SEQ_FLAGS_NONE);
+            llama_synchronize(ctx_dft_);
+            if (got != in_state.size() || llama_memory_seq_pos_max(mem, 0) != restored_pos - 1) {
+                llama_memory_clear(mem, true);
+                mark_unsynced();
+                return false;
+            }
+            pending_h_ = in_h;
+            synced_pos_ = restored_pos;
+            return true;
+        } catch (...) {
+            mark_unsynced();
+            return false;
+        }
+    }
+
+    bool snapshot_target_recurrent() noexcept {
+#if __has_include("llama-ext.h")
+        if (!ctx_tgt_) return false;
+        try {
+            constexpr llama_state_seq_flags kFlags =
+                LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | LLAMA_STATE_SEQ_FLAGS_ON_DEVICE;
+            const std::size_t sz = llama_state_seq_get_size_ext(ctx_tgt_, 0, kFlags);
+            if (sz == 0) return false;
+            if (recr_meta_.size() < sz) recr_meta_.resize(sz);
+            llama_synchronize(ctx_tgt_);
+            const std::size_t got = llama_state_seq_get_data_ext(ctx_tgt_, recr_meta_.data(), sz, 0, kFlags);
+            if (got != sz) {
+                recr_meta_size_ = 0;
+                return false;
+            }
+            recr_meta_size_ = sz;
+            return true;
+        } catch (...) {
+            recr_meta_size_ = 0;
+            return false;
+        }
+#else
+        return false;
+#endif
+    }
+
+    bool restore_target_recurrent(llama_pos trim_from_pos) noexcept {
+#if __has_include("llama-ext.h")
+        if (!ctx_tgt_ || recr_meta_size_ == 0 || recr_meta_.size() < recr_meta_size_) return false;
+        try {
+            constexpr llama_state_seq_flags kFlags =
+                LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | LLAMA_STATE_SEQ_FLAGS_ON_DEVICE;
+            llama_synchronize(ctx_tgt_);
+            const std::size_t got = llama_state_seq_set_data_ext(ctx_tgt_, recr_meta_.data(), recr_meta_size_, 0, kFlags);
+            if (got != recr_meta_size_) return false;
+            if (!llama_memory_seq_rm(llama_get_memory(ctx_tgt_), 0, trim_from_pos, -1)) return false;
+            ++stats_.gpu_rollbacks;
+            return true;
+        } catch (...) {
+            return false;
+        }
+#else
+        (void)trim_from_pos;
+        return false;
+#endif
+    }
+
+#if defined(__x86_64__) || defined(_M_X64)
+    __attribute__((target("avx2")))
+    static llama_token greedy_argmax_avx2(const float * logits, int count) {
+        const __m256i exp_mask = _mm256_set1_epi32(0x7F800000);
+        __m256i bad_acc = _mm256_setzero_si256();
+        __m256 vmax = _mm256_loadu_ps(logits);
+        bad_acc = _mm256_or_si256(
+            bad_acc,
+            _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_castps_si256(vmax), exp_mask), exp_mask));
+        __m256i vidx = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+        __m256i cur_idx = vidx;
+        const __m256i step_idx = _mm256_set1_epi32(8);
+
+        int i = 8;
+        for (; i + 8 <= count; i += 8) {
+            cur_idx = _mm256_add_epi32(cur_idx, step_idx);
+            const __m256 v = _mm256_loadu_ps(logits + i);
+            bad_acc = _mm256_or_si256(
+                bad_acc,
+                _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_castps_si256(v), exp_mask), exp_mask));
+            const __m256 gt = _mm256_cmp_ps(v, vmax, _CMP_GT_OQ);
+            vmax = _mm256_blendv_ps(vmax, v, gt);
+            vidx = _mm256_blendv_epi8(vidx, cur_idx, _mm256_castps_si256(gt));
+        }
+        if (!_mm256_testz_si256(bad_acc, bad_acc)) {
+            throw std::runtime_error("Non-finite model logits");
+        }
+        alignas(32) float vals[8];
+        alignas(32) int32_t idxs[8];
+        _mm256_store_ps(vals, vmax);
+        _mm256_store_si256(reinterpret_cast<__m256i *>(idxs), vidx);
+
+        float best_val = vals[0];
+        int best_id = idxs[0];
+        for (int k = 1; k < 8; ++k) {
+            if (vals[k] > best_val || (vals[k] == best_val && idxs[k] < best_id)) {
+                best_val = vals[k];
+                best_id = idxs[k];
+            }
+        }
+        for (; i < count; ++i) {
+            const float v = logits[i];
+            if (!std::isfinite(v)) throw std::runtime_error("Non-finite model logits");
+            if (v > best_val) {
+                best_val = v;
+                best_id = i;
+            }
+        }
+        return static_cast<llama_token>(best_id);
+    }
+#endif
+
+    static llama_token greedy_argmax(const float * logits, int count) {
+        if (!logits || count <= 0) throw std::runtime_error("Missing logits for greedy argmax");
+#if defined(__x86_64__) || defined(_M_X64)
+        if (count >= 16) {
+            return greedy_argmax_avx2(logits, count);
+        }
+#endif
+        float best_val = logits[0];
+        if (!std::isfinite(best_val)) throw std::runtime_error("Non-finite model logits");
+        int best_id = 0;
+        for (int i = 1; i < count; ++i) {
+            const float v = logits[i];
+            if (!std::isfinite(v)) throw std::runtime_error("Non-finite model logits");
+            if (v > best_val) {
+                best_val = v;
+                best_id = i;
+            }
+        }
+        return static_cast<llama_token>(best_id);
+    }
+
+    std::string render_piece(llama_token id) const {
+#if __has_include("llama-ext.h")
+        std::string piece(256, '\0');
+        int size = llama_token_to_piece(vocab_, id, piece.data(), int(piece.size()), 0, true);
+        if (size < 0) {
+            if (size < -(1 << 20)) throw std::runtime_error("Token piece exceeds output bound");
+            piece.resize(std::size_t(-size));
+            size = llama_token_to_piece(vocab_, id, piece.data(), int(piece.size()), 0, true);
+        }
+        if (size < 0 || std::size_t(size) > piece.size()) throw std::runtime_error("Token rendering failed");
+        piece.resize(std::size_t(size));
+        return piece;
+#else
+        (void)id;
+        return {};
+#endif
+    }
 };
 
 } // namespace qwen_api_opt
@@ -382,6 +758,8 @@ struct PrefixCacheHelper {
         if (!dst.state_buf.ensure(bytes, kMinDirectReserveBytes)) return false;
         try {
             dst.tokens = src.tokens;
+            dst.mtp_state = src.mtp_state;
+            dst.mtp_pending_h = src.mtp_pending_h;
         } catch (...) {
             return false;
         }
@@ -406,6 +784,9 @@ struct PrefixCacheHelper {
     std::vector<llama_token> tmp_turn_tokens;
     int active_full_idx_ = -1;
     int active_turn_idx_ = -1;
+    qwen_api_opt::MtpSpeculativeDecoder * mtp_ = nullptr;
+
+    void bind_mtp(qwen_api_opt::MtpSpeculativeDecoder * mtp) noexcept { mtp_ = mtp; }
 
     static constexpr std::size_t kMaxSsdSlots = 12;
     static constexpr char kSsdPrefixMagic[8] = {'Q', '4', 'P', 'X', 'S', 'S', 'D', '1'};
@@ -965,6 +1346,9 @@ struct PrefixCacheHelper {
         slot.canonical_32 = canonical_32;
         slot.kind = kind;
         slot.last_used = ++lru_tick_;
+        if (mtp_) {
+            mtp_->capture_slot(slot.mtp_state, slot.mtp_pending_h, llama_pos(pos_len));
+        }
         slot.valid = true;
         ++stats.captures;
         if (kind == 3) ++stats.turn_end_captures;
@@ -1159,6 +1543,9 @@ struct PrefixCacheHelper {
             return false;
         }
         slot.last_used = ++lru_tick_;
+        if (mtp_) {
+            (void)mtp_->restore_slot(slot.mtp_state, slot.mtp_pending_h, llama_pos(slot.tokens.size()));
+        }
         stats.last_restore_ms = double(profile_elapsed_ns(t0)) / 1e6;
         return true;
     }
@@ -1296,6 +1683,7 @@ struct PrefixCacheHelper {
             if (!restored_partial) {
                 llama_memory_clear(llama_get_memory(engine.context_), true);
                 llama_sampler_reset(engine.sampler_);
+                if (mtp_) mtp_->reset_for_fresh_prompt();
                 engine.restored_logits_active_ = false;
                 engine.position_ = 0;
                 engine.pending_ = LLAMA_TOKEN_NULL;
@@ -1377,6 +1765,9 @@ struct PrefixCacheHelper {
                     qwen_api_opt::PrefillGuard pg(count, is_final_prompt_step);
                     engine.process_batch(engine.prompt_.data() + i, count, engine.position_);
                 }
+                if (mtp_) {
+                    (void)mtp_->on_target_prefill_chunk(engine.prompt_.data() + i, count, engine.position_);
+                }
                 engine.position_ += count;
                 i += count;
                 if (want_prefix_capture && std::size_t(engine.position_) == snap_pos) {
@@ -1417,13 +1808,56 @@ struct PrefixCacheHelper {
             if (pmin < 0 || pmax < pmin || pmax < llama_pos(prompt_len)) {
                 return false;
             }
-            const std::size_t total_len = std::size_t(pmax) + 1;
+            std::size_t total_len = std::size_t(pmax) + 1;
             if (total_len > std::size_t(engine.position_)) {
                 return false;
             }
-            const std::size_t in_mem_gen = total_len - prompt_len;
+            std::size_t in_mem_gen = total_len - prompt_len;
             if (in_mem_gen == 0 || in_mem_gen > generated_ids.size()) {
                 return false;
+            }
+            // When MTP finishes on a 2-token accept step, generated_ids holds one extra already-emitted token
+            // not yet committed to KV/GDN state (e.g. prompt=77 + 126=203 -> +1 token reaches kpool-aligned 204).
+            if (!is_kpool_aligned(total_len) && in_mem_gen < generated_ids.size() &&
+                is_kpool_aligned(total_len + 1) && total_len + 5 < context_tokens) {
+#if __has_include("llama-ext.h")
+                if (mtp_ && mtp_->batch_tgt_) {
+                    const llama_token extra_tok = generated_ids[in_mem_gen];
+                    const llama_pos extra_pos = llama_pos(total_len);
+                    const bool was_mtp_synced = mtp_->is_synced_at(extra_pos);
+                    llama_batch_ext_clear(mtp_->batch_tgt_);
+                    const int32_t idx_t = llama_batch_ext_add_token(mtp_->batch_tgt_, 0, extra_tok);
+                    if (idx_t >= 0 &&
+                        llama_batch_ext_set_pos(mtp_->batch_tgt_, idx_t, &extra_pos) &&
+                        llama_batch_ext_set_output_logits(mtp_->batch_tgt_, idx_t, false) &&
+                        llama_process(engine.context_, LLAMA_PROCESS_TYPE_DECODE, mtp_->batch_tgt_) == 0) {
+                        llama_synchronize(engine.context_);
+                        qwen_app_protection_commit();
+                        engine.position_ = extra_pos + 1;
+                        if (was_mtp_synced) {
+                            const float * h_ex = llama_get_embeddings_nextn_ith(engine.context_, 0);
+                            llama_batch_ext_clear(mtp_->batch_dft_);
+                            const int32_t idx_d = llama_batch_ext_add_token(mtp_->batch_dft_, 0, extra_tok);
+                            const llama_embd embd_d{ mtp_->pending_h_.data(), 1u, mtp_->n_embd_out_ };
+                            if (h_ex && idx_d >= 0 &&
+                                llama_batch_ext_set_pos(mtp_->batch_dft_, idx_d, &extra_pos) &&
+                                llama_batch_ext_set_output_logits(mtp_->batch_dft_, idx_d, false) &&
+                                llama_batch_ext_set_embd_state(mtp_->batch_dft_, idx_d, embd_d) &&
+                                llama_process(mtp_->ctx_dft_, LLAMA_PROCESS_TYPE_DECODE, mtp_->batch_dft_) == 0) {
+                                llama_synchronize(mtp_->ctx_dft_);
+                                std::memcpy(mtp_->pending_h_.data(), h_ex, mtp_->n_embd_out_ * sizeof(float));
+                                mtp_->synced_pos_ = extra_pos + 1;
+                            } else {
+                                mtp_->mark_unsynced();
+                            }
+                        } else {
+                            mtp_->mark_unsynced();
+                        }
+                        ++total_len;
+                        ++in_mem_gen;
+                    }
+                }
+#endif
             }
             if (total_len + 4 >= context_tokens || total_len > llama_n_ctx(engine.context_)) {
                 return false;
@@ -1454,6 +1888,325 @@ struct PrefixCacheHelper {
         } catch (...) {
             return false;
         }
+    }
+
+    template <typename CancelFn, typename EmitFn>
+    static bool generate_with_mtp(
+        LlamaEngine & engine,
+        qwen_api_opt::MtpSpeculativeDecoder & mtp,
+        std::uint32_t max_out,
+        std::uint32_t n_ctx_live,
+        CancelFn && is_cancelled,
+        EmitFn && emit_token,
+        bool & stopped_eos,
+        bool & stopped_cancel)
+    {
+#if __has_include("llama-ext.h")
+        engine.require_healthy();
+        const llama_pos prompt_len = llama_pos(engine.prompt_.size());
+        if (!engine.ready_ || !mtp.is_synced_at(prompt_len) || max_out == 0) {
+            return false;
+        }
+        try {
+            const float * init_logits = engine.effective_logits();
+            if (!init_logits) return false;
+
+            std::uint32_t generated = 0;
+            auto try_emit = [&](llama_token tok, llama_pos tgt_pos_if_eos_trim) -> bool {
+                if (llama_vocab_is_eog(mtp.vocab_, tok)) {
+                    if (tgt_pos_if_eos_trim >= 0) {
+                        (void)mtp.restore_target_recurrent(tgt_pos_if_eos_trim);
+                        engine.position_ = tgt_pos_if_eos_trim;
+                    }
+                    stopped_eos = true;
+                    return false;
+                }
+                std::string piece = mtp.render_piece(tok);
+                ++generated;
+                emit_token(tok, piece);
+                if (is_cancelled()) {
+                    stopped_cancel = true;
+                    return false;
+                }
+                return generated < max_out;
+            };
+
+            const llama_token t_0 = qwen_api_opt::MtpSpeculativeDecoder::greedy_argmax(init_logits, mtp.n_vocab_);
+            engine.restored_logits_active_ = false;
+            engine.pending_ = LLAMA_TOKEN_NULL;
+            engine.position_ = prompt_len;
+            if (!try_emit(t_0, -1)) {
+                return true;
+            }
+
+            struct DftPendingItem {
+                llama_token tok;
+                llama_pos pos;
+                const float * h_ptr;
+            };
+            std::array<DftPendingItem, 2> dft_q{};
+            std::size_t dft_q_len = 1;
+            dft_q[0] = { t_0, prompt_len, mtp.pending_h_.data() };
+
+            llama_pos cur_pos = prompt_len;
+            llama_token pending_tok = t_0;
+
+            auto run_target_batch = [&](const llama_token * toks, const bool * outs, std::uint32_t cnt, llama_pos base_pos) {
+                engine.guard();
+#if defined(__ELF__)
+                if (qwen_reset_vk_serialized_flops_cap) qwen_reset_vk_serialized_flops_cap();
+#endif
+                llama_batch_ext_clear(mtp.batch_tgt_);
+                for (std::uint32_t k = 0; k < cnt; ++k) {
+                    const int32_t idx = llama_batch_ext_add_token(mtp.batch_tgt_, 0, toks[k]);
+                    const llama_pos p = base_pos + llama_pos(k);
+                    if (idx < 0 ||
+                        !llama_batch_ext_set_pos(mtp.batch_tgt_, idx, &p) ||
+                        !llama_batch_ext_set_output_logits(mtp.batch_tgt_, idx, outs[k])) {
+                        throw std::runtime_error("MTP target batch setup failed");
+                    }
+                }
+                if (llama_process(engine.context_, LLAMA_PROCESS_TYPE_DECODE, mtp.batch_tgt_) != 0) {
+                    throw std::runtime_error("MTP target decode failed");
+                }
+                llama_synchronize(engine.context_);
+                if (engine.gpu_checkpoint_) engine.gpu_checkpoint_();
+                qwen_app_protection_commit();
+                engine.guard();
+            };
+
+            while (generated < max_out) {
+                if (is_cancelled()) {
+                    stopped_cancel = true;
+                    break;
+                }
+                const std::uint32_t rem = max_out - generated;
+                if (rem == 1u || std::uint64_t(cur_pos) + 2u > n_ctx_live) {
+                    if (std::uint64_t(cur_pos) + 1u > n_ctx_live) {
+                        throw std::runtime_error("Context exhausted during MTP final step");
+                    }
+                    if (dft_q_len > 0) {
+                        llama_batch_ext_clear(mtp.batch_dft_);
+                        bool dft_ok = true;
+                        for (std::size_t q = 0; q < dft_q_len; ++q) {
+                            const int32_t idx = llama_batch_ext_add_token(mtp.batch_dft_, 0, dft_q[q].tok);
+                            const llama_pos p = dft_q[q].pos;
+                            const llama_embd embd_st{ dft_q[q].h_ptr, 1u, mtp.n_embd_out_ };
+                            if (idx < 0 ||
+                                !llama_batch_ext_set_pos(mtp.batch_dft_, idx, &p) ||
+                                !llama_batch_ext_set_output_logits(mtp.batch_dft_, idx, false) ||
+                                !llama_batch_ext_set_embd_state(mtp.batch_dft_, idx, embd_st)) {
+                                dft_ok = false;
+                                break;
+                            }
+                        }
+                        if (dft_ok && llama_process(mtp.ctx_dft_, LLAMA_PROCESS_TYPE_DECODE, mtp.batch_dft_) == 0) {
+                            llama_synchronize(mtp.ctx_dft_);
+                            dft_q_len = 0;
+                        } else {
+                            mtp.mark_unsynced();
+                        }
+                    }
+                    const bool out1 = true;
+                    run_target_batch(&pending_tok, &out1, 1u, cur_pos);
+                    const float * lg = llama_get_logits_ith(engine.context_, 0);
+                    const float * h_fin = llama_get_embeddings_nextn_ith(engine.context_, 0);
+                    if (h_fin) {
+                        std::memcpy(mtp.pending_h_.data(), h_fin, mtp.n_embd_out_ * sizeof(float));
+                    }
+                    ++cur_pos;
+                    engine.position_ = cur_pos;
+                    const llama_token t_last = qwen_api_opt::MtpSpeculativeDecoder::greedy_argmax(lg, mtp.n_vocab_);
+                    (void)try_emit(t_last, -1);
+                    break;
+                }
+
+                // Step A: Advance 1-layer GPU-resident MTP draft head (1 or 2 queued entries) and draft d_1.
+                llama_batch_ext_clear(mtp.batch_dft_);
+                int32_t last_dft_idx = -1;
+                for (std::size_t q = 0; q < dft_q_len; ++q) {
+                    const bool is_last = (q + 1 == dft_q_len);
+                    const int32_t idx = llama_batch_ext_add_token(mtp.batch_dft_, 0, dft_q[q].tok);
+                    const llama_pos p = dft_q[q].pos;
+                    const llama_embd embd_st{ dft_q[q].h_ptr, 1u, mtp.n_embd_out_ };
+                    if (idx < 0 ||
+                        !llama_batch_ext_set_pos(mtp.batch_dft_, idx, &p) ||
+                        !llama_batch_ext_set_output_logits(mtp.batch_dft_, idx, is_last) ||
+                        !llama_batch_ext_set_embd_state(mtp.batch_dft_, idx, embd_st)) {
+                        throw std::runtime_error("MTP draft batch setup failed");
+                    }
+                    last_dft_idx = idx;
+                }
+                if (llama_process(mtp.ctx_dft_, LLAMA_PROCESS_TYPE_DECODE, mtp.batch_dft_) != 0) {
+                    throw std::runtime_error("MTP draft decode failed");
+                }
+                llama_synchronize(mtp.ctx_dft_);
+                dft_q_len = 0;
+
+                const float * dft_logits = llama_get_logits_ith(mtp.ctx_dft_, last_dft_idx);
+                const llama_token d_1 = qwen_api_opt::MtpSpeculativeDecoder::greedy_argmax(dft_logits, mtp.n_vocab_);
+                ++mtp.stats_.drafts;
+
+                // Step B: Batched GPU recurrent snapshot + Width-2 target verification [pending_tok @ cur_pos, d_1 @ cur_pos+1].
+                if (!mtp.snapshot_target_recurrent()) {
+                    // Fallback to 1-token step if device snapshot unavailable.
+                    const bool out1 = true;
+                    run_target_batch(&pending_tok, &out1, 1u, cur_pos);
+                    const float * lg = llama_get_logits_ith(engine.context_, 0);
+                    const float * h0 = llama_get_embeddings_nextn_ith(engine.context_, 0);
+                    if (!h0) throw std::runtime_error("Missing nextn embedding on 1-token fallback");
+                    std::memcpy(mtp.pending_h_.data(), h0, mtp.n_embd_out_ * sizeof(float));
+                    ++cur_pos;
+                    engine.position_ = cur_pos;
+                    const llama_token t_1 = qwen_api_opt::MtpSpeculativeDecoder::greedy_argmax(lg, mtp.n_vocab_);
+                    if (!try_emit(t_1, -1)) break;
+                    pending_tok = t_1;
+                    dft_q[0] = { t_1, cur_pos, mtp.pending_h_.data() };
+                    dft_q_len = 1;
+                    continue;
+                }
+
+                const llama_token pair_toks[2] = { pending_tok, d_1 };
+                const bool pair_outs[2] = { true, true };
+                run_target_batch(pair_toks, pair_outs, 2u, cur_pos);
+
+                const float * lg0 = llama_get_logits_ith(engine.context_, 0);
+                const float * lg1 = llama_get_logits_ith(engine.context_, 1);
+                const float * h0_ptr = llama_get_embeddings_nextn_ith(engine.context_, 0);
+                const float * h1_ptr = llama_get_embeddings_nextn_ith(engine.context_, 1);
+                if (!lg0 || !lg1 || !h0_ptr || !h1_ptr) {
+                    throw std::runtime_error("Missing Width-2 verification logits or nextn embeddings");
+                }
+
+                const llama_token t_1 = qwen_api_opt::MtpSpeculativeDecoder::greedy_argmax(lg0, mtp.n_vocab_);
+                if (t_1 == d_1) {
+                    // Lossless ACCEPT! Emit t_1 AND bonus token t_2 from 1 single 40-layer trunk forward pass.
+                    ++mtp.stats_.accepted;
+                    std::memcpy(mtp.h0_scratch_.data(), h0_ptr, mtp.n_embd_out_ * sizeof(float));
+                    std::memcpy(mtp.h1_scratch_.data(), h1_ptr, mtp.n_embd_out_ * sizeof(float));
+                    std::memcpy(mtp.pending_h_.data(), mtp.h1_scratch_.data(), mtp.n_embd_out_ * sizeof(float));
+
+                    if (llama_vocab_is_eog(mtp.vocab_, t_1)) {
+                        // Trim speculative d_1 @ cur_pos+1; roll back to cur_pos and commit pending_tok @ cur_pos cleanly or stop.
+                        (void)mtp.restore_target_recurrent(cur_pos);
+                        engine.position_ = cur_pos;
+                        stopped_eos = true;
+                        break;
+                    }
+
+                    const llama_token t_2 = qwen_api_opt::MtpSpeculativeDecoder::greedy_argmax(lg1, mtp.n_vocab_);
+                    cur_pos += 2;
+                    engine.position_ = cur_pos;
+                    mtp.synced_pos_ = cur_pos - 1; // ctx_dft already has up to cur_pos - 2 (pending_tok); dft_q holds cur_pos-1 & cur_pos
+
+                    if (!try_emit(t_1, -1)) break;
+                    if (!try_emit(t_2, -1)) {
+                        llama_batch_ext_clear(mtp.batch_dft_);
+                        const int32_t idx_c = llama_batch_ext_add_token(mtp.batch_dft_, 0, t_1);
+                        const llama_pos p_c = cur_pos - 1;
+                        const llama_embd embd_c{ mtp.h0_scratch_.data(), 1u, mtp.n_embd_out_ };
+                        if (idx_c >= 0 &&
+                            llama_batch_ext_set_pos(mtp.batch_dft_, idx_c, &p_c) &&
+                            llama_batch_ext_set_output_logits(mtp.batch_dft_, idx_c, false) &&
+                            llama_batch_ext_set_embd_state(mtp.batch_dft_, idx_c, embd_c) &&
+                            llama_process(mtp.ctx_dft_, LLAMA_PROCESS_TYPE_DECODE, mtp.batch_dft_) == 0) {
+                            llama_synchronize(mtp.ctx_dft_);
+                            mtp.synced_pos_ = cur_pos;
+                        } else {
+                            mtp.mark_unsynced();
+                        }
+                        break;
+                    }
+
+                    dft_q[0] = { t_1, cur_pos - 1, mtp.h0_scratch_.data() };
+                    dft_q[1] = { t_2, cur_pos,     mtp.h1_scratch_.data() };
+                    dft_q_len = 2;
+                    pending_tok = t_2;
+                    continue;
+                }
+
+                // Lossless REJECT (t_1 != d_1): roll back GDN/PLE recurrent + QSA KV to cur_pos in ~0.18 ms on GPU.
+                ++mtp.stats_.rejected;
+                if (!mtp.restore_target_recurrent(cur_pos)) {
+                    throw std::runtime_error("MTP GPU recurrent state rollback failed");
+                }
+                engine.position_ = cur_pos;
+
+                if (!try_emit(t_1, -1)) {
+                    break;
+                }
+
+                // Zero-waste 2-token recovery: advance [pending_tok @ cur_pos (out=0), t_1 @ cur_pos+1 (out=1)] -> emit t_2!
+                const llama_token rec_toks[2] = { pending_tok, t_1 };
+                const bool rec_outs[2] = { false, true };
+                run_target_batch(rec_toks, rec_outs, 2u, cur_pos);
+                ++mtp.stats_.recovery_batches;
+
+                const float * lg_rec = llama_get_logits_ith(engine.context_, 1);
+                const float * h0_rec = llama_get_embeddings_nextn_ith(engine.context_, 0);
+                const float * h1_rec = llama_get_embeddings_nextn_ith(engine.context_, 1);
+                if (!lg_rec || !h0_rec || !h1_rec) {
+                    throw std::runtime_error("Missing logits or nextn embeddings on MTP recovery batch");
+                }
+                std::memcpy(mtp.h0_scratch_.data(), h0_rec, mtp.n_embd_out_ * sizeof(float));
+                std::memcpy(mtp.h1_scratch_.data(), h1_rec, mtp.n_embd_out_ * sizeof(float));
+                std::memcpy(mtp.pending_h_.data(), mtp.h1_scratch_.data(), mtp.n_embd_out_ * sizeof(float));
+
+                const llama_token t_2 = qwen_api_opt::MtpSpeculativeDecoder::greedy_argmax(lg_rec, mtp.n_vocab_);
+                cur_pos += 2;
+                engine.position_ = cur_pos;
+
+                if (!try_emit(t_2, -1)) {
+                    // Sync ctx_dft up through t_1 @ cur_pos - 1 so turn_end checkpoint can capture ctx_dft state!
+                    llama_batch_ext_clear(mtp.batch_dft_);
+                    const int32_t idx_c = llama_batch_ext_add_token(mtp.batch_dft_, 0, t_1);
+                    const llama_pos p_c = cur_pos - 1;
+                    const llama_embd embd_c{ mtp.h0_scratch_.data(), 1u, mtp.n_embd_out_ };
+                    if (idx_c >= 0 &&
+                        llama_batch_ext_set_pos(mtp.batch_dft_, idx_c, &p_c) &&
+                        llama_batch_ext_set_output_logits(mtp.batch_dft_, idx_c, false) &&
+                        llama_batch_ext_set_embd_state(mtp.batch_dft_, idx_c, embd_c) &&
+                        llama_process(mtp.ctx_dft_, LLAMA_PROCESS_TYPE_DECODE, mtp.batch_dft_) == 0) {
+                        llama_synchronize(mtp.ctx_dft_);
+                        mtp.synced_pos_ = cur_pos;
+                    } else {
+                        mtp.mark_unsynced();
+                    }
+                    break;
+                }
+
+                dft_q[0] = { t_1, cur_pos - 1, mtp.h0_scratch_.data() };
+                dft_q[1] = { t_2, cur_pos,     mtp.h1_scratch_.data() };
+                dft_q_len = 2;
+                pending_tok = t_2;
+            }
+
+            // Ensure ctx_dft is caught up to engine.position_ if one catch-up item (t_1 @ cur_pos-1) was not yet flushed
+            if (mtp.active() && dft_q_len == 0) {
+                const llama_pos dft_pmax = llama_memory_seq_pos_max(llama_get_memory(mtp.ctx_dft_), 0);
+                if (dft_pmax + 1 == engine.position_) {
+                    mtp.synced_pos_ = engine.position_;
+                } else if (dft_pmax + 2 == engine.position_ && !stopped_cancel) {
+                    // Accept branch exited on t_2 EOG/max_out before flushing t_1 @ cur_pos - 1 into ctx_dft
+                    // (h0_scratch_ holds h_tgt(cur_pos - 2) and pending_h_ holds h_tgt(cur_pos - 1)).
+                    mtp.mark_unsynced();
+                } else {
+                    mtp.mark_unsynced();
+                }
+            } else {
+                mtp.mark_unsynced();
+            }
+            return true;
+        } catch (...) {
+            mtp.mark_unsynced();
+            engine.failed_ = true;
+            throw;
+        }
+#else
+        (void)engine; (void)mtp; (void)max_out; (void)n_ctx_live;
+        (void)is_cancelled; (void)emit_token; (void)stopped_eos; (void)stopped_cancel;
+        return false;
+#endif
     }
 };
 
@@ -1488,7 +2241,7 @@ extern "C" std::uint64_t __wrap__ZN8qwen_app18DeviceBufferBudget7reserveEm(
 {
     constexpr std::uint64_t kOrigCap     = 6199160832ull;
 #if defined(QWEN4_NATIVE_TITLE)
-    constexpr std::uint64_t kExpandedCap = 7516192768ull;
+    constexpr std::uint64_t kExpandedCap = 8858370048ull;
 #else
     constexpr std::uint64_t kExpandedCap = 6912212992ull;
 #endif

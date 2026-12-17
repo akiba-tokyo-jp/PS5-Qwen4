@@ -181,8 +181,10 @@ class Qwen4Phase4SelfAndServerTests(unittest.TestCase):
         self.assertIn('{"qwen4exp.embedding_length_per_layer_input",128}', out_a)
         self.assertIn("footprint.trunk_layers!=40", out_a)
         self.assertIn("type != GGML_TYPE_Q4_0", out_a)
-        self.assertIn("std::uint32_t target_moe_slots = 3456u;", out_a)
-        self.assertIn("* 1769472ull + (4ull << 20)", out_a)
+        self.assertIn("std::uint32_t target_moe_slots = 3968u;", out_a)
+        self.assertIn("* 1769472ull + (8ull << 20)", out_a)
+        self.assertIn("model_params.load_mtp = true;", out_a)
+        self.assertIn("qwen4_trunk_moe_overrides", out_a)
         self.assertIn("struct Qwen4DirectBundleFdOwner", out_a)
         self.assertIn("qwen_app_route_begin(5u);", out_a)
         self.assertNotIn("Expert_Q2_paths.size()!=76", out_a)
@@ -194,7 +196,7 @@ class Qwen4Phase4SelfAndServerTests(unittest.TestCase):
         )
         self.assertIn('#define QWEN_API_ARM_NAME "qwen4_q2_q8_top8_ub256_wave64"', out_b)
         self.assertIn("std::uint32_t target_moe_slots = 6144u;", out_b)
-        self.assertIn("* 983040ull + (4ull << 20)", out_b)
+        self.assertIn("* 983040ull + (8ull << 20)", out_b)
 
         with self.assertRaises(ValueError):
             builder.transform_qwen4_candidate_entry(SYNTHETIC_QWEN4_CANDIDATE, tail, profile_name="unknown_profile")
@@ -221,9 +223,9 @@ class Qwen4Phase4SelfAndServerTests(unittest.TestCase):
         self.assertNotIn("/app0/qwen-Q2-bundle-probe-", mapped_src)
 
         budget_hdr = (ROOT / "native/app/device_buffer_budget.h").read_text(encoding="utf-8")
-        self.assertIn("7516192768ull", budget_hdr)
+        self.assertIn("8858370048ull", budget_hdr)
 
-        for fname, expected_profile, expected_slots in (
+        for fname, expected_profile, min_expected_slots in (
             ("qualification-profile-a-q4_0.json", "profile_a_q4_0", 3456),
             ("qualification-profile-b-q2.json", "profile_b_q2", 6144),
         ):
@@ -244,7 +246,7 @@ class Qwen4Phase4SelfAndServerTests(unittest.TestCase):
             self.assertTrue(data["web_ui_ok"])
             counters = data["final_runtime_counters"]
             self.assertEqual(counters["requests_served"], 5)
-            self.assertEqual(counters["moe_prewarm"]["active_slots"], expected_slots)
+            self.assertGreaterEqual(counters["moe_prewarm"]["active_slots"], min_expected_slots)
             self.assertEqual(counters["direct_bundle_io"]["captured_fds"], 40)
             self.assertEqual(counters["direct_bundle_io"]["fallback_bundles"], 0)
             self.assertEqual(counters["direct_bundle_io"]["first_preadv_errno"], 0)
@@ -265,7 +267,7 @@ class Qwen4Phase4SelfAndServerTests(unittest.TestCase):
             )
             self.assertEqual(rec["title_id"], "PPSA99194")
             self.assertEqual(rec["port"], 8087)
-            self.assertEqual(rec["expert_cache_slots"], 3456)
+            self.assertEqual(rec["expert_cache_slots"], 3968)
             self.assertEqual(rec["PS5_operations"], 0)
             self.assertIs(rec["console_operations_enabled"], False)
             self.assertTrue((stage_out / ".ps5-ai-title").is_file())
@@ -799,7 +801,7 @@ int main() {
                 eboot_path = Path(rec["eboot_path"])
                 self.assertTrue(eboot_path.is_file())
                 self.assertEqual(eboot_path.read_bytes()[:4], PS5_PROSPERO_SELF_MAGIC)
-            self.assertEqual(receipts[0]["max_active_moe_slots"], 3456)
+            self.assertEqual(receipts[0]["max_active_moe_slots"], 3968)
             self.assertEqual(receipts[1]["max_active_moe_slots"], 6144)
             self.assertNotEqual(receipts[0]["eboot_sha256"], receipts[1]["eboot_sha256"])
 

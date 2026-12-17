@@ -536,6 +536,7 @@ def pack_profile(
     trunk_layers: int = 40,
     experts: int = 256,
     matrix_values: int = 1048576,
+    quantize_mtp: bool = True,
 ) -> dict:
     """Convert BF16 GGUF splits into Profile A (Q4_0 + Q8_0 resident) or Profile B (Q2_K/Q2_0 + Q8_0 resident)
     and emit 16 KiB-aligned contiguous-LBA layer bundle files (part-000.bin .. part-039.bin).
@@ -640,7 +641,7 @@ def pack_profile(
             new_ggml_type = orig_type
 
             exp_m = EXPERT_RE.fullmatch(tname)
-            if exp_m and int(exp_m.group(1)) < trunk_layers:
+            if exp_m and (int(exp_m.group(1)) < trunk_layers or quantize_mtp):
                 role = exp_m.group(2)
                 if orig_type != gguf.GGMLQuantizationType.BF16:
                     raise ValueError(f"Expected BF16 routed expert in {tname}")
@@ -658,7 +659,7 @@ def pack_profile(
                     out_bytes = int(tensor.n_elements) // 64 * 18
                 needs_rewrite = True
             elif (
-                place == "device_weights"
+                (place == "device_weights" or (quantize_mtp and place == "skipped_mtp"))
                 and orig_type == gguf.GGMLQuantizationType.BF16
                 and tname != PLE_CONV_TENSOR
             ):
@@ -757,6 +758,21 @@ def pack_profile(
                         pf.flush()
                         os.fsync(pf.fileno())
                     layer_roles_written[(layer, r_idx)] = True
+                elif kind in ("Q4_0", "Q2_K", "Q2_0"):
+                    # MTP (blk.40+) GPU-resident routed experts: quantize in <= 8 MiB chunks without SSD bundle part.
+                    rem = t["source_bytes"]
+                    blk_bf16 = 512 if kind == "Q2_K" else (128 if kind == "Q2_0" else 64)
+                    chunk_bf16 = (8 << 20) // blk_bf16 * blk_bf16
+                    while rem > 0:
+                        take = min(rem, chunk_bf16)
+                        if take % blk_bf16 != 0:
+                            raise ValueError(f"MTP expert BF16 tensor {t['name']} not divisible by block size")
+                        raw = inp.read(take)
+                        if len(raw) != take:
+                            raise RuntimeError("Truncated BF16 MTP expert tensor")
+                        src_hash.update(raw)
+                        write_out(encode_buf(raw, kind))
+                        rem -= take
                 else:
                     # Resident Q8_0 streaming in row-aligned <= 8 MiB chunks (64 B BF16 -> 34 B Q8_0)
                     rem = t["source_bytes"]
@@ -852,6 +868,341 @@ def pack_profile(
     return profile_receipt
 
 
+_GGML_BLOCK_NBYTES: dict[int, tuple[int, int]] = {
+    0: (1, 4),    # F32
+    1: (1, 2),    # F16
+    2: (32, 18),  # Q4_0
+    8: (32, 34),  # Q8_0
+    10: (256, 84),  # Q2_K
+    24: (1, 1),   # I8
+    25: (1, 2),   # I16
+    26: (1, 4),   # I32
+    27: (1, 8),   # I64
+    28: (1, 8),   # F64
+    30: (1, 2),   # BF16
+    42: (64, 18),  # Q2_0
+}
+
+
+def _parse_raw_gguf_header(path: Path) -> tuple[bytearray, int, int, list[dict]]:
+    """Parse a GGUF v3 header with pure stdlib struct, returning (header_bytes, alignment, data_offset, tensors)."""
+    sz_map = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+    fmt_map = {0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i", 6: "<f", 7: "<?", 10: "<Q", 11: "<q", 12: "<d"}
+    with path.open("rb") as fp:
+        head_probe = fp.read(24)
+        if len(head_probe) != 24:
+            raise ValueError(f"Truncated GGUF header: {path}")
+        magic, ver, n_tensors, n_kv = struct.unpack("<4sIQQ", head_probe)
+        if magic != b"GGUF" or ver < 2:
+            raise ValueError(f"Invalid GGUF magic/version in {path}: {magic!r} v{ver}")
+        fp.seek(0)
+        buf = bytearray(fp.read(min(path.stat().st_size, 32 << 20)))
+
+    pos = 24
+
+    def read_str() -> str:
+        nonlocal pos
+        n, = struct.unpack_from("<Q", buf, pos)
+        pos += 8
+        raw_s = bytes(buf[pos : pos + n])
+        pos += n
+        return raw_s.decode("utf-8", "replace")
+
+    def skip_val(vtype: int):
+        nonlocal pos
+        if vtype == 8:
+            n, = struct.unpack_from("<Q", buf, pos)
+            pos += 8 + n
+            return None
+        if vtype == 9:
+            et, count = struct.unpack_from("<IQ", buf, pos)
+            pos += 12
+            if et in sz_map:
+                pos += count * sz_map[et]
+            else:
+                for _ in range(count):
+                    skip_val(et)
+            return None
+        val, = struct.unpack_from(fmt_map[vtype], buf, pos)
+        pos += sz_map[vtype]
+        return val
+
+    alignment = 32
+    for _ in range(n_kv):
+        key = read_str()
+        vtype, = struct.unpack_from("<I", buf, pos)
+        pos += 4
+        val = skip_val(vtype)
+        if key == "general.alignment" and isinstance(val, int) and val > 0:
+            alignment = val
+
+    tensors = []
+    for _ in range(n_tensors):
+        name = read_str()
+        n_dims, = struct.unpack_from("<I", buf, pos)
+        pos += 4
+        ne = list(struct.unpack_from(f"<{n_dims}Q", buf, pos))
+        pos += 8 * n_dims
+        type_pos = pos
+        ttype, = struct.unpack_from("<I", buf, pos)
+        pos += 4
+        offset_pos = pos
+        rel_off, = struct.unpack_from("<Q", buf, pos)
+        pos += 8
+        n_elems = math.prod(ne) if ne else 0
+        if ttype not in _GGML_BLOCK_NBYTES:
+            raise ValueError(f"Unsupported ggml_type {ttype} on tensor {name}")
+        bs, ts = _GGML_BLOCK_NBYTES[ttype]
+        if n_elems % bs != 0:
+            raise ValueError(f"Tensor {name} elements {n_elems} not divisible by block size {bs}")
+        n_bytes = (n_elems // bs) * ts
+        tensors.append({
+            "name": name,
+            "ne": ne,
+            "n_elements": n_elems,
+            "tensor_type": ttype,
+            "type_pos": type_pos,
+            "offset_pos": offset_pos,
+            "rel_offset": rel_off,
+            "n_bytes": n_bytes,
+        })
+
+    data_offset = (pos + alignment - 1) // alignment * alignment
+    header = bytearray(buf[:data_offset])
+    return header, alignment, data_offset, tensors
+
+
+def pack_quantize_mtp(
+    existing_profile_dir: Path,
+    encoders_receipt_path: Path,
+    out_dir: Path,
+    *,
+    trunk_layers: int = 40,
+) -> dict:
+    """Incrementally quantize BF16 MTP (blk.40+) tensors in an existing Profile A/B directory
+    to Q8_0 resident + Q4_0 (or Q2_K/Q2_0) GPU-resident routed experts, hard-linking all
+    unchanged trunk shards (00001..00018, 53.4 GiB) and all 40 expert bundle files.
+    """
+    if out_dir.exists():
+        raise ValueError(f"Output directory already exists: {out_dir}")
+
+    rec_path = existing_profile_dir / "model-receipt.private.json"
+    if not rec_path.is_file():
+        rec_path = existing_profile_dir / "model-receipt.json"
+    src_receipt = json.loads(rec_path.read_text(encoding="utf-8"))
+    profile = src_receipt.get("profile", "q4_0_q8_resident")
+    if profile not in ("q4_0_q8_resident", "q2_mixed_q8_resident"):
+        raise ValueError(f"Unsupported profile in receipt: {profile}")
+    is_q4 = profile == "q4_0_q8_resident"
+
+    enc_meta = json.loads(encoders_receipt_path.read_text(encoding="utf-8"))
+    if file_record(Path(enc_meta["library"]["path"])) != enc_meta["library"]:
+        raise ValueError("Compiled host encoder DLL differs from encoders-receipt.json")
+
+    lib = ctypes.CDLL(enc_meta["library"]["path"])
+    fn_q4 = lib.qwen_quantize_bf16_q4_0
+    fn_q4.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
+    fn_q4.restype = ctypes.c_int
+
+    fn_q8 = lib.qwen_resident_bf16_to_q8
+    fn_q8.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
+    fn_q8.restype = ctypes.c_int
+
+    fn_q2k = lib.qwen_quantize_bf16_q2_K
+    fn_q2k.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
+    fn_q2k.restype = ctypes.c_int
+
+    fn_q20 = lib.qwen_quantize_bf16_q2_0
+    fn_q20.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
+    fn_q20.restype = ctypes.c_int
+
+    def encode_ctypes(raw_bytes: bytes, kind: str) -> bytes:
+        n_vals = len(raw_bytes) // 2
+        src_buf = (ctypes.c_uint8 * len(raw_bytes)).from_buffer_copy(raw_bytes)
+        if kind == "Q4_0":
+            out_len = (n_vals // 32) * 18
+            dst_buf = (ctypes.c_uint8 * out_len)()
+            if fn_q4(src_buf, dst_buf, n_vals) != 0:
+                raise RuntimeError("Native Q4_0 encoder rejected MTP block")
+        elif kind == "Q8_0":
+            out_len = (n_vals // 32) * 34
+            dst_buf = (ctypes.c_uint8 * out_len)()
+            if fn_q8(src_buf, dst_buf, n_vals) != 1:
+                raise RuntimeError("Native Q8_0 encoder rejected MTP block")
+        elif kind == "Q2_K":
+            out_len = (n_vals // 256) * 84
+            dst_buf = (ctypes.c_uint8 * out_len)()
+            if fn_q2k(src_buf, dst_buf, n_vals) != 0:
+                raise RuntimeError("Native Q2_K encoder rejected MTP block")
+        elif kind == "Q2_0":
+            out_len = (n_vals // 64) * 18
+            dst_buf = (ctypes.c_uint8 * out_len)()
+            if fn_q20(src_buf, dst_buf, n_vals) != 0:
+                raise RuntimeError("Native Q2_0 encoder rejected MTP block")
+        else:
+            raise ValueError(kind)
+        return bytes(dst_buf)
+
+    out_dir.mkdir(parents=True, exist_ok=False)
+    src_bundles = existing_profile_dir / "bundles"
+    dst_bundles = out_dir / "bundles"
+    if src_bundles.is_dir():
+        dst_bundles.mkdir()
+        for bp in sorted(src_bundles.iterdir()):
+            if bp.name.endswith(".bin"):
+                os.link(bp, dst_bundles / bp.name)
+            elif bp.is_file():
+                shutil.copy2(bp, dst_bundles / bp.name)
+
+    converted_files = []
+    mtp_quantized_tensors = 0
+
+    for item in src_receipt["files"]:
+        fname = Path(item["path"]).name
+        src_path = existing_profile_dir / fname
+        dst_path = out_dir / fname
+        before_id = file_identity(src_path)
+        header, alignment, data_offset, tensors = _parse_raw_gguf_header(src_path)
+
+        needs_rewrite = False
+        planned = []
+        cursor = data_offset
+
+        for t in tensors:
+            tname = t["name"]
+            place = placement(tname, trunk_layers)
+            orig_type = t["tensor_type"]
+            new_kind = None
+            new_ggml_type = orig_type
+            out_bytes = t["n_bytes"]
+
+            if place == "skipped_mtp" and orig_type == 30:  # GGML_TYPE_BF16
+                exp_m = EXPERT_RE.fullmatch(tname)
+                if exp_m:
+                    role = exp_m.group(2)
+                    if is_q4:
+                        new_kind = "Q4_0"
+                        new_ggml_type = 2
+                        out_bytes = (t["n_elements"] // 32) * 18
+                    elif role in ("gate", "up"):
+                        new_kind = "Q2_K"
+                        new_ggml_type = 10
+                        out_bytes = (t["n_elements"] // 256) * 84
+                    else:
+                        new_kind = "Q2_0"
+                        new_ggml_type = 42
+                        out_bytes = (t["n_elements"] // 64) * 18
+                else:
+                    new_kind = "Q8_0"
+                    new_ggml_type = 8
+                    out_bytes = (t["n_elements"] // 32) * 34
+                needs_rewrite = True
+                mtp_quantized_tensors += 1
+
+            if new_kind is not None:
+                struct.pack_into("<I", header, t["type_pos"], new_ggml_type)
+            struct.pack_into("<Q", header, t["offset_pos"], cursor - data_offset)
+            planned.append({
+                "name": tname,
+                "source_offset": data_offset + t["rel_offset"],
+                "source_bytes": t["n_bytes"],
+                "output_offset": cursor,
+                "output_bytes": out_bytes,
+                "quantize_kind": new_kind,
+            })
+            cursor = (cursor + out_bytes + alignment - 1) // alignment * alignment
+
+        if not needs_rewrite:
+            os.link(src_path, dst_path)
+            if file_identity(src_path) != before_id or file_identity(dst_path) != before_id:
+                raise RuntimeError(f"Hard-linked shard identity changed: {fname}")
+            converted_files.append({
+                "path": fname,
+                "bytes": item["bytes"],
+                "sha256": item["sha256"],
+                "reused_trunk_hardlink": True,
+            })
+            continue
+
+        out_hash = hashlib.sha256()
+        src_hash = hashlib.sha256()
+        with src_path.open("rb", buffering=8 << 20) as inp, dst_path.open("xb", buffering=16 << 20) as out_fp:
+            def write_out(data: bytes):
+                out_fp.write(data)
+                out_hash.update(data)
+
+            def skip_src(count: int):
+                rem = count
+                while rem > 0:
+                    chunk = inp.read(min(rem, 8 << 20))
+                    if not chunk:
+                        raise RuntimeError(f"Unexpected EOF in source GGUF: {fname}")
+                    src_hash.update(chunk)
+                    rem -= len(chunk)
+
+            write_out(bytes(header))
+            for pt in planned:
+                skip_src(pt["source_offset"] - inp.tell())
+                write_out(bytes(pt["output_offset"] - out_fp.tell()))
+                kind = pt["quantize_kind"]
+                if kind is None:
+                    rem = pt["source_bytes"]
+                    while rem > 0:
+                        chunk = inp.read(min(rem, 8 << 20))
+                        if not chunk:
+                            raise RuntimeError(f"Unexpected EOF copying tensor {pt['name']}")
+                        src_hash.update(chunk)
+                        write_out(chunk)
+                        rem -= len(chunk)
+                else:
+                    rem = pt["source_bytes"]
+                    blk_bf16 = 512 if kind == "Q2_K" else (128 if kind == "Q2_0" else 64)
+                    chunk_bf16 = (8 << 20) // blk_bf16 * blk_bf16
+                    while rem > 0:
+                        take = min(rem, chunk_bf16)
+                        if take % blk_bf16 != 0:
+                            raise ValueError(f"MTP tensor {pt['name']} byte count not divisible by block size")
+                        raw = inp.read(take)
+                        if len(raw) != take:
+                            raise RuntimeError(f"Truncated BF16 MTP tensor {pt['name']}")
+                        src_hash.update(raw)
+                        write_out(encode_ctypes(raw, kind))
+                        rem -= take
+                if out_fp.tell() != pt["output_offset"] + pt["output_bytes"]:
+                    raise RuntimeError(f"Output byte mismatch for tensor {pt['name']}")
+                write_out(bytes((-out_fp.tell()) % alignment))
+
+            skip_src(before_id[2] - inp.tell())
+            if inp.read(1) != b"" or src_hash.hexdigest() != item["sha256"]:
+                raise RuntimeError(f"Source GGUF SHA256 verification failed: {fname}")
+            out_fp.flush()
+            os.fsync(out_fp.fileno())
+
+        rec = file_record(dst_path)
+        if rec["sha256"] != out_hash.hexdigest() or rec["bytes"] != cursor:
+            raise RuntimeError(f"Rewritten MTP GGUF readback mismatch: {fname}")
+        converted_files.append({
+            "path": fname,
+            "bytes": rec["bytes"],
+            "sha256": rec["sha256"],
+            "reused_trunk_hardlink": False,
+        })
+
+    if mtp_quantized_tensors == 0:
+        raise RuntimeError("No BF16 MTP tensors (blk.40+) found to quantize")
+
+    out_receipt = dict(src_receipt)
+    out_receipt["files"] = converted_files
+    out_receipt["mtp_quantized"] = True
+    out_receipt["mtp_quantized_tensors"] = mtp_quantized_tensors
+    out_receipt["encoders_receipt"] = file_record(encoders_receipt_path)
+    json_write(out_dir / "model-receipt.private.json", out_receipt)
+    _unload_cdll(lib)
+    del lib
+    gc.collect()
+    return out_receipt
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -881,6 +1232,11 @@ def main() -> None:
         default="q4_0_q8_resident",
     )
 
+    pm = sub.add_parser("pack-quantize-mtp")
+    pm.add_argument("--existing-profile", type=Path, required=True)
+    pm.add_argument("--encoders-receipt", type=Path, required=True)
+    pm.add_argument("--out", type=Path, required=True)
+
     args = p.parse_args()
     if args.cmd == "compile-encoders":
         res = compile_encoders(args.out, args.clang)
@@ -909,6 +1265,18 @@ def main() -> None:
             "files": len(res["files"]),
             "bundle_parts": res["bundle_parts"],
             "total_bundle_bytes": res["total_bundle_bytes"],
+        }, indent=2))
+    elif args.cmd == "pack-quantize-mtp":
+        res = pack_quantize_mtp(
+            args.existing_profile.resolve(),
+            args.encoders_receipt.resolve(),
+            args.out.resolve(),
+        )
+        print(json.dumps({
+            "profile": res["profile"],
+            "files": len(res["files"]),
+            "mtp_quantized_tensors": res["mtp_quantized_tensors"],
+            "rewritten_shards": [f["path"] for f in res["files"] if not f.get("reused_trunk_hardlink")],
         }, indent=2))
 
 
