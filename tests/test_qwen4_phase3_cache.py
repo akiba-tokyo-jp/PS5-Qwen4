@@ -767,6 +767,103 @@ int main(int argc, char ** argv) {
         if (isolated_cache.stats.ssd_indexed_entries != 0u) return 86;
     }
 
+    // 7. MTP2 greedy_argmax_with_margin + NgramModDrafter Width-4 consensus + QwenShadowPrefetchRing async O_DIRECT.
+    {
+        // 7a. greedy_argmax_with_margin parity and exact top1-top2 margin across AVX2 lanes + scalar tail.
+        std::vector<float> logits(259, -3.5f);
+        logits[17] = 4.25f;
+        logits[200] = 6.75f;
+        logits[257] = 5.00f;
+        float margin = -1.0f;
+        const llama_token best_tok =
+            qwen_api_opt::MtpSpeculativeDecoder::greedy_argmax_with_margin(logits.data(), int(logits.size()), &margin);
+        const llama_token ref_tok =
+            qwen_api_opt::MtpSpeculativeDecoder::greedy_argmax(logits.data(), int(logits.size()));
+        if (best_tok != 200 || ref_tok != 200 || std::fabs(margin - 1.75f) > 1e-6f) return 91;
+
+        // Tie-breaking parity (lowest index wins; margin == 0.0f).
+        logits[42] = 6.75f;
+        const llama_token tie_tok =
+            qwen_api_opt::MtpSpeculativeDecoder::greedy_argmax_with_margin(logits.data(), int(logits.size()), &margin);
+        if (tie_tok != 42 || std::fabs(margin) > 1e-6f) return 92;
+
+        // 7b. NgramModDrafter: 8/12-gram consensus + conflict poisoning against ambiguous continuations.
+        qwen_api_opt::NgramModDrafter ng;
+        const std::vector<llama_token> prompt_seq{
+            8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 99,
+            8, 9, 10, 11, 12, 13, 14, 15
+        };
+        ng.seed(prompt_seq.data(), prompt_seq.size(), 32u);
+        llama_token ext[2]{-1, -1};
+        // Non-consensus d_1 (prompt had 16 after [8..15], neural MTP says 77) -> must NOT trigger!
+        if (ng.draft_extensions(77, 3.0f, 2u, ext) != 0u) return 93;
+        // Neural-MTP consensus (d_1 == 16 matches 8-gram [8..15]->16) -> extends [17, 18] (Width-4)!
+        if (ng.draft_extensions(16, 2.5f, 2u, ext) != 2u || ext[0] != 17 || ext[1] != 18) return 94;
+        // Conflict poisoning: emit 16 followed by 42 (conflicting with earlier [9..16]->17), then repeat [8..15]:
+        ng.on_emitted(16);
+        ng.on_emitted(42);
+        for (llama_token t : {8, 9, 10, 11, 12, 13, 14, 15}) ng.on_emitted(t);
+        if (ng.draft_extensions(16, 3.0f, 2u, ext) != 0u) return 102;
+
+        // 7c. QwenShadowPrefetchRing: background FP16 router scoring + O_DIRECT pread + zero-wait consume.
+        const auto p1_q4 = scratch / "qwen4-expert-bundles/part-001.bin";
+        constexpr std::size_t kQ4Role = 589824u;
+        constexpr std::size_t kQ4Stride = 3u * kQ4Role;
+        if (!write_bundle_file(p1_q4, 1u, {2u, 5u, 8u}, kQ4Role, kQ4Role, kQ4Role)) return 95;
+        const int fd1 = __wrap_open(p1_q4.string().c_str(), O_RDONLY | O_DIRECT);
+        if (fd1 < 0) return 96;
+
+        alignas(32) std::vector<float> cur0(2048, 0.0f);
+        cur0[0] = 1.0f;
+        cur0[1] = 0.5f;
+        std::vector<float> w0(256u * 2048u, 0.0f);
+        std::vector<float> w1(256u * 2048u, -1.0f);
+        // Make experts 5 (uncached), 2 (cached), and 8 (uncached) top-ranked in layer 1.
+        w1[5u * 2048u + 0u] = 10.0f;
+        w1[2u * 2048u + 0u] = 9.0f;
+        w1[8u * 2048u + 0u] = 8.0f;
+
+        std::array<std::int32_t, 256> slot_map1{};
+        slot_map1.fill(0); // mark cached by default
+        slot_map1[5] = -1; // uncached target #1
+        slot_map1[8] = -1; // uncached target #2
+
+        qwen_shadow_register_layer_router(0u, w0.data(), cur0.data(), 1u);
+        qwen_shadow_register_layer_router(1u, w1.data(), cur0.data(), 1u);
+        // Warm pass (cur_layer_misses == 0) must NOT kick background NVMe prefetch!
+        qwen_shadow_kick_next_layer(0u, 1u, kQ4Stride, slot_map1.data(), 256u, 0u);
+        // Cold pass (cur_layer_misses >= 2) kicks background NVMe prefetch!
+        qwen_shadow_kick_next_layer(0u, 1u, kQ4Stride, slot_map1.data(), 256u, 4u);
+
+        // Wait briefly for background worker to submit prefetches for experts 5 & 8, then consume both.
+        std::vector<std::uint8_t> d0(kQ4Role, 0), d1(kQ4Role, 0), d2(kQ4Role, 0);
+        bool got5 = false;
+        for (int spin = 0; spin < 200 && !got5; ++spin) {
+            got5 = qwen_shadow_try_consume_prefetched(1u, 5u, kQ4Role, d0.data(), d1.data(), d2.data());
+            if (!got5) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        if (!got5) return 97;
+        for (std::size_t off = 0; off < kQ4Role; off += 4093u) {
+            if (d0[off] != pattern_byte(1u, 5u, 0u, off) ||
+                d1[off] != pattern_byte(1u, 5u, 1u, off) ||
+                d2[off] != pattern_byte(1u, 5u, 2u, off)) {
+                return 98;
+            }
+        }
+        bool got8 = false;
+        for (int spin = 0; spin < 200 && !got8; ++spin) {
+            got8 = qwen_shadow_try_consume_prefetched(1u, 8u, kQ4Role, d0.data(), d1.data(), d2.data());
+            if (!got8) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        if (!got8) return 99;
+        QwenDirectBundleIoStats st_sh{};
+        qwen_direct_bundle_io_stats(&st_sh);
+        if (st_sh.shadow_prefetch_submitted < 2u || st_sh.shadow_prefetch_hits != 2u) return 100;
+        // Cached expert 2 must NOT have been prefetched.
+        if (qwen_shadow_try_consume_prefetched(1u, 2u, kQ4Role, d0.data(), d1.data(), d2.data())) return 101;
+        __wrap_close(fd1);
+    }
+
     return 0;
 }
 """
@@ -1042,6 +1139,9 @@ int main(int argc, char ** argv) {
                     "qwen_app_moe_check_all_hit_readonly",
                     "qwen_app_moe_commit_all_hit_layer",
                     "qwen_app_moe_refill_and_publish_layer",
+                    "qwen_shadow_register_layer_router",
+                    "qwen_shadow_kick_next_layer",
+                    "qwen_shadow_try_consume_prefetched",
                 ):
                     self.assertIn(expected_export, new_syms, f"{label} missing export {expected_export}")
 

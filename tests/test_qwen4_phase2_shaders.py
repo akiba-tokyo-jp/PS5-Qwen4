@@ -57,7 +57,7 @@ class Qwen4Phase2ShaderAndGraphTests(unittest.TestCase):
             "}",
         ])
         out_router = builder.transform_graph_single_split_decode_router(synth_graph)
-        self.assertIn("(n_expert==256||n_expert==512)&&n_tokens<=2&&qwen_app_route_is_decode()", out_router)
+        self.assertIn("((n_expert==256&&n_tokens<=4)||(n_expert==512&&n_tokens<=2))&&qwen_app_route_is_decode()", out_router)
         self.assertIn("qwen_unlatched_decode_exact_router ? 3.402823466e+38f : INFINITY", out_router)
 
         # 2. Verify Qwen4 40-layer LLM_TYPE_35B_A3B, #34461 HC norm, and 32-V-head GDN L2 scheduling hint.

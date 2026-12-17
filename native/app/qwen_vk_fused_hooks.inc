@@ -64,6 +64,9 @@ void __wrap__Z16ggml_vk_topk_moeP23ggml_backend_vk_contextRNSt3__110shared_ptrI1
     ggml_backend_vk_context * ctx, vk_context & subctx, ggml_cgraph * cgraph, int node_idx)
     asm("__wrap__Z16ggml_vk_topk_moeP23ggml_backend_vk_contextRNSt3__110shared_ptrI17vk_context_structEEP11ggml_cgraphi");
 
+extern "C" __attribute__((weak)) void qwen_shadow_register_layer_router(
+    unsigned il, const float * w_gate_uma, const float * cur_uma, unsigned n_rows) noexcept;
+
 namespace {
 
 struct QwenGdnGatesPushConstants {
@@ -149,9 +152,9 @@ static std::atomic<uint64_t> g_qwen_gdn_counts[5]{};
 static std::atomic<uint64_t> g_qwen_gpu_cache_rank_dispatches{0};
 
 // === Route ② & ①: Coherent UMA Router Trace + GPU Checkpoint Buffers ===
-static constexpr size_t kQwenSpecSelStrideBytes   = 64u;
+static constexpr size_t kQwenSpecSelStrideBytes   = 128u; // up to Width-4 (4 tokens * Top-8 * 4B = 128B/layer)
 static constexpr size_t kQwenSpecSelMaxLayers     = 64u;
-static constexpr size_t kQwenSpecSelBufBytes      = kQwenSpecSelStrideBytes * kQwenSpecSelMaxLayers; // 4 KiB
+static constexpr size_t kQwenSpecSelBufBytes      = kQwenSpecSelStrideBytes * kQwenSpecSelMaxLayers; // 8 KiB
 static constexpr size_t kQwenSpecWindowCkptBytes  = 72ull << 20;  // 72 MiB covers full 40-layer GDN/conv + live-in galloc window
 static constexpr size_t kQwenMtpRecrCkptOffset    = kQwenSpecWindowCkptBytes;
 static constexpr size_t kQwenMtpRecrCkptBytes     = 32ull << 20;  // optional MTP slice (not allocated when enable_mtp_slice=false)
@@ -185,7 +188,7 @@ static void qwen_record_topk_sel_trace(
 {
     if (!g_qwen_spec_sel_trace_active || !g_qwen_spec_sel_buf || !ids || il >= kQwenSpecSelMaxLayers ||
         ids->type != GGML_TYPE_I32 || ids->nb[0] != sizeof(int32_t) ||
-        ids->ne[0] <= 0 || ids->ne[1] < 1 || ids->ne[1] > 2 || ids->ne[2] != 1 || ids->ne[3] != 1 ||
+        ids->ne[0] <= 0 || ids->ne[1] < 1 || ids->ne[1] > 4 || ids->ne[2] != 1 || ids->ne[3] != 1 ||
         !ids_buf.buffer || !subctx || !subctx->s || !subctx->s->buffer) {
         return;
     }
@@ -222,9 +225,11 @@ static void qwen_record_topk_sel_trace(
         vk::BufferCopy bc(ids_buf.offset, dst_base, dst_bytes);
         cmd.copyBuffer(ids_buf.buffer->buffer, g_qwen_spec_sel_buf->buffer, { bc });
     } else {
-        vk::BufferCopy bc0(ids_buf.offset, dst_base, row_bytes);
-        vk::BufferCopy bc1(ids_buf.offset + ids->nb[1], dst_base + row_bytes, row_bytes);
-        cmd.copyBuffer(ids_buf.buffer->buffer, g_qwen_spec_sel_buf->buffer, { bc0, bc1 });
+        std::array<vk::BufferCopy, 4> bcs{};
+        for (size_t r = 0; r < n_rows; ++r) {
+            bcs[r] = vk::BufferCopy(ids_buf.offset + r * ids->nb[1], dst_base + r * row_bytes, row_bytes);
+        }
+        cmd.copyBuffer(ids_buf.buffer->buffer, g_qwen_spec_sel_buf->buffer, static_cast<uint32_t>(n_rows), bcs.data());
     }
 
     vk::BufferMemoryBarrier b_post(
@@ -742,9 +747,29 @@ void __wrap__Z16ggml_vk_topk_moeP23ggml_backend_vk_contextRNSt3__110shared_ptrI1
                     weights->type == GGML_TYPE_F32 &&
                     ids->type == GGML_TYPE_I32 &&
                     logits->ne[0] == static_cast<int64_t>(owner->expert_count()) &&
-                    logits->ne[1] >= 1 && logits->ne[1] <= 2 &&
+                    logits->ne[1] >= 1 && logits->ne[1] <= 4 &&
                     weights->ne[1] <= logits->ne[0])
                 {
+                    if (qwen_shadow_register_layer_router && il < 40u &&
+                        logits->op == GGML_OP_MUL_MAT && logits->src[0] && logits->src[1] &&
+                        logits->src[0]->type == GGML_TYPE_F32 && logits->src[1]->type == GGML_TYPE_F32 &&
+                        logits->src[0]->ne[0] == 2048 && logits->src[0]->ne[1] == 256 &&
+                        logits->src[1]->ne[0] == 2048) {
+                        const vk_subbuffer w_sb   = _Z24ggml_vk_tensor_subbufferPK23ggml_backend_vk_contextPK11ggml_tensorb(ctx, logits->src[0], true);
+                        const vk_subbuffer cur_sb = _Z24ggml_vk_tensor_subbufferPK23ggml_backend_vk_contextPK11ggml_tensorb(ctx, logits->src[1], true);
+                        const size_t w_off   = w_sb.offset   + get_misalign_bytes(ctx, logits->src[0]);
+                        const size_t cur_off = cur_sb.offset + get_misalign_bytes(ctx, logits->src[1]);
+                        if (w_sb.buffer && w_sb.buffer->ptr &&
+                            w_off + 256u * 2048u * sizeof(float) <= w_sb.buffer->size &&
+                            cur_sb.buffer && cur_sb.buffer->ptr &&
+                            cur_off + 2048u * sizeof(float) <= cur_sb.buffer->size) {
+                            qwen_shadow_register_layer_router(
+                                il,
+                                reinterpret_cast<const float *>(static_cast<const uint8_t *>(w_sb.buffer->ptr) + w_off),
+                                reinterpret_cast<const float *>(static_cast<const uint8_t *>(cur_sb.buffer->ptr) + cur_off),
+                                static_cast<unsigned>(logits->ne[1]));
+                        }
+                    }
                     const uint32_t idx = static_cast<uint32_t>(std::ceil(std::log2(float(prob_node->ne[0]))));
                     if (idx < num_topk_moe_pipelines) {
                         const bool use_push = prob_node->ne[0] != (1u << idx);
@@ -1512,7 +1537,7 @@ static bool qwen_try_run_continuous_decode_sched(
             const auto & m_miss = meta[static_cast<size_t>(s_miss)];
             const int32_t * miss_ids_ptr = reinterpret_cast<const int32_t *>(
                 sel_base + static_cast<size_t>(m_miss.il) * kQwenSpecSelStrideBytes);
-            std::array<int32_t, 16> miss_ids_copy{};
+            std::array<int32_t, 32> miss_ids_copy{};
             std::memcpy(miss_ids_copy.data(), miss_ids_ptr, m_miss.n_ids * sizeof(int32_t));
             if (qwen_app_moe_refill_and_publish_layer(
                     vk_backend, m_miss.il, m_miss.slot_src, m_miss.slot_dst, miss_ids_copy.data(), m_miss.n_ids)) {

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 struct QwenDirectBundleIoStats {
@@ -12,6 +13,16 @@ struct QwenDirectBundleIoStats {
     std::uint32_t captured_fds = 0;
     bool has_shared_window = false;
     bool bank_ptrs_verified = false;
+    std::uint64_t shadow_prefetch_submitted = 0;
+    std::uint64_t shadow_prefetch_hits = 0;
 };
 
 extern "C" void qwen_direct_bundle_io_stats(QwenDirectBundleIoStats * out);
+extern "C" void qwen_shadow_register_layer_router(
+    unsigned il, const float * w_gate_uma, const float * cur_uma, unsigned n_rows) noexcept;
+extern "C" void qwen_shadow_kick_next_layer(
+    unsigned cur_il, unsigned next_il, std::size_t bundle_stride,
+    const std::int32_t * next_slot_map, unsigned n_expert, unsigned cur_layer_misses) noexcept;
+extern "C" bool qwen_shadow_try_consume_prefetched(
+    unsigned il, unsigned ex, std::size_t role_bytes,
+    std::uint8_t * dst0, std::uint8_t * dst1, std::uint8_t * dst2) noexcept;

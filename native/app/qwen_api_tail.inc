@@ -360,7 +360,9 @@
                     {"first_preadv_errno", dios.first_preadv_errno},
                     {"captured_fds", dios.captured_fds},
                     {"has_shared_window", dios.has_shared_window},
-                    {"bank_ptrs_verified", dios.bank_ptrs_verified}
+                    {"bank_ptrs_verified", dios.bank_ptrs_verified},
+                    {"shadow_prefetch_submitted", dios.shadow_prefetch_submitted},
+                    {"shadow_prefetch_hits", dios.shadow_prefetch_hits}
                 };
             }
             {
@@ -407,6 +409,11 @@
                     {"gpu_rollbacks", mtp_decoder.stats_.gpu_rollbacks},
                     {"recovery_batches", mtp_decoder.stats_.recovery_batches},
                     {"fallback_requests", mtp_decoder.stats_.fallback_requests},
+                    {"mtp2_drafts", mtp_decoder.stats_.mtp2_drafts},
+                    {"mtp2_accepted", mtp_decoder.stats_.mtp2_accepted},
+                    {"ngram_drafts", mtp_decoder.stats_.ngram_drafts},
+                    {"ngram_accepted", mtp_decoder.stats_.ngram_accepted},
+                    {"multi_accept_steps", mtp_decoder.stats_.multi_accept_steps},
                     {"ckpt_vk_batches", ckpt_st[2]},
                     {"ckpt_vk_tensors", ckpt_st[3]},
                     {"ckpt_individual_fallbacks", ckpt_st[4]}

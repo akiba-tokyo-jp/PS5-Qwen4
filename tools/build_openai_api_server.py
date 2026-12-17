@@ -1728,6 +1728,14 @@ def transform_cache_direct_bundle_io(cache_text: str) -> str:
                         off0 + role_bytes[0] <= bank_avails[0] &&
                         off1 + role_bytes[1] <= bank_avails[1] &&
                         off2 + role_bytes[2] <= bank_avails[2]) {
+                        if (role_bytes[0] == role_bytes[1] && role_bytes[1] == role_bytes[2] &&
+                            qwen_shadow_try_consume_prefetched(
+                                unsigned(il), ex, role_bytes[0],
+                                bank_bases[0] + off0, bank_bases[1] + off1, bank_bases[2] + off2)) {
+                            delivered[fi] = true;
+                            bytes += bundle_stride;
+                            continue;
+                        }
                         q4_jobs[q4_count] = {
                             pfd,
                             slot,
@@ -1763,6 +1771,26 @@ def transform_cache_direct_bundle_io(cache_text: str) -> str:
             }
         } else if(bundle_refill){"""
         out = _require_replace(out, qwen4_bundle_anchor, qwen4_bundle_repl, "cache_qwen4_direct_bundle_branch")
+        if "        } // !fills.empty()\n" in out:
+            shadow_kick_cpp = "\n".join([
+                "        } // !fills.empty()",
+                "        if (fills.size() >= 2u && ids.size() <= 32u && il >= 0 && unsigned(il) + 1u < 40u &&",
+                "            std::size_t(il + 1) < layers.size() && l.experts.size() == 3 &&",
+                "            l.experts[0]->type == GGML_TYPE_Q4_0 && l.experts[0]->ne[2] == 256) {",
+                "            const int32_t next_ig = layers[std::size_t(il + 1)].ig;",
+                "            if (next_ig >= 0 && std::size_t(next_ig) < groups.size()) {",
+                "                const auto & g_next = groups[std::size_t(next_ig)];",
+                "                if (std::size_t(il + 1) < g_next.slru.slot_map.size() &&",
+                "                    g_next.slru.slot_map[std::size_t(il + 1)] != nullptr) {",
+                "                    qwen_shadow_kick_next_layer(",
+                "                        unsigned(il), unsigned(il) + 1u, l.experts[0]->nb[2] * 3u,",
+                "                        g_next.slru.slot_map[std::size_t(il + 1)], unsigned(g_next.slru.n_expert),",
+                "                        unsigned(fills.size()));",
+                "                }",
+                "            }",
+                "        }",
+            ])
+            out = _require_replace(out, "        } // !fills.empty()", shadow_kick_cpp, "cache_qwen4_shadow_kick_next_layer")
     return out
 
 
@@ -2579,6 +2607,14 @@ def transform_cache_multigroup_and_continuous_decode(cache_text: str, max_active
                                     off0 + role_bytes[0] <= bank_avails[0] &&
                                     off1 + role_bytes[1] <= bank_avails[1] &&
                                     off2 + role_bytes[2] <= bank_avails[2]) {
+                                    if (role_bytes[0] == role_bytes[1] && role_bytes[1] == role_bytes[2] &&
+                                        qwen_shadow_try_consume_prefetched(
+                                            unsigned(il), ex, role_bytes[0],
+                                            bank_bases[0] + off0, bank_bases[1] + off1, bank_bases[2] + off2)) {
+                                        delivered[fi] = true;
+                                        bytes += bundle_stride;
+                                        continue;
+                                    }
                                     q4_jobs[q4_count] = {
                                         pfd, slot, foff,
                                         bank_bases[0] + off0, bank_bases[1] + off1, bank_bases[2] + off2,
@@ -3539,7 +3575,7 @@ def transform_graph_single_split_decode_router(graph_text: str) -> str:
     ])
     new_rank = "\n".join([
         "    bool qwen_unlatched_decode_exact_router = false;",
-        "    if((n_expert==256||n_expert==512)&&n_tokens<=2&&qwen_app_route_is_decode()){",
+        "    if(((n_expert==256&&n_tokens<=4)||(n_expert==512&&n_tokens<=2))&&qwen_app_route_is_decode()){",
         "        if (n_expert==512&&qwen_app::routing_policy(qwen_app_route_mode()).cache_rank) {",
         "            if (qwen_app_route_event_is_latched()) {",
         "                selection_probs=ggml_map_custom1(ctx0,selection_probs,qwen_app_route_rank,1,reinterpret_cast<void*>(std::uintptr_t(il)));",
@@ -4005,7 +4041,7 @@ def transform_model_graph_qsa_and_decode_pairs(post_trunk_text: str) -> str:
         "            model.layers[il].ffn_gate_shexp->ne[1] == model.layers[il].ffn_up_shexp->ne[1] &&",
         "            !model.layers[il].ffn_up_shexp_s && !model.layers[il].ffn_gate_shexp_s && !model.layers[il].ffn_down_shexp_s &&",
         "            hparams.swiglu_clamp_shexp[il] <= 1e-6f &&",
-        "            n_tokens <= 2) {",
+        "            n_tokens <= 4) {",
         "            if (ggml_tensor * jw = qwen_try_join_adjacent_2d_weights(",
         '                    ctx0, model.layers[il].ffn_gate_shexp, model.layers[il].ffn_up_shexp, loras->empty(), hdmd, "joined_up_shexp")) {',
         "                ggml_tensor * gate_up = build_lora_mm(jw, cur);",

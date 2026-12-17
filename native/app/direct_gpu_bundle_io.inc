@@ -16,6 +16,16 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
+
+#if defined(__PROSPERO__) || defined(__ORBIS__) || __has_include(<ps5platform/kernel.h>)
+#define QWEN_BUNDLE_HAS_PS5_DIRECT_MEM 1
+#include <ps5platform/kernel.h>
+#else
+#define QWEN_BUNDLE_HAS_PS5_DIRECT_MEM 0
+#endif
 
 #if defined(__unix__) || defined(__APPLE__)
 #include <fcntl.h>
@@ -466,6 +476,461 @@ public:
 
 static DirectGpuBundlePool g_direct_bundle_pool;
 
+// === Route ③+: Shadow Router Async O_DIRECT Prefetch Staging Ring ===
+// Overlaps layer (il + 1) uncached Q4_0 expert NVMe O_DIRECT pread with layer il GPU MUL_MAT_ID + Attention/GDN
+// into an isolated 8-bundle (13.50 MiB) 16 KiB-aligned UMA ring (zero mutation of GPU banks or SLRU while GPU runs).
+class QwenShadowPrefetchRing {
+    static constexpr unsigned kMaxLayers   = 40u;
+    static constexpr unsigned kNumExperts  = 256u;
+    static constexpr unsigned kHiddenDim   = 2048u;
+    static constexpr unsigned kRingSlots   = 6u;
+    static constexpr unsigned kShadowTopM  = 6u;
+    static constexpr unsigned kShadowK     = 2u;
+    static constexpr std::size_t kQ4Stride = 1769472u; // 3 * 589,824 B (108 * 16 KiB)
+    static constexpr std::size_t kRingBytesAligned =
+        ((std::size_t(kRingSlots) * kQ4Stride) + 65535u) & ~std::size_t(65535u);
+    static constexpr std::size_t kWFp16BytesAligned =
+        ((std::size_t(kMaxLayers) * kNumExperts * kHiddenDim * sizeof(std::uint16_t)) + 65535u) & ~std::size_t(65535u);
+    static constexpr std::size_t kTotalDirectBytes =
+        ((kRingBytesAligned + kWFp16BytesAligned) + (2u << 20) - 1u) & ~std::size_t((2u << 20) - 1u);
+
+    enum SlotState : std::uint8_t { kEmpty = 0, kInFlight = 1, kReady = 2 };
+
+    struct RingEntry {
+        unsigned il = 0xFFFFFFFFu;
+        unsigned ex = 0xFFFFFFFFu;
+        SlotState state = kEmpty;
+        std::uint64_t stamp = 0;
+    };
+
+    struct LayerRouterPtrs {
+        std::atomic<const float *> w_gate{nullptr};
+        std::atomic<const float *> cur{nullptr};
+        std::atomic<unsigned> n_rows{0u};
+    };
+
+    std::array<LayerRouterPtrs, kMaxLayers> routers_{};
+    std::array<std::atomic<bool>, kMaxLayers> w_fp16_ready_{};
+    std::uint16_t * w_fp16_mem_ = nullptr;
+#if QWEN_BUNDLE_HAS_PS5_DIRECT_MEM
+    std::int64_t direct_phys_ = -1;
+    std::size_t direct_cap_ = 0u;
+#endif
+    std::mutex mtx_;
+    std::condition_variable cv_req_;
+    std::condition_variable cv_done_;
+    std::uint8_t * ring_mem_ = nullptr;
+    std::array<RingEntry, kRingSlots> ring_{};
+    unsigned ring_hand_ = 0u;
+    std::uint64_t tick_ = 0u;
+
+    bool has_req_ = false;
+    bool stop_ = false;
+    bool thread_started_ = false;
+    unsigned req_next_il_ = 0u;
+    std::array<std::uint64_t, 4> req_uncached_bits_{};
+    alignas(32) std::array<float, kHiddenDim> req_cur_{};
+    std::thread worker_;
+
+    std::atomic<std::uint64_t> submitted_{0};
+    std::atomic<std::uint64_t> hits_{0};
+
+    bool ensure_started_locked() noexcept {
+        if (!ring_mem_ || !w_fp16_mem_) {
+#if QWEN_BUNDLE_HAS_PS5_DIRECT_MEM
+            const std::int64_t pool = sceKernelGetDirectMemorySize();
+            if (pool <= 0) return false;
+            std::int64_t avail_start = -1;
+            std::size_t avail = 0;
+            if (sceKernelAvailableDirectMemorySize(0, pool, PS5_KERNEL_DIRECT_ALIGNMENT, &avail_start, &avail) < 0) {
+                return false;
+            }
+            constexpr std::size_t kMinDirectReserve = 1024ull << 20;
+            if (avail < kTotalDirectBytes + kMinDirectReserve) {
+                return false;
+            }
+            std::int64_t phys = -1;
+            if (sceKernelAllocateDirectMemory(
+                    0, pool, kTotalDirectBytes, PS5_KERNEL_DIRECT_ALIGNMENT,
+                    PS5_KERNEL_DIRECT_TYPE_CPU, &phys) != 0 || phys < 0) {
+                return false;
+            }
+            void * addr = nullptr;
+            if (sceKernelMapDirectMemory(
+                    &addr, kTotalDirectBytes,
+                    PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE,
+                    0, phys, PS5_KERNEL_DIRECT_ALIGNMENT) != 0 || !addr) {
+                (void)sceKernelReleaseDirectMemory(phys, kTotalDirectBytes);
+                return false;
+            }
+            direct_phys_ = phys;
+            direct_cap_ = kTotalDirectBytes;
+            ring_mem_ = static_cast<std::uint8_t *>(addr);
+            w_fp16_mem_ = reinterpret_cast<std::uint16_t *>(ring_mem_ + kRingBytesAligned);
+#elif defined(_WIN32)
+            ring_mem_ = static_cast<std::uint8_t *>(_aligned_malloc(kRingBytesAligned, 16384u));
+            w_fp16_mem_ = static_cast<std::uint16_t *>(_aligned_malloc(kWFp16BytesAligned, 64u));
+            if (!ring_mem_ || !w_fp16_mem_) return false;
+#else
+            void * p = nullptr;
+            void * wp = nullptr;
+            if (posix_memalign(&p, 16384u, kRingBytesAligned) == 0) {
+                ring_mem_ = static_cast<std::uint8_t *>(p);
+            }
+            if (posix_memalign(&wp, 64u, kWFp16BytesAligned) == 0) {
+                w_fp16_mem_ = static_cast<std::uint16_t *>(wp);
+            }
+            if (!ring_mem_ || !w_fp16_mem_) return false;
+#endif
+        }
+        if (!thread_started_) {
+            try {
+                worker_ = std::thread([this]() { worker_loop(); });
+                thread_started_ = true;
+            } catch (...) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+#if defined(__x86_64__) || defined(_M_X64)
+    __attribute__((target("avx2")))
+    static void stream_copy_f32_2048_avx2(float * dst_aligned32, const float * src) noexcept {
+        if ((reinterpret_cast<std::uintptr_t>(src) & 31u) == 0u) {
+            _mm_mfence();
+            for (unsigned i = 0; i < kHiddenDim; i += 8u) {
+                const __m256i v = _mm256_stream_load_si256(reinterpret_cast<const __m256i *>(src + i));
+                _mm256_store_ps(dst_aligned32 + i, _mm256_castsi256_ps(v));
+            }
+        } else {
+            for (unsigned i = 0; i < kHiddenDim; i += 8u) {
+                _mm256_store_ps(dst_aligned32 + i, _mm256_loadu_ps(src + i));
+            }
+        }
+    }
+
+    __attribute__((target("avx2,f16c")))
+    static void cache_router_fp16_avx2(std::uint16_t * dst_fp16, const float * src_uma) noexcept {
+        constexpr std::size_t kTotal = std::size_t(kNumExperts) * kHiddenDim;
+        const bool aligned32 = ((reinterpret_cast<std::uintptr_t>(src_uma) & 31u) == 0u);
+        if (aligned32) _mm_mfence();
+        for (std::size_t i = 0; i < kTotal; i += 8u) {
+            const __m256 vf = aligned32
+                ? _mm256_castsi256_ps(_mm256_stream_load_si256(reinterpret_cast<const __m256i *>(src_uma + i)))
+                : _mm256_loadu_ps(src_uma + i);
+            const __m128i vh = _mm256_cvtps_ph(vf, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+            _mm_storeu_si128(reinterpret_cast<__m128i *>(dst_fp16 + i), vh);
+        }
+    }
+
+    __attribute__((target("avx2,fma,f16c")))
+    static float dot2048_fp16_avx2(const std::uint16_t * a_fp16, const float * b_aligned32) noexcept {
+        __m256 acc0 = _mm256_setzero_ps();
+        __m256 acc1 = _mm256_setzero_ps();
+        __m256 acc2 = _mm256_setzero_ps();
+        __m256 acc3 = _mm256_setzero_ps();
+        for (unsigned i = 0; i < kHiddenDim; i += 32u) {
+            const __m256 a0 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i *>(a_fp16 + i)));
+            const __m256 a1 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i *>(a_fp16 + i + 8u)));
+            const __m256 a2 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i *>(a_fp16 + i + 16u)));
+            const __m256 a3 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i *>(a_fp16 + i + 24u)));
+            acc0 = _mm256_fmadd_ps(a0, _mm256_load_ps(b_aligned32 + i),       acc0);
+            acc1 = _mm256_fmadd_ps(a1, _mm256_load_ps(b_aligned32 + i + 8u),  acc1);
+            acc2 = _mm256_fmadd_ps(a2, _mm256_load_ps(b_aligned32 + i + 16u), acc2);
+            acc3 = _mm256_fmadd_ps(a3, _mm256_load_ps(b_aligned32 + i + 24u), acc3);
+        }
+        __m256 sum = _mm256_add_ps(_mm256_add_ps(acc0, acc1), _mm256_add_ps(acc2, acc3));
+        __m128 lo = _mm256_castps256_ps128(sum);
+        __m128 hi = _mm256_extractf128_ps(sum, 1);
+        __m128 s4 = _mm_add_ps(lo, hi);
+        __m128 s2 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+        __m128 s1 = _mm_add_ss(s2, _mm_shuffle_ps(s2, s2, 1));
+        return _mm_cvtss_f32(s1);
+    }
+
+    __attribute__((target("avx2,fma")))
+    static float dot2048_avx2(const float * a, const float * b) noexcept {
+        __m256 acc0 = _mm256_setzero_ps();
+        __m256 acc1 = _mm256_setzero_ps();
+        __m256 acc2 = _mm256_setzero_ps();
+        __m256 acc3 = _mm256_setzero_ps();
+        for (unsigned i = 0; i < kHiddenDim; i += 32u) {
+            acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i),       _mm256_loadu_ps(b + i),       acc0);
+            acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 8u),  _mm256_loadu_ps(b + i + 8u),  acc1);
+            acc2 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 16u), _mm256_loadu_ps(b + i + 16u), acc2);
+            acc3 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 24u), _mm256_loadu_ps(b + i + 24u), acc3);
+        }
+        __m256 sum = _mm256_add_ps(_mm256_add_ps(acc0, acc1), _mm256_add_ps(acc2, acc3));
+        __m128 lo = _mm256_castps256_ps128(sum);
+        __m128 hi = _mm256_extractf128_ps(sum, 1);
+        __m128 s4 = _mm_add_ps(lo, hi);
+        __m128 s2 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+        __m128 s1 = _mm_add_ss(s2, _mm_shuffle_ps(s2, s2, 1));
+        return _mm_cvtss_f32(s1);
+    }
+#endif
+
+    static float dot2048(const float * a, const float * b) noexcept {
+#if defined(__x86_64__) || defined(_M_X64)
+        return dot2048_avx2(a, b);
+#else
+        float s = 0.0f;
+        for (unsigned i = 0; i < kHiddenDim; ++i) s += a[i] * b[i];
+        return s;
+#endif
+    }
+
+    void worker_loop() noexcept {
+        alignas(32) std::array<float, kHiddenDim> local_cur{};
+        std::array<std::uint64_t, 4> local_uncached{};
+        for (;;) {
+            unsigned next_il = 0u;
+            {
+                std::unique_lock<std::mutex> lk(mtx_);
+                cv_req_.wait(lk, [&] { return stop_ || has_req_; });
+                if (stop_) return;
+                next_il = req_next_il_;
+                local_uncached = req_uncached_bits_;
+                std::memcpy(local_cur.data(), req_cur_.data(), sizeof(local_cur));
+                has_req_ = false;
+            }
+
+            if (next_il >= kMaxLayers) continue;
+            const float * w_next = routers_[next_il].w_gate.load(std::memory_order_relaxed);
+            if (!w_next) continue;
+            int pfd = -1;
+            std::uint64_t dummy_off = 0;
+            if (!qwen_resolve_qwen4_bundle_fd_and_offset(next_il, 0u, kQ4Stride, &pfd, &dummy_off) || pfd < 0) {
+                continue;
+            }
+
+            // Compute 256 router logits for layer next_il from WB CPU-cached FP16 copy (~20 us on Zen 2 AVX2+F16C).
+            struct Cand { float score; unsigned ex; };
+            std::array<Cand, kNumExperts> cands{};
+#if defined(__x86_64__) || defined(_M_X64)
+            std::uint16_t * w_fp16_layer = w_fp16_mem_ + std::size_t(next_il) * kNumExperts * kHiddenDim;
+            if (!w_fp16_ready_[next_il].load(std::memory_order_acquire)) {
+                cache_router_fp16_avx2(w_fp16_layer, w_next);
+                w_fp16_ready_[next_il].store(true, std::memory_order_release);
+            }
+            for (unsigned e = 0; e < kNumExperts; ++e) {
+                cands[e] = { dot2048_fp16_avx2(w_fp16_layer + std::size_t(e) * kHiddenDim, local_cur.data()), e };
+            }
+#else
+            for (unsigned e = 0; e < kNumExperts; ++e) {
+                cands[e] = { dot2048(w_next + std::size_t(e) * kHiddenDim, local_cur.data()), e };
+            }
+#endif
+            std::partial_sort(
+                cands.begin(), cands.begin() + kShadowTopM, cands.end(),
+                [](const Cand & x, const Cand & y) { return x.score > y.score; });
+
+            unsigned queued = 0u;
+            for (unsigned rank = 0; rank < kShadowTopM && queued < kShadowK; ++rank) {
+                const unsigned ex = cands[rank].ex;
+                if (((local_uncached[ex >> 6] >> (ex & 63u)) & 1ull) == 0ull) {
+                    continue;
+                }
+                unsigned chosen_slot = kRingSlots;
+                {
+                    std::lock_guard<std::mutex> lk(mtx_);
+                    if (has_req_ || stop_) break; // Newer layer arrived; yield immediately to keep ahead of GPU!
+                    bool already = false;
+                    for (unsigned s = 0; s < kRingSlots; ++s) {
+                        if (ring_[s].state != kEmpty && ring_[s].il == next_il && ring_[s].ex == ex) {
+                            already = true;
+                            break;
+                        }
+                    }
+                    if (already) continue;
+                    for (unsigned tries = 0; tries < kRingSlots; ++tries) {
+                        const unsigned s = (ring_hand_ + tries) % kRingSlots;
+                        if (ring_[s].state != kInFlight) {
+                            chosen_slot = s;
+                            ring_hand_ = (s + 1u) % kRingSlots;
+                            break;
+                        }
+                    }
+                    if (chosen_slot >= kRingSlots) break;
+                    ring_[chosen_slot] = { next_il, ex, kInFlight, ++tick_ };
+                }
+
+                std::uint8_t * dst = ring_mem_ + std::size_t(chosen_slot) * kQ4Stride;
+                const qwen_io_off_t foff = static_cast<qwen_io_off_t>(std::uint64_t(ex) * kQ4Stride);
+                std::size_t done = 0;
+                bool read_ok = true;
+                while (done < kQ4Stride) {
+                    const ssize_t r = __real_pread(pfd, dst + done, kQ4Stride - done, foff + qwen_io_off_t(done));
+                    if (r < 0 && errno == EINTR) continue;
+                    if (r <= 0) { read_ok = false; break; }
+                    done += static_cast<std::size_t>(r);
+                }
+
+                {
+                    std::lock_guard<std::mutex> lk(mtx_);
+                    if (read_ok) {
+                        ring_[chosen_slot].state = kReady;
+                        submitted_.fetch_add(1, std::memory_order_relaxed);
+                    } else {
+                        ring_[chosen_slot] = {};
+                    }
+                }
+                cv_done_.notify_all();
+                if (read_ok) ++queued;
+            }
+        }
+    }
+
+public:
+    QwenShadowPrefetchRing() = default;
+    ~QwenShadowPrefetchRing() {
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            stop_ = true;
+        }
+        cv_req_.notify_all();
+        if (worker_.joinable()) worker_.join();
+#if QWEN_BUNDLE_HAS_PS5_DIRECT_MEM
+        if (ring_mem_ && direct_cap_) {
+            (void)sceKernelMunmap(ring_mem_, direct_cap_);
+        }
+        if (direct_phys_ >= 0 && direct_cap_) {
+            (void)sceKernelReleaseDirectMemory(direct_phys_, direct_cap_);
+        }
+        ring_mem_ = nullptr;
+        w_fp16_mem_ = nullptr;
+        direct_phys_ = -1;
+        direct_cap_ = 0u;
+#else
+        if (ring_mem_) {
+#if defined(_WIN32)
+            _aligned_free(ring_mem_);
+#else
+            std::free(ring_mem_);
+#endif
+            ring_mem_ = nullptr;
+        }
+        if (w_fp16_mem_) {
+#if defined(_WIN32)
+            _aligned_free(w_fp16_mem_);
+#else
+            std::free(w_fp16_mem_);
+#endif
+            w_fp16_mem_ = nullptr;
+        }
+#endif
+    }
+
+    void register_router(unsigned il, const float * w_gate_uma, const float * cur_uma, unsigned n_rows) noexcept {
+        if (il >= kMaxLayers || !w_gate_uma || !cur_uma || n_rows == 0u) return;
+        const float * prev_w = routers_[il].w_gate.exchange(w_gate_uma, std::memory_order_relaxed);
+        if (prev_w != nullptr && prev_w != w_gate_uma) {
+            w_fp16_ready_[il].store(false, std::memory_order_release);
+        }
+        routers_[il].cur.store(cur_uma, std::memory_order_relaxed);
+        routers_[il].n_rows.store(n_rows, std::memory_order_relaxed);
+    }
+
+    void kick_next_layer(
+        unsigned cur_il,
+        unsigned next_il,
+        std::size_t bundle_stride,
+        const std::int32_t * next_slot_map,
+        unsigned n_expert,
+        unsigned cur_layer_misses) noexcept
+    {
+        if (cur_layer_misses < 2u || cur_il >= kMaxLayers || next_il >= kMaxLayers ||
+            bundle_stride != kQ4Stride || !next_slot_map || n_expert != kNumExperts) {
+            return;
+        }
+        const float * cur_ptr = routers_[cur_il].cur.load(std::memory_order_relaxed);
+        const float * w_next  = routers_[next_il].w_gate.load(std::memory_order_relaxed);
+        if (!cur_ptr || !w_next) return;
+        if (g_direct_bundle_part_fd_plus1[next_il].load(std::memory_order_relaxed) <= 0) return;
+
+        std::array<std::uint64_t, 4> uncached{};
+        for (unsigned e = 0; e < kNumExperts; ++e) {
+            if (next_slot_map[e] < 0) {
+                uncached[e >> 6] |= (1ull << (e & 63u));
+            }
+        }
+        if ((uncached[0] | uncached[1] | uncached[2] | uncached[3]) == 0ull) {
+            return; // 100% of next_il experts are already cached!
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            if (!ensure_started_locked()) return;
+            req_next_il_ = next_il;
+            req_uncached_bits_ = uncached;
+#if defined(__x86_64__) || defined(_M_X64)
+            stream_copy_f32_2048_avx2(req_cur_.data(), cur_ptr);
+#else
+            std::memcpy(req_cur_.data(), cur_ptr, kHiddenDim * sizeof(float));
+#endif
+            has_req_ = true;
+        }
+        cv_req_.notify_one();
+    }
+
+    bool try_consume(
+        unsigned il,
+        unsigned ex,
+        std::size_t role_bytes,
+        std::uint8_t * dst0,
+        std::uint8_t * dst1,
+        std::uint8_t * dst2) noexcept
+    {
+        if (il >= kMaxLayers || ex >= kNumExperts || role_bytes * 3u != kQ4Stride ||
+            !dst0 || !dst1 || !dst2 || !thread_started_) {
+            return false;
+        }
+        const std::uint8_t * src = nullptr;
+        unsigned hit_slot = kRingSlots;
+        {
+            std::unique_lock<std::mutex> lk(mtx_);
+            for (;;) {
+                int found_inflight = -1;
+                for (unsigned s = 0; s < kRingSlots; ++s) {
+                    if (ring_[s].il == il && ring_[s].ex == ex) {
+                        if (ring_[s].state == kReady) {
+                            hit_slot = s;
+                            src = ring_mem_ + std::size_t(s) * kQ4Stride;
+                            // Pin temporarily as kInFlight during unlocked memcpy so worker cannot overwrite slot!
+                            ring_[s].state = kInFlight;
+                            break;
+                        }
+                        if (ring_[s].state == kInFlight) {
+                            found_inflight = static_cast<int>(s);
+                        }
+                    }
+                }
+                if (src != nullptr || found_inflight < 0) break;
+                cv_done_.wait(lk);
+            }
+        }
+        if (!src) return false;
+
+        std::memcpy(dst0, src,                   role_bytes);
+        std::memcpy(dst1, src + role_bytes,      role_bytes);
+        std::memcpy(dst2, src + 2u * role_bytes, role_bytes);
+
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            ring_[hit_slot] = {}; // Consume & free ring slot
+        }
+        cv_done_.notify_all();
+        hits_.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+
+    std::uint64_t submitted() const noexcept { return submitted_.load(std::memory_order_relaxed); }
+    std::uint64_t hits() const noexcept { return hits_.load(std::memory_order_relaxed); }
+};
+
+static QwenShadowPrefetchRing g_shadow_prefetch_ring;
+
 } // namespace
 
 extern "C" int __wrap_open(const char * path, int flags, ...) {
@@ -524,4 +989,26 @@ extern "C" void qwen_direct_bundle_io_stats(QwenDirectBundleIoStats * out) {
     out->captured_fds = fds;
     out->has_shared_window = (g_direct_bundle_shared_window.load(std::memory_order_relaxed) != nullptr);
     out->bank_ptrs_verified = g_direct_bundle_bank_ptrs_verified.load(std::memory_order_relaxed);
+    out->shadow_prefetch_submitted = g_shadow_prefetch_ring.submitted();
+    out->shadow_prefetch_hits = g_shadow_prefetch_ring.hits();
+}
+
+extern "C" __attribute__((visibility("default"))) void qwen_shadow_register_layer_router(
+    unsigned il, const float * w_gate_uma, const float * cur_uma, unsigned n_rows) noexcept
+{
+    g_shadow_prefetch_ring.register_router(il, w_gate_uma, cur_uma, n_rows);
+}
+
+extern "C" __attribute__((visibility("default"))) void qwen_shadow_kick_next_layer(
+    unsigned cur_il, unsigned next_il, std::size_t bundle_stride,
+    const std::int32_t * next_slot_map, unsigned n_expert, unsigned cur_layer_misses) noexcept
+{
+    g_shadow_prefetch_ring.kick_next_layer(cur_il, next_il, bundle_stride, next_slot_map, n_expert, cur_layer_misses);
+}
+
+extern "C" __attribute__((visibility("default"))) bool qwen_shadow_try_consume_prefetched(
+    unsigned il, unsigned ex, std::size_t role_bytes,
+    std::uint8_t * dst0, std::uint8_t * dst1, std::uint8_t * dst2) noexcept
+{
+    return g_shadow_prefetch_ring.try_consume(il, ex, role_bytes, dst0, dst1, dst2);
 }
