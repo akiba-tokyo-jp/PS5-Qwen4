@@ -70,8 +70,21 @@ python tools/build_qwen4_openai_server.py `
 ```
 
 This produces the signed `eboot.bin` SELF and build receipt (`PS5_operations: 0`,
-673 lossless driver tables verified) for Profile A (`3,463` trunk slots + `256`
-`blk.40` MTP experts, `qwen4_q4_0_q8_top8_ub256_wave64`).
+673 lossless driver tables verified) for Profile A (`3,535` trunk slots + `256`
+`blk.40` MTP experts at `n_ctx = 4096`; `2,391` trunk slots + `256` `blk.40` MTP
+experts at `n_ctx = 32768`, `qwen4_q4_0_q8_top8_ub256_wave64`).
+
+To stage a runtime tree outside the repository (configured for either standard
+`4096` or autonomous-agent `32768` context tokens in `qwen4-runtime/app.json`):
+
+```powershell
+python tools/stage_qwen4_runtime.py `
+  --eboot "$Qwen4Cache/build-selfs/eboot-qwen4_q4_0_q8_top8_ub256_wave64.bin" `
+  --packed-profile "$Qwen4Cache/profile-a-q4-q8" `
+  --profile profile_a_q4_0 `
+  --context-tokens 32768 `
+  --stage-dir "$Qwen4Cache/staged-ppsa99194-profile-a"
+```
 
 ## 4. Windows native cross-toolchain layout
 
