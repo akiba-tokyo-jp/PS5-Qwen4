@@ -465,7 +465,7 @@
 #endif
             qwen_app_complete_predictive_expert();
 
-            if (!engine_initialized) {
+            if (!engine_initialized || (engine && engine->failed() && !qwen_native_faulted())) {
                 qwen_native_driver_begin();
                 engine.reset();
                 qwen_native_driver_complete();
@@ -587,24 +587,39 @@
                 }
 
                 if (!ran_mtp) {
-                    for (std::uint32_t step = 0; step < max_out; ++step) {
-                        if (job->cancelled.load() || job->disconnected.load()) {
-                            stopped_cancel = true;
-                            break;
-                        }
-                        if (qwen_reset_vk_serialized_flops_cap) {
-                            qwen_reset_vk_serialized_flops_cap();
-                        }
-                        const auto tok = engine->next();
-                        qwen_app_protection_commit();
-                        if (tok.end_of_generation) {
-                            stopped_eos = true;
-                            break;
-                        }
-                        on_emitted_token(tok.id, tok.piece);
-                        if (job->cancelled.load() || job->disconnected.load()) {
-                            stopped_cancel = true;
-                            break;
+                    const bool ran_target_greedy = qwen_app::PrefixCacheHelper::generate_target_only(
+                        *engine,
+                        max_out,
+                        n_ctx_live,
+                        [&]() { return job->cancelled.load() || job->disconnected.load(); },
+                        on_emitted_token,
+                        [&]() {
+                            if (qwen_reset_vk_serialized_flops_cap) {
+                                qwen_reset_vk_serialized_flops_cap();
+                            }
+                        },
+                        stopped_eos,
+                        stopped_cancel);
+                    if (!ran_target_greedy) {
+                        for (std::uint32_t step = 0; step < max_out; ++step) {
+                            if (job->cancelled.load() || job->disconnected.load()) {
+                                stopped_cancel = true;
+                                break;
+                            }
+                            if (qwen_reset_vk_serialized_flops_cap) {
+                                qwen_reset_vk_serialized_flops_cap();
+                            }
+                            const auto tok = engine->next();
+                            qwen_app_protection_commit();
+                            if (tok.end_of_generation) {
+                                stopped_eos = true;
+                                break;
+                            }
+                            on_emitted_token(tok.id, tok.piece);
+                            if (job->cancelled.load() || job->disconnected.load()) {
+                                stopped_cancel = true;
+                                break;
+                            }
                         }
                     }
                 }

@@ -16,7 +16,7 @@ namespace qwen_app {
 // physical heap budget a second time. Native setup verifies window ownership.
 // Fresh Flexible/kernel guards still apply.
 #if defined(QWEN4_NATIVE_TITLE)
-inline constexpr std::uint64_t model_CPU_budget_bytes = 672ull << 20;
+inline constexpr std::uint64_t model_CPU_budget_bytes = 1024ull << 20;
 #else
 inline constexpr std::uint64_t model_CPU_budget_bytes = 512ull << 20;
 #endif

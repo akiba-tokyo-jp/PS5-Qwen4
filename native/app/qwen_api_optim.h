@@ -298,7 +298,11 @@ struct PrefixSlot {
         logits_count = 0;
         min_pos = -1;
         max_pos = -1;
-        mtp_state.clear();
+        if (mtp_state.capacity() > (16u << 20)) {
+            std::vector<std::uint8_t>().swap(mtp_state);
+        } else {
+            mtp_state.clear();
+        }
         mtp_pending_h.clear();
     }
 
@@ -399,10 +403,10 @@ class NgramModDrafter {
         }
     };
 
-    TaggedTable<12u, 16384u> tab12_{};
-    TaggedTable<8u, 16384u> tab8_{};
-    TaggedTable<4u, 16384u> tab4_{};
-    TaggedTable<3u, 16384u> tab3_{};
+    TaggedTable<12u, 32768u> tab12_{};
+    TaggedTable<8u, 32768u> tab8_{};
+    TaggedTable<4u, 32768u> tab4_{};
+    TaggedTable<3u, 32768u> tab3_{};
     std::vector<llama_token> hist_;
     llama_token think_open_ = -1;
     llama_token think_close_ = -1;
@@ -639,6 +643,7 @@ public:
             dft_params.moe_cache_size = 0;
             dft_params.no_perf = false;
             dft_params.type_k = dft_params.type_v = GGML_TYPE_F16;
+            dft_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
 
             ctx_dft_ = llama_init_from_model(model, dft_params);
             if (!ctx_dft_) return false;
@@ -746,6 +751,16 @@ public:
         try {
             const std::size_t sz = llama_state_seq_get_size_ext(ctx_dft_, 0, LLAMA_STATE_SEQ_FLAGS_NONE);
             if (sz == 0) return;
+#if QWEN_API_HAS_PS5_DIRECT_MEMORY
+            const std::uint64_t direct_avail = query_available_direct_bytes();
+            const std::uint64_t flex_avail = query_available_flexible_bytes();
+            const std::size_t old_cap = out_state.capacity();
+            if (sz > old_cap &&
+                (direct_avail < (sz - old_cap) + (1056ull << 20) || flex_avail < (272ull << 20))) {
+                std::vector<std::uint8_t>().swap(out_state);
+                return;
+            }
+#endif
             out_state.resize(sz);
             const std::size_t got = llama_state_seq_get_data_ext(ctx_dft_, out_state.data(), sz, 0, LLAMA_STATE_SEQ_FLAGS_NONE);
             llama_synchronize(ctx_dft_);
@@ -1279,13 +1294,23 @@ struct PrefixCacheHelper {
     };
 
     std::array<qwen_api_opt::PrefixSlot, kMaxSlots> slots_{};
+    void configure_context_sizing(std::uint32_t n_ctx) noexcept {
+        if (n_ctx <= 4096u) {
+            slots_[0].state_buf.set_large_sizing(152u << 20, 2u << 20);
+            slots_[1].state_buf.set_large_sizing(112u << 20, 2u << 20);
+            slots_[2].state_buf.set_large_sizing(92u << 20, 2u << 20);
+            slots_[3].state_buf.set_large_sizing(80u << 20, 2u << 20);
+        } else {
+            const std::size_t trunk_kv_mib = (std::size_t(n_ctx) * 20ull + 1023ull) / 1024ull;
+            const std::size_t slot0_mib = (71ull + trunk_kv_mib + 1ull) & ~std::size_t(1ull);
+            slots_[0].state_buf.set_large_sizing(slot0_mib << 20, 2u << 20);
+            slots_[1].state_buf.set_large_sizing(68u << 20, 2u << 20);
+            slots_[2].state_buf.set_large_sizing(64u << 20, 2u << 20);
+            slots_[3].state_buf.set_large_sizing(64u << 20, 2u << 20);
+        }
+    }
     PrefixCacheHelper() noexcept {
-        // Re-tiered for Qwen4-35B-A3B (-44.4% GDN state: 62.9 MiB base + ~21.25 KiB/tok across 10 QSA layers):
-        // 152 MiB covers full 4,096-token context + inline FP32 logits; total 436 MiB saves 126 MiB Direct-RAM.
-        slots_[0].state_buf.set_large_sizing(152u << 20, 2u << 20);
-        slots_[1].state_buf.set_large_sizing(112u << 20, 2u << 20);
-        slots_[2].state_buf.set_large_sizing(92u << 20, 2u << 20);
-        slots_[3].state_buf.set_large_sizing(80u << 20, 2u << 20);
+        configure_context_sizing(4096u);
     }
     static bool relocate_slot_contents(qwen_api_opt::PrefixSlot & src, qwen_api_opt::PrefixSlot & dst) noexcept {
         if (!src.valid || src.state_size == 0 || !src.state_buf.data()) return false;
@@ -1468,6 +1493,155 @@ struct PrefixCacheHelper {
 #endif
     }
 
+    static std::uint8_t * get_ssd_io_bounce() noexcept {
+        static std::uint8_t * s_buf = []() noexcept -> std::uint8_t * {
+#if defined(_WIN32)
+            return static_cast<std::uint8_t *>(_aligned_malloc(1u << 20, 16384u));
+#else
+            void * p = nullptr;
+            return (::posix_memalign(&p, 16384u, 1u << 20) == 0) ? static_cast<std::uint8_t *>(p) : nullptr;
+#endif
+        }();
+        return s_buf;
+    }
+
+    struct SsdWriteStream {
+        int fd = -1;
+        bool direct = false;
+        std::uint8_t * buf = nullptr;
+        std::size_t pos = 0;
+
+        bool open(const char * path) noexcept {
+#if defined(_WIN32)
+            fd = ::_open(path, _O_WRONLY | _O_CREAT | _O_TRUNC | _O_BINARY, _S_IREAD | _S_IWRITE);
+            direct = false;
+#elif defined(__ELF__) && defined(O_DIRECT)
+            buf = get_ssd_io_bounce();
+            if (buf) {
+                fd = ::open(path, O_WRONLY | O_CREAT | O_TRUNC | O_DIRECT, 0644);
+                if (fd >= 0) {
+                    direct = true;
+                    pos = 0;
+                    return true;
+                }
+            }
+            fd = ::open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            direct = false;
+#else
+            fd = ::open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            direct = false;
+#endif
+            return fd >= 0;
+        }
+
+        bool write(const void * src, std::size_t len) noexcept {
+            if (fd < 0) return false;
+            if (len == 0) return true;
+            if (!direct) return write_all_fd(fd, src, len);
+            constexpr std::size_t kCap = 1u << 20;
+            const auto * p = static_cast<const std::uint8_t *>(src);
+            std::size_t done = 0;
+            while (done < len) {
+                const std::size_t take = std::min<std::size_t>(len - done, kCap - pos);
+                std::memcpy(buf + pos, p + done, take);
+                pos += take;
+                done += take;
+                if (pos == kCap) {
+                    if (!write_all_fd(fd, buf, kCap)) return false;
+                    pos = 0;
+                }
+            }
+            return true;
+        }
+
+        bool finish_and_close() noexcept {
+            bool ok = (fd >= 0);
+            if (ok && direct && pos > 0) {
+                const std::size_t aligned = (pos + 16383u) & ~std::size_t(16383u);
+                if (aligned > pos) std::memset(buf + pos, 0, aligned - pos);
+                ok = write_all_fd(fd, buf, aligned);
+                pos = 0;
+            }
+            if (fd >= 0) {
+                close_portable(fd);
+                fd = -1;
+            }
+            return ok;
+        }
+
+        ~SsdWriteStream() {
+            if (fd >= 0) close_portable(fd);
+        }
+    };
+
+    struct SsdReadStream {
+        int fd = -1;
+        bool direct = false;
+        std::uint8_t * buf = nullptr;
+        std::size_t pos = 0;
+        std::size_t avail = 0;
+
+        bool open(const char * path) noexcept {
+#if defined(_WIN32)
+            fd = ::_open(path, _O_RDONLY | _O_BINARY);
+            direct = false;
+#elif defined(__ELF__) && defined(O_DIRECT)
+            buf = get_ssd_io_bounce();
+            if (buf) {
+                fd = ::open(path, O_RDONLY | O_DIRECT, 0);
+                if (fd >= 0) {
+                    direct = true;
+                    pos = 0;
+                    avail = 0;
+                    return true;
+                }
+            }
+            fd = ::open(path, O_RDONLY, 0);
+            direct = false;
+#else
+            fd = ::open(path, O_RDONLY, 0);
+            direct = false;
+#endif
+            return fd >= 0;
+        }
+
+        bool read(void * dst, std::size_t len) noexcept {
+            if (fd < 0) return false;
+            if (len == 0) return true;
+            if (!direct) return read_all_fd(fd, dst, len);
+            constexpr std::size_t kCap = 1u << 20;
+            auto * out = static_cast<std::uint8_t *>(dst);
+            std::size_t done = 0;
+            while (done < len) {
+                if (pos == avail) {
+                    pos = 0;
+                    avail = 0;
+#if defined(_WIN32)
+                    const int r = ::_read(fd, buf, static_cast<unsigned>(kCap));
+#else
+                    const ssize_t r = ::read(fd, buf, kCap);
+#endif
+                    if (r <= 0) return false;
+                    avail = static_cast<std::size_t>(r);
+                }
+                const std::size_t take = std::min<std::size_t>(len - done, avail - pos);
+                std::memcpy(out + done, buf + pos, take);
+                pos += take;
+                done += take;
+            }
+            return true;
+        }
+
+        void close() noexcept {
+            if (fd >= 0) {
+                close_portable(fd);
+                fd = -1;
+            }
+        }
+
+        ~SsdReadStream() { close(); }
+    };
+
     void update_ssd_indexed_count() noexcept {
         std::uint64_t n = 0;
         for (const auto & e : ssd_index_) if (e.valid) ++n;
@@ -1476,6 +1650,7 @@ struct PrefixCacheHelper {
 
     void configure_ssd_store(const std::string & dir, bool enabled, std::uint32_t n_ctx,
                              std::uint32_t canon_chunk = 128u, bool spill_on_evict = false) noexcept {
+        configure_context_sizing(n_ctx);
         ssd_enabled_ = enabled && !dir.empty();
         ssd_spill_on_evict_ = spill_on_evict;
         ssd_dir_ = dir;
@@ -1493,25 +1668,23 @@ struct PrefixCacheHelper {
 #endif
         for (std::size_t i = 0; i < kMaxSsdSlots; ++i) {
             const std::string p = ssd_slot_path(i);
-            const int fd = open_ro_portable(p.c_str());
-            if (fd < 0) continue;
+            SsdReadStream rs;
+            if (!rs.open(p.c_str())) continue;
             SsdPrefixFileHeader hdr{};
-            if (!read_all_fd(fd, &hdr, sizeof(hdr)) ||
+            if (!rs.read(&hdr, sizeof(hdr)) ||
                 std::memcmp(hdr.magic, kSsdPrefixMagic, 8) != 0 ||
                 hdr.version != 1u ||
                 hdr.n_ctx != ssd_n_ctx_ ||
                 hdr.canon_chunk != ssd_canon_chunk_ ||
                 hdr.token_count == 0u || hdr.token_count > ssd_n_ctx_ ||
-                hdr.state_size == 0u || hdr.state_size > (512ull << 20)) {
-                close_portable(fd);
+                hdr.state_size == 0u || hdr.state_size > (160ull << 20)) {
                 continue;
             }
             std::vector<llama_token> toks(hdr.token_count);
-            if (!read_all_fd(fd, toks.data(), toks.size() * sizeof(llama_token))) {
-                close_portable(fd);
+            if (!rs.read(toks.data(), toks.size() * sizeof(llama_token))) {
                 continue;
             }
-            close_portable(fd);
+            rs.close();
             std::uint64_t mh = fnv1a64_bytes(&hdr, offsetof(SsdPrefixFileHeader, meta_checksum));
             mh = fnv1a64_bytes(toks.data(), toks.size() * sizeof(llama_token), mh);
             if (mh != hdr.meta_checksum) continue;
@@ -1535,8 +1708,9 @@ struct PrefixCacheHelper {
     }
 
     bool save_slot_to_ssd(qwen_api_opt::PrefixSlot & slot) noexcept {
+        constexpr std::size_t kMaxSsdPersistStateBytes = 160ull << 20;
         if (!ssd_enabled_ || !slot.valid || slot.ssd_persisted || slot.tokens.empty() ||
-            slot.state_size == 0 || !slot.state_buf.data()) {
+            slot.state_size == 0 || slot.state_size > kMaxSsdPersistStateBytes || !slot.state_buf.data()) {
             return false;
         }
         if (!slot.canonical_32 && !slot.has_logits && slot.kind != 3) {
@@ -1577,7 +1751,7 @@ struct PrefixCacheHelper {
         const std::size_t lg_bytes = slot.has_logits ? (slot.logits_count * sizeof(float)) : 0u;
         const std::uint8_t * lg_ptr = (lg_bytes > 0 && slot.logits_data()) ? slot.logits_data() : nullptr;
         const bool write_mtp = (!slot.mtp_state.empty() && !slot.mtp_pending_h.empty() &&
-                                slot.mtp_state.size() <= (64ull << 20) && slot.mtp_pending_h.size() <= 65536u);
+                                slot.mtp_state.size() <= (96ull << 20) && slot.mtp_pending_h.size() <= 65536u);
         const std::uint64_t mtp_trl[2] = {
             write_mtp ? static_cast<std::uint64_t>(slot.mtp_state.size()) : 0ull,
             write_mtp ? static_cast<std::uint64_t>(slot.mtp_pending_h.size()) : 0ull,
@@ -1606,18 +1780,18 @@ struct PrefixCacheHelper {
         const std::string final_path = ssd_slot_path(target_idx);
         const std::string tmp_path = final_path + ".tmp";
         (void)std::remove(tmp_path.c_str());
-        const int fd = open_wo_trunc_portable(tmp_path.c_str());
-        if (fd < 0) return false;
+        SsdWriteStream ws;
+        if (!ws.open(tmp_path.c_str())) return false;
         const bool ok =
-            write_all_fd(fd, &hdr, sizeof(hdr)) &&
-            write_all_fd(fd, slot.tokens.data(), slot.tokens.size() * sizeof(llama_token)) &&
-            write_all_fd(fd, slot.state_buf.data(), slot.state_size) &&
-            (lg_ptr == nullptr || write_all_fd(fd, lg_ptr, lg_bytes)) &&
+            ws.write(&hdr, sizeof(hdr)) &&
+            ws.write(slot.tokens.data(), slot.tokens.size() * sizeof(llama_token)) &&
+            ws.write(slot.state_buf.data(), slot.state_size) &&
+            (lg_ptr == nullptr || ws.write(lg_ptr, lg_bytes)) &&
             (!write_mtp || (
-                write_all_fd(fd, mtp_trl, sizeof(mtp_trl)) &&
-                write_all_fd(fd, slot.mtp_state.data(), slot.mtp_state.size()) &&
-                write_all_fd(fd, slot.mtp_pending_h.data(), slot.mtp_pending_h.size() * sizeof(float))));
-        close_portable(fd);
+                ws.write(mtp_trl, sizeof(mtp_trl)) &&
+                ws.write(slot.mtp_state.data(), slot.mtp_state.size()) &&
+                ws.write(slot.mtp_pending_h.data(), slot.mtp_pending_h.size() * sizeof(float)))) &&
+            ws.finish_and_close();
         if (!ok) {
             (void)std::remove(tmp_path.c_str());
             return false;
@@ -1702,8 +1876,8 @@ struct PrefixCacheHelper {
         if (!slot.state_buf.ensure(total_need, kMinDirectReserveBytes)) return nullptr;
 
         const std::string p = ssd_slot_path(ssd_idx);
-        const int fd = open_ro_portable(p.c_str());
-        if (fd < 0) {
+        SsdReadStream rs;
+        if (!rs.open(p.c_str())) {
             e = {};
             update_ssd_indexed_count();
             return nullptr;
@@ -1711,22 +1885,22 @@ struct PrefixCacheHelper {
         SsdPrefixFileHeader hdr{};
         std::vector<llama_token> file_toks(e.tokens.size());
         bool ok =
-            read_all_fd(fd, &hdr, sizeof(hdr)) &&
+            rs.read(&hdr, sizeof(hdr)) &&
             hdr.state_size == e.state_size &&
             hdr.token_count == e.tokens.size() &&
-            read_all_fd(fd, file_toks.data(), file_toks.size() * sizeof(llama_token)) &&
-            read_all_fd(fd, slot.state_buf.data(), e.state_size) &&
-            (lg_bytes == 0 || read_all_fd(fd, slot.state_buf.data() + lg_off, lg_bytes));
+            rs.read(file_toks.data(), file_toks.size() * sizeof(llama_token)) &&
+            rs.read(slot.state_buf.data(), e.state_size) &&
+            (lg_bytes == 0 || rs.read(slot.state_buf.data() + lg_off, lg_bytes));
         if (ok && (hdr.reserved0 & 1u) != 0u) {
             std::uint64_t mtp_trl[2]{};
-            if (read_all_fd(fd, mtp_trl, sizeof(mtp_trl)) &&
-                mtp_trl[0] > 0u && mtp_trl[0] <= (64ull << 20) &&
+            if (rs.read(mtp_trl, sizeof(mtp_trl)) &&
+                mtp_trl[0] > 0u && mtp_trl[0] <= (32ull << 20) &&
                 mtp_trl[1] > 0u && mtp_trl[1] <= 65536u) {
                 try {
                     std::vector<std::uint8_t> m_st(static_cast<std::size_t>(mtp_trl[0]));
                     std::vector<float> m_h(static_cast<std::size_t>(mtp_trl[1]));
-                    if (read_all_fd(fd, m_st.data(), m_st.size()) &&
-                        read_all_fd(fd, m_h.data(), m_h.size() * sizeof(float))) {
+                    if (rs.read(m_st.data(), m_st.size()) &&
+                        rs.read(m_h.data(), m_h.size() * sizeof(float))) {
                         slot.mtp_state = std::move(m_st);
                         slot.mtp_pending_h = std::move(m_h);
                     }
@@ -1736,7 +1910,7 @@ struct PrefixCacheHelper {
                 }
             }
         }
-        close_portable(fd);
+        rs.close();
         if (!ok || file_toks != e.tokens) {
             slot.invalidate();
             e = {};
@@ -2355,7 +2529,9 @@ struct PrefixCacheHelper {
             engine.inside_prefill_ = false;
 
             const bool full_canon_32 = cur_canonical_32 && ((prompt_len % chunk) == 0) && is_kpool_aligned(prompt_len);
-            active_full_idx_ = upsert_slot(engine, engine.prompt_.data(), prompt_len, true, 2, full_canon_32, snap_slot_idx, tail_slot_idx);
+            active_full_idx_ = upsert_slot(
+                engine, engine.prompt_.data(), prompt_len, true, 2, full_canon_32,
+                snap_slot_idx, tail_slot_idx, full_canon_32);
             boundary.complete();
             engine.ready_ = true;
             engine.stage("inference_prefill_completed");
@@ -2448,7 +2624,13 @@ struct PrefixCacheHelper {
             }
             engine.guard();
             ScopedGpuBoundary boundary(engine.gpu_begin_, engine.gpu_complete_, engine.gpu_retain_);
-            const int idx = upsert_slot(engine, tmp_turn_tokens.data(), total_len, false, 3, false, active_full_idx_, -1, false);
+            const bool turn_canon_32 = ((total_len % 32u) == 0u);
+            int idx = upsert_slot(engine, tmp_turn_tokens.data(), total_len, false, 3, turn_canon_32, active_full_idx_, -1, false);
+            if (idx < 0 && turn_canon_32 && total_len > 4096u && slots_[0].valid &&
+                slots_[0].tokens.size() < total_len &&
+                std::equal(slots_[0].tokens.begin(), slots_[0].tokens.end(), tmp_turn_tokens.begin())) {
+                idx = upsert_slot(engine, tmp_turn_tokens.data(), total_len, false, 3, true, active_full_idx_, -1, true);
+            }
             boundary.complete();
             if (idx >= 0) {
                 active_turn_idx_ = idx;
@@ -2459,6 +2641,86 @@ struct PrefixCacheHelper {
         } catch (...) {
             return false;
         }
+    }
+
+    template <typename CancelFn, typename EmitFn, typename ResetFlopsFn>
+    static bool generate_target_only(
+        LlamaEngine & engine,
+        std::uint32_t max_out,
+        std::uint32_t n_ctx_live,
+        CancelFn && is_cancelled,
+        EmitFn && emit_token,
+        ResetFlopsFn && reset_flops_cap,
+        bool & stopped_eos,
+        bool & stopped_cancel)
+    {
+#if __has_include("llama-ext.h")
+        engine.require_healthy();
+        if (!engine.ready_ || max_out == 0 || !engine.vocabulary_) {
+            return false;
+        }
+        const int n_vocab = llama_vocab_n_tokens(engine.vocabulary_);
+        if (n_vocab <= 0) return false;
+        const float * cur_logits = engine.effective_logits();
+        if (!cur_logits) return false;
+
+        auto render_tok = [&](llama_token id) -> std::string {
+            std::string piece(256, '\0');
+            int sz = llama_token_to_piece(engine.vocabulary_, id, piece.data(), int(piece.size()), 0, true);
+            if (sz < 0) {
+                if (sz < -(1 << 20)) throw std::runtime_error("Token piece exceeds output bound");
+                piece.resize(std::size_t(-sz));
+                sz = llama_token_to_piece(engine.vocabulary_, id, piece.data(), int(piece.size()), 0, true);
+            }
+            if (sz < 0 || std::size_t(sz) > piece.size()) throw std::runtime_error("Token rendering failed");
+            piece.resize(std::size_t(sz));
+            return piece;
+        };
+
+        try {
+            for (std::uint32_t step = 0; step < max_out; ++step) {
+                if (is_cancelled()) {
+                    stopped_cancel = true;
+                    break;
+                }
+                if (step > 0) {
+                    // cur_logits already updated at end of previous step
+                }
+                const llama_token tok_id = qwen_api_opt::MtpSpeculativeDecoder::greedy_argmax(cur_logits, n_vocab);
+                if (llama_vocab_is_eog(engine.vocabulary_, tok_id)) {
+                    stopped_eos = true;
+                    break;
+                }
+                std::string piece = render_tok(tok_id);
+                emit_token(tok_id, piece);
+                if (is_cancelled()) {
+                    stopped_cancel = true;
+                    break;
+                }
+                if (step + 1 >= max_out || std::uint64_t(engine.position_) + 1u > n_ctx_live) {
+                    break;
+                }
+                reset_flops_cap();
+                engine.process(tok_id, engine.position_, true);
+                engine.position_ += 1;
+                qwen_app_protection_commit();
+                cur_logits = llama_get_logits_ith(engine.context_, 0);
+                if (!cur_logits) {
+                    throw std::runtime_error("Missing target decode logits");
+                }
+            }
+            engine.pending_ = LLAMA_TOKEN_NULL;
+            return true;
+        } catch (...) {
+            engine.failed_ = true;
+            throw;
+        }
+#else
+        (void)engine; (void)max_out; (void)n_ctx_live;
+        (void)is_cancelled; (void)emit_token; (void)reset_flops_cap;
+        (void)stopped_eos; (void)stopped_cancel;
+        return false;
+#endif
     }
 
     template <typename CancelFn, typename EmitFn>

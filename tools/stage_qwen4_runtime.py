@@ -369,8 +369,8 @@ def stage_qwen4_runtime_tree(
     """Assemble a verified host staging directory for PS5 Title PPSA99194 (/app0/qwen4-runtime)."""
     if profile_name not in base.QWEN4_PROFILES:
         raise ValueError(f"Unknown Qwen4 profile: {profile_name}")
-    if context_tokens < 256 or context_tokens > 4096:
-        raise ValueError(f"context_tokens must be in [256, 4096], got {context_tokens}")
+    if context_tokens < 256 or context_tokens > 32768:
+        raise ValueError(f"context_tokens must be in [256, 32768], got {context_tokens}")
     if prefill_tokens < 1 or prefill_tokens > 256:
         raise ValueError(f"prefill_tokens must be in [1, 256], got {prefill_tokens}")
 

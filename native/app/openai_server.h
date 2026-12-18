@@ -159,7 +159,7 @@ inline Json normalize_messages(const Json & raw) {
         }
         std::string role = item["role"].get<std::string>();
         if (role == "developer") role = "system";
-        if (role != "system" && role != "user" && role != "assistant") {
+        if (role != "system" && role != "user" && role != "assistant" && role != "tool") {
             throw std::invalid_argument("Unsupported message role: " + role);
         }
         std::string content;
@@ -181,7 +181,31 @@ inline Json normalize_messages(const Json & raw) {
                 throw std::invalid_argument("Message content must be a string, null, or array of text parts");
             }
         }
-        out.push_back({{"role", role}, {"content", content}});
+        Json msg_obj = {{"role", role}, {"content", content}};
+        if (role == "tool") {
+            if (item.contains("tool_call_id") && item["tool_call_id"].is_string()) {
+                msg_obj["tool_call_id"] = item["tool_call_id"];
+            }
+            if (item.contains("name") && item["name"].is_string()) {
+                msg_obj["name"] = item["name"];
+            }
+        } else if (role == "assistant" && item.contains("tool_calls") && item["tool_calls"].is_array()) {
+            Json norm_tcs = Json::array();
+            for (auto tc : item["tool_calls"]) {
+                if (tc.is_object() && tc.contains("function") && tc["function"].is_object()) {
+                    auto & fn = tc["function"];
+                    if (fn.contains("arguments") && fn["arguments"].is_string()) {
+                        try {
+                            auto parsed_args = Json::parse(fn["arguments"].get<std::string>());
+                            if (parsed_args.is_object()) fn["arguments"] = std::move(parsed_args);
+                        } catch (...) {}
+                    }
+                }
+                norm_tcs.push_back(std::move(tc));
+            }
+            msg_obj["tool_calls"] = std::move(norm_tcs);
+        }
+        out.push_back(std::move(msg_obj));
     }
     return out;
 }
@@ -295,9 +319,9 @@ inline void serve_openai_api(
 
     httplib::Server server;
     server.new_task_queue = [] { return new httplib::ThreadPool(4, 4, 16); };
-    server.set_payload_max_length(2u << 20);
-    server.set_read_timeout(60);
-    server.set_write_timeout(300);
+    server.set_payload_max_length(8u << 20);
+    server.set_read_timeout(120);
+    server.set_write_timeout(900);
 
     std::mutex q_mutex;
     std::condition_variable q_cv;
@@ -518,7 +542,8 @@ inline void serve_openai_api(
                     try {
                         Json probe_msgs = msgs;
                         auto & last_m = probe_msgs.back();
-                        if (last_m.is_object() && last_m.value("role", "") == "user") {
+                        const std::string last_role = last_m.is_object() ? last_m.value("role", "") : "";
+                        if (last_m.is_object() && (last_role == "user" || last_role == "tool")) {
                             const std::string orig_c = last_m.value("content", "");
                             last_m["content"] = (!orig_c.empty() && orig_c[0] == 'A') ? "B" : "A";
                             const std::string cand = qwen_app::render_chat_prompt(chat_template, chat_program, probe_msgs, enable_thinking);

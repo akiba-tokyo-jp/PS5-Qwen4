@@ -187,6 +187,9 @@ class Qwen4Phase4SelfAndServerTests(unittest.TestCase):
         self.assertIn("qwen4_trunk_moe_overrides", out_a)
         self.assertIn("struct Qwen4DirectBundleFdOwner", out_a)
         self.assertIn("qwen_app_route_begin(5u);", out_a)
+        self.assertIn("v >= 256 && v <= 32768", out_a)
+        self.assertIn("ctx_params.type_k = GGML_TYPE_F16;", out_a)
+        self.assertIn("ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;", out_a)
         self.assertNotIn("Expert_Q2_paths.size()!=76", out_a)
 
         with self.assertRaises(ValueError):
@@ -310,8 +313,11 @@ class Qwen4Phase4SelfAndServerTests(unittest.TestCase):
                 eboot_path=fake_eboot,
                 stage_dir=stage_packed,
                 profile_name="profile_a_q4_0",
+                context_tokens=32768,
                 packed_profile_dir=fake_packed,
             )
+            staged_app_j = json.loads((stage_packed / "qwen4-runtime/app.json").read_text(encoding="utf-8"))
+            self.assertEqual(staged_app_j["context_tokens"], 32768)
             self.assertTrue(rec2["model_receipt_present"])
             self.assertEqual(rec2["gguf_splits_staged"], 1)
             self.assertEqual(rec2["bundle_parts_staged"], 40)

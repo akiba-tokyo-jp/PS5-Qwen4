@@ -421,6 +421,12 @@ def transform_qwen4_candidate_entry(
     )
     out = _require_replace(
         out,
+        "                    if (v >= 256 && v <= 4096) configured_n_ctx = v;",
+        "                    if (v >= 256 && v <= 32768) configured_n_ctx = v;",
+        "qwen4_configurable_context_tokens_32k",
+    )
+    out = _require_replace(
+        out,
         "                    if (sv >= 3072u && sv <= 3968u) target_moe_slots = sv;",
         "                    if (sv >= 2048u && sv <= 6144u) { target_moe_slots = sv; qwen4_explicit_moe_slots = true; }",
         "qwen4_configurable_moe_slots_range",
@@ -436,8 +442,23 @@ def transform_qwen4_candidate_entry(
         "        }",
         "\n".join([
             "        const bool qwen4_model_has_mtp = (model && llama_model_n_layer_nextn(model) > 0);",
+            "        const std::size_t qwen4_trunk_kv_mib = (std::size_t(configured_n_ctx) * 20ull + 1023ull) / 1024ull;",
+            "        const std::size_t qwen4_mtp_kv_mib = qwen4_model_has_mtp ? ((std::size_t(configured_n_ctx) * 2ull + 1023ull) / 1024ull) : 0ull;",
+            "        const std::size_t qwen4_graph_extra_mib =",
+            "            (configured_n_ctx > 4096u)",
+            "                ? (((std::size_t(configured_n_ctx - 4096u) * 26ull) + 1023ull) / 1024ull + 112ull)",
+            "                : 0ull;",
+            "        const std::size_t qwen4_slot0_mib =",
+            "            (configured_n_ctx <= 4096u)",
+            "                ? 152ull",
+            "                : ((71ull + qwen4_trunk_kv_mib + 1ull) & ~std::size_t(1ull));",
+            "        const std::size_t qwen4_prefix_pool_mib =",
+            "            (configured_n_ctx <= 4096u)",
+            "                ? 436ull",
+            "                : (qwen4_slot0_mib + 68ull + 64ull + 64ull);",
+            "        const std::size_t qwen4_fixed_base_mib = qwen4_model_has_mtp ? 2150ull : 1646ull;",
             "        const std::size_t qwen4_post_moe_direct_reserve =",
-            "            qwen4_model_has_mtp ? (2754ull << 20) : (2240ull << 20);",
+            "            (qwen4_fixed_base_mib + qwen4_trunk_kv_mib + qwen4_mtp_kv_mib + qwen4_graph_extra_mib + qwen4_prefix_pool_mib) << 20;",
             "        const std::size_t qwen4_avail_for_moe =",
             "            (driver_free > qwen4_post_moe_direct_reserve)",
             "                ? (driver_free - qwen4_post_moe_direct_reserve)",
@@ -461,7 +482,11 @@ def transform_qwen4_candidate_entry(
     out = _require_replace(
         out,
         "        ctx_params.n_ubatch = configured_prefill_tokens;",
-        "        ctx_params.n_ubatch = configured_prefill_tokens;\n        ctx_params.n_outputs_max = 4u;",
+        "        ctx_params.n_ubatch = configured_prefill_tokens;\n"
+        "        ctx_params.n_outputs_max = 4u;\n"
+        "        ctx_params.type_k = GGML_TYPE_F16;\n"
+        "        ctx_params.type_v = GGML_TYPE_F16;\n"
+        "        ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;",
         "qwen4_cap_n_outputs_max",
     )
 
@@ -761,6 +786,7 @@ def rewrite_vfs_overlay(
             "direct_gpu_bundle_io.inc",
             "first_generation_policy.h",
             "immutable_row_cache.h",
+            "model_cpu_budget.h",
             "model_receipt.h",
             "moe_residency_codec.h",
             "predictive_model_geometry.h",
@@ -2296,12 +2322,22 @@ extern "C" __attribute__((visibility("default"))) std::uint32_t qwen_app_moe_pre
     )
 
 
-def transform_cache_expanded_moe_slots(cache_text: str, max_active_slots: int = 3968) -> str:
-    """Expand the Direct-RAM MoE SLRU active-slot ceiling (3,456 for Qwen4 Q4_0; 6,144 for Qwen4 Q2; 3,968 default)."""
+def transform_cache_expanded_moe_slots(
+    cache_text: str,
+    max_active_slots: int = 3968,
+    min_active_slots: int | None = None,
+) -> str:
+    """Expand the Direct-RAM MoE SLRU active-slot ceiling (Qwen4: [2,048..3,968/6,144]; legacy default: [3,072..3,968])."""
     if max_active_slots < 2048 or max_active_slots > 6144:
         raise ValueError(f"Unsupported MoE slot ceiling: {max_active_slots}")
-    min_slot = 3072 if max_active_slots == 3968 else 2048
-    max_slot = 3968 if max_active_slots == 3968 else 6144
+    if min_active_slots is None:
+        min_slot = 3072 if max_active_slots == 3968 else 2048
+        max_slot = 3968 if max_active_slots == 3968 else 6144
+    else:
+        if min_active_slots < 2048 or min_active_slots > max_active_slots:
+            raise ValueError(f"Unsupported MoE slot floor: {min_active_slots}")
+        min_slot = min_active_slots
+        max_slot = 3968 if max_active_slots <= 3968 else 6144
     out = _require_replace(
         cache_text,
         "while (g.n_slots < max_slots && g.n_slots < 3712 && alloc_size(g, g.n_slots + 1) <= budget) {",
@@ -2336,7 +2372,11 @@ def transform_cache_expanded_moe_slots(cache_text: str, max_active_slots: int = 
     return out
 
 
-def transform_cache_multigroup_and_continuous_decode(cache_text: str, max_active_slots: int = 3968) -> str:
+def transform_cache_multigroup_and_continuous_decode(
+    cache_text: str,
+    max_active_slots: int = 3968,
+    min_active_slots: int | None = None,
+) -> str:
     """Partition 40-layer Qwen4 MoE cache into 2x20-layer groups (<=1.12 GiB/bank << 2 GiB) and expose Route 2 continuous-decode C hooks."""
     out = _require_replace(
         cache_text,
@@ -2432,8 +2472,12 @@ def transform_cache_multigroup_and_continuous_decode(cache_text: str, max_active
         "cache_multigroup_scheduler_slot_maps",
     )
 
-    min_slot = 3072 if max_active_slots == 3968 else 2048
-    max_slot = 3968 if max_active_slots == 3968 else 6144
+    if min_active_slots is None:
+        min_slot = 3072 if max_active_slots == 3968 else 2048
+        max_slot = 3968 if max_active_slots == 3968 else 6144
+    else:
+        min_slot = min_active_slots
+        max_slot = 3968 if max_active_slots <= 3968 else 6144
     out = _require_replace(
         out,
         f"        if(!out||!resident_original_geometry||groups.size()!=1||predicted_layer>=0||\n"

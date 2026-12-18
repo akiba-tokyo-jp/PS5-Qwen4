@@ -34,6 +34,7 @@ import resident_shader_integrity
 API_OVERLAY_HEADERS = (
     "bootstrap_journal_path.h",
     "first_generation_policy.h",
+    "model_cpu_budget.h",
     "model_receipt.h",
     "resident_shader_integrity.h",
     "openai_server.h",
@@ -1011,8 +1012,11 @@ def build_qwen4_selfs(
         cache_cpp = out_dir / f"qwen4_cache_{profile_name}.private.cpp"
         cache_cpp.write_text(
             base.transform_cache_multigroup_and_continuous_decode(
-                base.transform_cache_expanded_moe_slots(pre_slots_cache_cpp, max_active_slots=slot_cap),
+                base.transform_cache_expanded_moe_slots(
+                    pre_slots_cache_cpp, max_active_slots=slot_cap, min_active_slots=2048
+                ),
                 max_active_slots=slot_cap,
+                min_active_slots=2048,
             ),
             encoding="utf-8",
             newline="\n",

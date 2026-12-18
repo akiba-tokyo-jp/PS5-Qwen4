@@ -1109,11 +1109,16 @@ int main(int argc, char ** argv) {
 
             for label, slot_cap in (("profile_a_q4_0", 3968),):
                 cache_cpp_out = out_dir / f"qwen4_cache_{label}.private.cpp"
-                cache_cpp_out.write_text(
-                    builder.transform_cache_multigroup_and_continuous_decode(
-                        builder.transform_cache_expanded_moe_slots(pre_slots_cache_cpp, max_active_slots=slot_cap),
-                        max_active_slots=slot_cap,
+                transformed_cache_cpp = builder.transform_cache_multigroup_and_continuous_decode(
+                    builder.transform_cache_expanded_moe_slots(
+                        pre_slots_cache_cpp, max_active_slots=slot_cap, min_active_slots=2048
                     ),
+                    max_active_slots=slot_cap,
+                    min_active_slots=2048,
+                )
+                self.assertIn("slots<2048||slots>3968", transformed_cache_cpp)
+                cache_cpp_out.write_text(
+                    transformed_cache_cpp,
                     encoding="utf-8",
                     newline="\n",
                 )
