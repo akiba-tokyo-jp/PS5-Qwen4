@@ -38,6 +38,7 @@ API_OVERLAY_HEADERS = (
     "resident_shader_integrity.h",
     "openai_server.h",
     "qwen_api_optim.h",
+    "qwen4_mtp_vocab_mask.h",
     "llama_engine.h",
     "model_identity_namespace.h",
     "checkpoint_device_pool_trial.h",
@@ -608,10 +609,16 @@ def build_qwen4_selfs(
     if res_ar.returncode != 0:
         raise RuntimeError(f"llvm-ar replacement of llama-vocab.cpp.o failed: {res_ar.stderr}")
 
-    # 0e. Qwen4 llama-context.o (1-layer MTP head graph_max_nodes pricing + non-overlapping sched/reserve reset).
+    # 0e. Qwen4 llama-context.o (1-layer MTP head graph_max_nodes pricing + non-overlapping sched/reserve reset + zero-submit UMA readback).
     ctx_src_text = checkpoint_trial_source.transform(
         (llama_src / "src/llama-context.cpp").read_text(encoding="utf-8"), True
     ).replace('#include "checkpoint_device_trial.h"', '#include "checkpoint_device_pool_trial.h"')
+    ctx_src_text = base._require_replace(
+        ctx_src_text,
+        '#include "llama-context.h"',
+        '#include "llama-context.h"\nextern "C" bool qwen_completed_routes_is_active() noexcept;',
+        "qwen4_ctx_completed_routes_extern_decl",
+    )
     ctx_src_text = base._require_replace(
         ctx_src_text,
         "ggml_backend_alloc_ctx_tensors_from_buft(mbuf_cur.ctx.get(), buft)",
@@ -645,13 +652,33 @@ def build_qwen4_selfs(
         "                ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));",
         "                if (t_logits->ne[0] < n_vocab && t_logits->ne[1] == n_outputs) {\n"
         "                    const size_t row_bytes = static_cast<size_t>(t_logits->ne[0]) * sizeof(float);\n"
-        "                    ggml_backend_tensor_get_2d_async(\n"
-        "                        backend_res, t_logits, logits_out, 0,\n"
-        "                        row_bytes, static_cast<size_t>(n_outputs), row_bytes, static_cast<size_t>(n_vocab) * sizeof(float));\n"
+        "                    if (!qwen_completed_routes_is_active()) {\n"
+        "                        ggml_backend_tensor_get_2d(\n"
+        "                            t_logits, logits_out, 0,\n"
+        "                            row_bytes, static_cast<size_t>(n_outputs), row_bytes, static_cast<size_t>(n_vocab) * sizeof(float));\n"
+        "                    } else {\n"
+        "                        ggml_backend_tensor_get_2d_async(\n"
+        "                            backend_res, t_logits, logits_out, 0,\n"
+        "                            row_bytes, static_cast<size_t>(n_outputs), row_bytes, static_cast<size_t>(n_vocab) * sizeof(float));\n"
+        "                    }\n"
+        "                } else if (!qwen_completed_routes_is_active()) {\n"
+        "                    ggml_backend_tensor_get(t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));\n"
         "                } else {\n"
         "                    ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));\n"
         "                }",
         "qwen4_ctx_compact_gpu_argmax_readback",
+    )
+    ctx_src_text = base._require_replace(
+        ctx_src_text,
+        "                GGML_ASSERT((offset + n_rows)*n_embd <= (int64_t) embd_nextn.size);\n"
+        "                ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn_out, 0, n_rows*n_embd*sizeof(float));",
+        "                GGML_ASSERT((offset + n_rows)*n_embd <= (int64_t) embd_nextn.size);\n"
+        "                if (!qwen_completed_routes_is_active()) {\n"
+        "                    ggml_backend_tensor_get(t_h_nextn, embd_nextn_out, 0, n_rows*n_embd*sizeof(float));\n"
+        "                } else {\n"
+        "                    ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn_out, 0, n_rows*n_embd*sizeof(float));\n"
+        "                }",
+        "qwen4_ctx_direct_uma_nextn_readback",
     )
     patched_ctx_cpp = vocab_work_dir / "qwen4_llama_context.private.cpp"
     patched_ctx_cpp.write_text(ctx_src_text, encoding="utf-8", newline="\n")

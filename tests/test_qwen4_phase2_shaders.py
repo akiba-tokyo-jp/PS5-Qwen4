@@ -984,6 +984,178 @@ static bool verify_gpu_argmax_margin_248k_0ulp() {
     return true;
 }
 
+static std::int32_t s8_extract(std::int32_t word, unsigned bit_off) {
+    return (word << (24u - bit_off)) >> 24u;
+}
+
+// 7. 0-ULP Wave64 ps5_mtp_shortlist_q8_0.comp parity (even/odd 34-byte Q8_0 block unpacking + Top-2 Q4AM reduction)
+static bool verify_mtp_shortlist_q8_0_0ulp() {
+    constexpr std::uint32_t n_vocab = 248320u;
+    constexpr std::uint32_t n_rows  = 1600u; // covers >1 stride of 1024 subgroups across 256 workgroups x 4 subgroups
+    std::vector<std::uint8_t> w_bytes(static_cast<std::size_t>(n_rows) * 2176u + 16u, 0u);
+    const std::uint32_t w_byte_off = 4u; // non-zero 4B-aligned offset to exercise p.w_byte_off
+    std::vector<float> x(2048u, 0.0f);
+    for (unsigned j = 0; j < 2048u; ++j) {
+        x[j] = std::sin(static_cast<float>(j * 13 + 5) * 0.017f) * 1.25f;
+    }
+
+    std::vector<std::uint32_t> active_ids(1117u);
+    for (std::size_t k = 0; k < active_ids.size(); ++k) {
+        active_ids[k] = static_cast<std::uint32_t>((k * 17u + 3u) % n_rows);
+    }
+    // Deduplicate active_ids while preserving non-contiguous order
+    std::sort(active_ids.begin(), active_ids.end());
+    active_ids.erase(std::unique(active_ids.begin(), active_ids.end()), active_ids.end());
+
+    // Populate Q8_0 rows (64 blocks * 34 B = 2176 B/row: 2B fp16 scale + 32 int8 quants)
+    for (std::uint32_t r = 0; r < n_rows; ++r) {
+        std::uint8_t * row_p = w_bytes.data() + w_byte_off + static_cast<std::size_t>(r) * 2176u;
+        for (unsigned blk = 0; blk < 64u; ++blk) {
+            std::uint8_t * bp = row_p + blk * 34u;
+            const std::uint16_t h_scale = static_cast<std::uint16_t>(0x3400u + ((r * 7u + blk * 3u) & 0x03FFu));
+            std::memcpy(bp, &h_scale, 2u);
+            for (unsigned q = 0; q < 32u; ++q) {
+                const int qv = static_cast<int>(((r * 31u + blk * 11u + q * 7u) % 251u)) - 125;
+                bp[2u + q] = static_cast<std::uint8_t>(static_cast<std::int8_t>(qv));
+            }
+        }
+    }
+    // Force an exact tie between two shortlisted rows to verify deterministic lowest-token-ID tie-break
+    std::memcpy(
+        w_bytes.data() + w_byte_off + static_cast<std::size_t>(active_ids[700]) * 2176u,
+        w_bytes.data() + w_byte_off + static_cast<std::size_t>(active_ids[42])  * 2176u,
+        2176u);
+
+    // Scalar Q8_0 reference over active_ids
+    float ref_b1 = -std::numeric_limits<float>::infinity();
+    float ref_b2 = -std::numeric_limits<float>::infinity();
+    int   ref_id = 2147483647;
+    for (std::uint32_t tok_id : active_ids) {
+        const std::uint8_t * row_p = w_bytes.data() + w_byte_off + static_cast<std::size_t>(tok_id) * 2176u;
+        std::array<float, 64> lane_prod{};
+        for (unsigned lane = 0; lane < 64u; ++lane) {
+            const std::uint8_t * bp = row_p + lane * 34u;
+            std::uint16_t hs = 0;
+            std::memcpy(&hs, bp, 2u);
+            const float d = fp16_to_fp32(hs);
+            float acc = 0.0f;
+            for (unsigned q = 0; q < 32u; ++q) {
+                const auto qs = static_cast<std::int8_t>(bp[2u + q]);
+                acc += static_cast<float>(qs) * x[lane * 32u + q];
+            }
+            lane_prod[lane] = d * acc;
+        }
+        // Wave64 subgroupAdd tree order
+        for (unsigned s = 32u; s > 0u; s >>= 1u) {
+            auto prev = lane_prod;
+            for (unsigned l = 0; l < 64u; ++l) lane_prod[l] = prev[l] + prev[l ^ s];
+        }
+        const float logit = lane_prod[0];
+        const int j = static_cast<int>(tok_id);
+        if (logit > ref_b1 || (logit == ref_b1 && j < ref_id)) {
+            ref_b2 = ref_b1;
+            ref_b1 = logit;
+            ref_id = j;
+        } else if (logit > ref_b2) {
+            ref_b2 = logit;
+        }
+    }
+    const float ref_margin = ref_b1 - ref_b2;
+
+    // Exact simulation of ps5_mtp_shortlist_q8_0.comp 32-bit word unpacking + 256 WG x 4 Wave64 reduction
+    const auto * w_u32 = reinterpret_cast<const std::uint32_t *>(w_bytes.data());
+    std::vector<std::uint32_t> pkt_u(1028u, 0u);
+    for (unsigned wg = 0; wg < 256u; ++wg) {
+        float s_b1[4], s_b2[4];
+        int   s_i1[4];
+        std::uint32_t s_bad[4]{};
+        for (unsigned sub_id = 0; sub_id < 4u; ++sub_id) {
+            float b1 = -std::numeric_limits<float>::infinity();
+            float b2 = -std::numeric_limits<float>::infinity();
+            int   i1 = 2147483647;
+            for (std::uint32_t idx = wg * 4u + sub_id; idx < active_ids.size(); idx += 1024u) {
+                const std::uint32_t tok_id = active_ids[idx];
+                std::array<float, 64> sg{};
+                for (unsigned lane = 0; lane < 64u; ++lane) {
+                    const std::uint32_t blk_byte = w_byte_off + tok_id * 2176u + lane * 34u;
+                    const std::uint32_t u_idx    = blk_byte >> 2u;
+                    float d = 0.0f;
+                    float acc = 0.0f;
+                    const float * rx = x.data() + lane * 32u;
+                    if ((lane & 1u) == 0u) {
+                        const std::uint32_t u0 = w_u32[u_idx + 0u];
+                        d = fp16_to_fp32(static_cast<std::uint16_t>(u0 & 0xFFFFu));
+                        acc += static_cast<float>(s8_extract(static_cast<int>(u0), 16u)) * rx[0];
+                        acc += static_cast<float>(s8_extract(static_cast<int>(u0), 24u)) * rx[1];
+                        for (unsigned w = 0u; w < 7u; ++w) {
+                            const int uw = static_cast<int>(w_u32[u_idx + 1u + w]);
+                            const unsigned b = 2u + w * 4u;
+                            acc += static_cast<float>(s8_extract(uw,  0u)) * rx[b + 0u];
+                            acc += static_cast<float>(s8_extract(uw,  8u)) * rx[b + 1u];
+                            acc += static_cast<float>(s8_extract(uw, 16u)) * rx[b + 2u];
+                            acc += static_cast<float>(s8_extract(uw, 24u)) * rx[b + 3u];
+                        }
+                        const int u8 = static_cast<int>(w_u32[u_idx + 8u]);
+                        acc += static_cast<float>(s8_extract(u8, 0u)) * rx[30];
+                        acc += static_cast<float>(s8_extract(u8, 8u)) * rx[31];
+                    } else {
+                        const std::uint32_t u0 = w_u32[u_idx + 0u];
+                        d = fp16_to_fp32(static_cast<std::uint16_t>((u0 >> 16u) & 0xFFFFu));
+                        for (unsigned w = 0u; w < 8u; ++w) {
+                            const int uw = static_cast<int>(w_u32[u_idx + 1u + w]);
+                            const unsigned b = w * 4u;
+                            acc += static_cast<float>(s8_extract(uw,  0u)) * rx[b + 0u];
+                            acc += static_cast<float>(s8_extract(uw,  8u)) * rx[b + 1u];
+                            acc += static_cast<float>(s8_extract(uw, 16u)) * rx[b + 2u];
+                            acc += static_cast<float>(s8_extract(uw, 24u)) * rx[b + 3u];
+                        }
+                    }
+                    sg[lane] = d * acc;
+                }
+                for (unsigned s = 32u; s > 0u; s >>= 1u) {
+                    auto prev = sg;
+                    for (unsigned l = 0; l < 64u; ++l) sg[l] = prev[l] + prev[l ^ s];
+                }
+                const float logit = sg[0];
+                const int j = static_cast<int>(tok_id);
+                if (logit > b1 || (logit == b1 && j < i1)) {
+                    b2 = b1; b1 = logit; i1 = j;
+                } else if (logit > b2) {
+                    b2 = logit;
+                }
+            }
+            s_b1[sub_id] = b1; s_b2[sub_id] = b2; s_i1[sub_id] = i1;
+        }
+        float cb1 = s_b1[0], cb2 = s_b2[0];
+        int ci1 = s_i1[0];
+        std::uint32_t cbad = s_bad[0];
+        for (unsigned k = 1u; k < 4u; ++k) {
+            cbad |= s_bad[k];
+            if (s_b1[k] > cb1 || (s_b1[k] == cb1 && s_i1[k] < ci1)) {
+                cb2 = std::max(cb1, s_b2[k]); cb1 = s_b1[k]; ci1 = s_i1[k];
+            } else {
+                cb2 = std::max(cb2, s_b1[k]);
+            }
+        }
+        if (wg == 0u) {
+            pkt_u[0] = 0x5134414Du; pkt_u[1] = 0x34514D41u; pkt_u[2] = n_vocab; pkt_u[3] = 0xA55AA55Au;
+        }
+        const unsigned pkt = 4u + wg * 4u;
+        pkt_u[pkt + 0u] = f2u(cb1);
+        pkt_u[pkt + 1u] = f2u(cb2);
+        pkt_u[pkt + 2u] = static_cast<std::uint32_t>(ci1);
+        pkt_u[pkt + 3u] = cbad;
+    }
+
+    int got_id = -1;
+    float got_margin = -1.0f;
+    bool got_bad = false;
+    if (!host_decode_q4am_packet(reinterpret_cast<const float *>(pkt_u.data()), int(n_vocab), &got_id, &got_margin, &got_bad)) {
+        return false;
+    }
+    return !got_bad && got_id == ref_id && f2u(got_margin) == f2u(ref_margin);
+}
+
 int main() {
     if (!verify_rms_norm_0ulp()) return 1;
     if (!verify_topk_moe_256_top8_0ulp()) return 2;
@@ -991,6 +1163,7 @@ int main() {
     if (!verify_3way_qsa_qkv_join()) return 4;
     if (!verify_gdn_conv_silu_l2_multitoken_0ulp()) return 5;
     if (!verify_gpu_argmax_margin_248k_0ulp()) return 6;
+    if (!verify_mtp_shortlist_q8_0_0ulp()) return 7;
     return 0;
 }
 """
@@ -1071,11 +1244,11 @@ int main() {
                         f"{spv_path.name} ({spv_path.stat().st_size} B) exceeds 32 KiB RDNA 2 SQC I-cache",
                     )
 
-            # 2. Compile & spirv-val all 6 fused Wave64 GDN + Argmax pipelines and verify < 32 KiB each.
+            # 2. Compile & spirv-val all 7 fused Wave64 GDN + Argmax + MTP Shortlist pipelines and verify < 32 KiB each.
             gdn_hdr = builder.build_ps5_gdn_fused_spv_header(ws, app_inc, out_dir, env)
             self.assertTrue(gdn_hdr.is_file())
             gdn_spvs = sorted((out_dir / "ps5_gdn_shaders").glob("*.spv"))
-            self.assertEqual(len(gdn_spvs), 6)
+            self.assertEqual(len(gdn_spvs), 7)
             for gspv in gdn_spvs:
                 self.assertLess(gspv.stat().st_size, SQC_ICACHE_LIMIT_BYTES, gspv.name)
 
@@ -1086,6 +1259,7 @@ int main() {
             for header_name in (
                 "openai_server.h",
                 "qwen_api_optim.h",
+                "qwen4_mtp_vocab_mask.h",
                 "llama_engine.h",
                 "model_identity_namespace.h",
                 "scheduler_slot_maps.h",
@@ -1124,6 +1298,8 @@ int main() {
                 )
             )
             self.assertIn('"qwen_argmax_m"', transformed_pt)
+            self.assertIn('"qwen_mtp_sl_am"', transformed_pt)
+            self.assertIn("qwen_app_prewarm_ple_rows", transformed_pt)
             self.assertIn("cropped_pre_ffn", transformed_pt)
             self.assertIn("n_seq_tokens >= 1 && n_seq_tokens <= 4", transformed_pt)
             post_trunk_out.write_text(transformed_pt, encoding="utf-8", newline="\n")

@@ -567,6 +567,38 @@ extern "C" bool qwen_app_small_rows(const void * const * addresses, unsigned cou
         [&](unsigned i, const void * data) { consume(opaque, i, data); },
         small_rows_counters);
 }
+extern "C" void qwen_app_prewarm_ple_rows(
+        const void * base_at,
+        const std::int32_t * row_indices,
+        std::size_t n_indices,
+        std::size_t row_bytes,
+        std::size_t row_stride) {
+#if defined(QWEN4_NATIVE_TITLE)
+    if (!small_rows_selected || !qwen_app_model_reads_enabled() ||
+        !qwen_app_model_compute_limits_enabled() || !parallel_ready.load() ||
+        !base_at || !row_indices || n_indices <= 32) {
+        return;
+    }
+    try {
+        required().require_completed_window();
+        ops.require_metadata_idle();
+        (void)required().prewarm_small_rows_wide(
+            reinterpret_cast<std::uintptr_t>(base_at),
+            row_indices,
+            n_indices,
+            row_bytes,
+            row_stride,
+            [&](const auto & r, unsigned n, const auto & leases, const auto & before, const auto & use) {
+                ops.stream(r, n, leases, before, use);
+            },
+            small_rows_counters);
+    } catch (...) {
+        // Non-fatal: downstream per-row GET_ROWS falls back cleanly on any unexpected address layout.
+    }
+#else
+    (void)base_at; (void)row_indices; (void)n_indices; (void)row_bytes; (void)row_stride;
+#endif
+}
 extern "C" void qwen_app_row_cache_select(bool enabled, bool clear) {
     required().require_completed_window();
     ops.require_metadata_idle();

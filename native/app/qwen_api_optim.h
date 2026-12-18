@@ -2,6 +2,7 @@
 #pragma once
 #include "direct_gpu_bundle_io.h"
 #include "ple_precast_fusion.h"
+#include "qwen4_mtp_vocab_mask.h"
 #include "vk_prefill_pipeline.h"
 
 #include "llama.h"
@@ -52,6 +53,10 @@ extern "C" void qwen_vk_begin_batched_buffer_copy() noexcept __attribute__((weak
 extern "C" void qwen_vk_flush_batched_buffer_copy() noexcept __attribute__((weak));
 extern "C" void qwen_reset_vk_serialized_flops_cap() noexcept __attribute__((weak));
 extern "C" std::uint32_t qwen_vk_continuous_window_width() noexcept __attribute__((weak));
+extern "C" bool qwen_vk_set_mtp_base_vocab_ids(const std::uint32_t *, std::uint32_t) noexcept __attribute__((weak));
+extern "C" std::uint32_t qwen_vk_update_mtp_dynamic_vocab_ids(const std::uint32_t *, std::uint32_t) noexcept __attribute__((weak));
+extern "C" bool qwen_vk_append_mtp_dynamic_vocab_id(std::uint32_t) noexcept __attribute__((weak));
+extern "C" bool qwen_vk_mtp_shortlist_ready() noexcept __attribute__((weak));
 #endif
 extern "C" void qwen_app_protection_commit();
 
@@ -395,6 +400,8 @@ class NgramModDrafter {
 
     TaggedTable<12u, 16384u> tab12_{};
     TaggedTable<8u, 16384u> tab8_{};
+    TaggedTable<4u, 16384u> tab4_{};
+    TaggedTable<3u, 16384u> tab3_{};
     std::vector<llama_token> hist_;
     llama_token think_open_ = -1;
     llama_token think_close_ = -1;
@@ -409,6 +416,8 @@ public:
     void seed(const llama_token * prompt, std::size_t len, std::size_t reserve_extra = 256u) {
         tab12_.reset();
         tab8_.reset();
+        tab4_.reset();
+        tab3_.reset();
         hist_.clear();
         in_think_ = false;
         if (!prompt || len == 0u) return;
@@ -417,6 +426,12 @@ public:
         for (std::size_t i = 0; i < len; ++i) {
             if (think_open_ >= 0 && prompt[i] == think_open_) in_think_ = true;
             else if (think_close_ >= 0 && prompt[i] == think_close_) in_think_ = false;
+        }
+        for (std::size_t i = 0; i + 3u < len; ++i) {
+            tab3_.add(prompt + i);
+        }
+        for (std::size_t i = 0; i + 4u < len; ++i) {
+            tab4_.add(prompt + i);
         }
         for (std::size_t i = 0; i + 8u < len; ++i) {
             tab8_.add(prompt + i);
@@ -431,7 +446,9 @@ public:
         else if (think_close_ >= 0 && tok == think_close_) in_think_ = false;
         hist_.push_back(tok);
         const std::size_t sz = hist_.size();
-        if (sz >= 9u) tab8_.add(hist_.data() + (sz - 9u));
+        if (sz >= 4u)  tab3_.add(hist_.data() + (sz - 4u));
+        if (sz >= 5u)  tab4_.add(hist_.data() + (sz - 5u));
+        if (sz >= 9u)  tab8_.add(hist_.data() + (sz - 9u));
         if (sz >= 13u) tab12_.add(hist_.data() + (sz - 13u));
     }
 
@@ -441,31 +458,40 @@ public:
         std::uint32_t max_extra,
         llama_token * out_ext) const noexcept
     {
-        if (in_think_ || max_extra == 0u || !out_ext || hist_.size() < 8u) return 0u;
+        if (in_think_ || max_extra == 0u || !out_ext || hist_.size() < 3u) return 0u;
         const std::size_t hsz = hist_.size();
         const llama_token p12_d1 = (hsz >= 12u) ? tab12_.get(hist_.data() + (hsz - 12u)) : -1;
-        const llama_token p8_d1  = tab8_.get(hist_.data() + (hsz - 8u));
-        const bool consensus_d1  = (p12_d1 == d_1) || (p8_d1 == d_1 && margin_1 >= 2.2f);
+        const llama_token p8_d1  = (hsz >= 8u)  ? tab8_.get(hist_.data()  + (hsz - 8u))  : -1;
+        const llama_token p4_d1  = (hsz >= 4u)  ? tab4_.get(hist_.data()  + (hsz - 4u))  : -1;
+        const llama_token p3_d1  = tab3_.get(hist_.data() + (hsz - 3u));
+        const bool strong_d1     = (p12_d1 == d_1) || (p8_d1 == d_1 && margin_1 >= 2.2f) || (p4_d1 == d_1 && margin_1 >= 2.2f);
+        const bool consensus_d1  = strong_d1 || (p3_d1 == d_1 && margin_1 >= 2.6f);
         if (!consensus_d1) return 0u;
 
         const std::size_t base_keep = std::min<std::size_t>(12u, hsz);
         llama_token tail[15]{};
         std::memcpy(tail, hist_.data() + (hsz - base_keep), base_keep * sizeof(llama_token));
         std::size_t tlen = base_keep;
-        tail[tlen++] = d_1;
+        tail[tlen++] = d_1; // tlen >= 4 guaranteed because hsz >= 3
 
         llama_token d_2 = (tlen >= 12u) ? tab12_.get(tail + (tlen - 12u)) : -1;
-        if (d_2 < 0) {
+        if (d_2 < 0 && tlen >= 8u) {
             d_2 = tab8_.get(tail + (tlen - 8u));
+        }
+        if (d_2 < 0) {
+            d_2 = tab4_.get(tail + (tlen - 4u));
         }
         if (d_2 < 0) return 0u;
         out_ext[0] = d_2;
-        if (max_extra < 2u) return 1u;
+        if (max_extra < 2u || (!strong_d1 && margin_1 < 3.2f)) return 1u;
 
         tail[tlen++] = d_2;
         llama_token d_3 = (tlen >= 12u) ? tab12_.get(tail + (tlen - 12u)) : -1;
-        if (d_3 < 0) {
+        if (d_3 < 0 && tlen >= 8u) {
             d_3 = tab8_.get(tail + (tlen - 8u));
+        }
+        if (d_3 < 0) {
+            d_3 = tab4_.get(tail + (tlen - 4u));
         }
         if (d_3 < 0) return 1u;
         out_ext[1] = d_3;
@@ -509,6 +535,10 @@ public:
     float ngram_ema_ = 0.80f;
     std::uint32_t mtp2_probe_tick_ = 0u;
     std::uint32_t ngram_probe_tick_ = 0u;
+    bool shortlist_base_uploaded_ = false;
+    bool shortlist_canary_checked_ = false;
+    bool shortlist_canary_ok_ = false;
+    std::vector<std::uint32_t> shortlist_dyn_ids_;
     NgramModDrafter ngram_{};
     MtpSpeculativeStats stats_{};
 
@@ -527,6 +557,10 @@ public:
         model_ = nullptr;
         vocab_ = nullptr;
         synced_pos_ = -1;
+        shortlist_base_uploaded_ = false;
+        shortlist_canary_checked_ = false;
+        shortlist_canary_ok_ = false;
+        shortlist_dyn_ids_.clear();
         stats_.active = false;
     }
 
@@ -590,6 +624,8 @@ public:
                     n_to == 1 ? to_tok[0] : -1,
                     n_tc == 1 ? tc_tok[0] : -1);
             }
+            shortlist_dyn_ids_.reserve(kQwen4MtpMaxDynamicExtra);
+            (void)ensure_shortlist_base_uploaded();
             stats_.active = true;
             return true;
         } catch (...) {
@@ -1011,6 +1047,103 @@ public:
 
     void observe_ngram(bool accepted_ext) noexcept {
         ngram_ema_ = 0.85f * ngram_ema_ + 0.15f * (accepted_ext ? 1.0f : 0.0f);
+    }
+
+    static inline bool is_in_mtp_base_vocab_mask(llama_token tok) noexcept {
+        if (tok < 0 || static_cast<std::uint32_t>(tok) >= kQwen4MtpVocabTotal) return false;
+        const std::uint32_t u = static_cast<std::uint32_t>(tok);
+        return (kQwen4MtpBaseVocabMask[u >> 5u] & (1u << (u & 31u))) != 0u;
+    }
+
+    bool ensure_shortlist_base_uploaded() noexcept {
+#if defined(__ELF__)
+        if (shortlist_base_uploaded_) {
+            if (!qwen_vk_mtp_shortlist_ready || qwen_vk_mtp_shortlist_ready()) {
+                return true;
+            }
+            shortlist_base_uploaded_ = false;
+        }
+        if (!qwen_vk_set_mtp_base_vocab_ids || !vocab_ || n_vocab_ != static_cast<int>(kQwen4MtpVocabTotal)) {
+            return false;
+        }
+        if (!shortlist_canary_checked_) {
+            shortlist_canary_checked_ = true;
+            shortlist_canary_ok_ = true;
+            try {
+                for (const auto & c : kQwen4MtpVocabCanaries) {
+                    const std::string p = render_piece(c.id);
+                    if (p.size() != c.len || std::memcmp(p.data(), c.bytes, c.len) != 0) {
+                        shortlist_canary_ok_ = false;
+                        break;
+                    }
+                }
+            } catch (...) {
+                shortlist_canary_ok_ = false;
+            }
+        }
+        if (!shortlist_canary_ok_) return false;
+        try {
+            std::vector<std::uint32_t> base_ids;
+            base_ids.reserve(kQwen4MtpBaseActiveCount);
+            for (std::uint32_t w = 0u; w < kQwen4MtpVocabMaskWords; ++w) {
+                std::uint32_t mask = kQwen4MtpBaseVocabMask[w];
+                const std::uint32_t base = w << 5u;
+                while (mask != 0u) {
+                    const unsigned bit = static_cast<unsigned>(__builtin_ctz(mask));
+                    base_ids.push_back(base + bit);
+                    mask &= (mask - 1u);
+                }
+            }
+            if (base_ids.size() != kQwen4MtpBaseActiveCount) return false;
+            shortlist_base_uploaded_ =
+                qwen_vk_set_mtp_base_vocab_ids(base_ids.data(), static_cast<std::uint32_t>(base_ids.size()));
+            return shortlist_base_uploaded_;
+        } catch (...) {
+            return false;
+        }
+#else
+        return false;
+#endif
+    }
+
+    void prepare_shortlist_for_prompt(const llama_token * prompt, std::size_t len) noexcept {
+#if defined(__ELF__)
+        if (!ensure_shortlist_base_uploaded() || !qwen_vk_update_mtp_dynamic_vocab_ids) return;
+        shortlist_dyn_ids_.clear();
+        if (prompt && len > 0u) {
+            for (std::size_t i = 0u; i < len && shortlist_dyn_ids_.size() < kQwen4MtpMaxDynamicExtra; ++i) {
+                const llama_token tok = prompt[i];
+                if (tok < 0 || static_cast<std::uint32_t>(tok) >= kQwen4MtpVocabTotal) continue;
+                if (is_in_mtp_base_vocab_mask(tok)) continue;
+                const std::uint32_t u = static_cast<std::uint32_t>(tok);
+                if (std::find(shortlist_dyn_ids_.begin(), shortlist_dyn_ids_.end(), u) == shortlist_dyn_ids_.end()) {
+                    shortlist_dyn_ids_.push_back(u);
+                }
+            }
+        }
+        (void)qwen_vk_update_mtp_dynamic_vocab_ids(
+            shortlist_dyn_ids_.empty() ? nullptr : shortlist_dyn_ids_.data(),
+            static_cast<std::uint32_t>(shortlist_dyn_ids_.size()));
+#else
+        (void)prompt;
+        (void)len;
+#endif
+    }
+
+    void note_emitted_for_shortlist(llama_token tok) noexcept {
+#if defined(__ELF__)
+        if (!shortlist_base_uploaded_ || !qwen_vk_append_mtp_dynamic_vocab_id) return;
+        if (tok < 0 || static_cast<std::uint32_t>(tok) >= kQwen4MtpVocabTotal) return;
+        if (is_in_mtp_base_vocab_mask(tok) || shortlist_dyn_ids_.size() >= kQwen4MtpMaxDynamicExtra) return;
+        const std::uint32_t u = static_cast<std::uint32_t>(tok);
+        if (std::find(shortlist_dyn_ids_.begin(), shortlist_dyn_ids_.end(), u) == shortlist_dyn_ids_.end()) {
+            if (qwen_vk_append_mtp_dynamic_vocab_id(u)) {
+                try { shortlist_dyn_ids_.push_back(u); } catch (...) {}
+            }
+        }
+#else
+        (void)tok;
+#endif
     }
 
     std::string render_piece(llama_token id) const {
@@ -2301,6 +2434,7 @@ struct PrefixCacheHelper {
 
             mtp.reset_adaptive_gates();
             mtp.ngram_.seed(engine.prompt_.data(), engine.prompt_.size(), max_out + 8u);
+            mtp.prepare_shortlist_for_prompt(engine.prompt_.data(), engine.prompt_.size());
             std::uint32_t generated = 0;
             auto try_emit = [&](llama_token tok, llama_pos tgt_pos_if_eos_trim) -> bool {
                 if (llama_vocab_is_eog(mtp.vocab_, tok)) {
@@ -2312,6 +2446,7 @@ struct PrefixCacheHelper {
                     return false;
                 }
                 mtp.ngram_.on_emitted(tok);
+                mtp.note_emitted_for_shortlist(tok);
                 std::string piece = mtp.render_piece(tok);
                 ++generated;
                 emit_token(tok, piece);

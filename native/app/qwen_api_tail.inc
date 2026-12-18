@@ -223,7 +223,8 @@
                     {"rms_norm_gated128_dispatches", gdnc[2]},
                     {"gdn_conv_silu_l2_dec1_dispatches", (qwen_gdn_conv_l2_stats ? ([&](){ std::uint64_t c2[2]{}; qwen_gdn_conv_l2_stats(c2); return c2[0]; })() : 0ull)},
                     {"gdn_conv_silu_l2_batch_dispatches", (qwen_gdn_conv_l2_stats ? ([&](){ std::uint64_t c2[2]{}; qwen_gdn_conv_l2_stats(c2); return c2[1]; })() : 0ull)},
-                    {"gpu_argmax_margin_dispatches", (qwen_argmax_margin_dispatch_count ? qwen_argmax_margin_dispatch_count() : 0ull)}
+                    {"gpu_argmax_margin_dispatches", (qwen_argmax_margin_dispatch_count ? qwen_argmax_margin_dispatch_count() : 0ull)},
+                    {"mtp_shortlist_dispatches", (qwen_mtp_shortlist_dispatch_count ? qwen_mtp_shortlist_dispatch_count() : 0ull)}
                 };
             }
             ex["vk_prefill_pipeline"] = {
@@ -387,6 +388,7 @@
                     {"all_hit_windows", cont_st[0]},
                     {"elided_layer_syncs", cont_st[1]},
                     {"window_replays", cont_st[2]},
+                    {"zero_replay_rescues", (qwen_vk_continuous_zero_replay_count ? qwen_vk_continuous_zero_replay_count() : 0ull)},
                     {"single_splits", cont_st[3]},
                     {"window_width", cont_st[4]}
                 };

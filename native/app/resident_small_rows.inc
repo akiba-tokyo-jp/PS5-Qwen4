@@ -61,7 +61,7 @@ bool upload_small_rows(const std::array<std::uintptr_t,8>&addresses,
             requests[i].fd=handle(group_file[i]);
         }
     }
-    {ProfileScope timing(stats_.headroom_ns);
+    if((stats_.parallel_batches&15u)==0u){ProfileScope timing(stats_.headroom_ns);
      if(ops_.system_headroom()<model_read_system_reserve+model_read_flexible_metadata_margin)
          fail("Small-row batch cannot preserve system memory reserves");}
     std::array<void*,4>leases{};
@@ -159,3 +159,123 @@ bool upload_small_rows(const std::array<std::uintptr_t,8>&addresses,
     }catch(...){failed_=true;throw;}
 #endif
 }
+
+#if defined(QWEN4_NATIVE_TITLE)
+bool prewarm_small_rows_wide(
+        std::uintptr_t base_at,
+        const std::int32_t * row_indices,
+        std::size_t n_indices,
+        std::size_t bytes,
+        std::size_t row_stride,
+        const std::function<void(const std::array<SourceReadRequest,12>&,unsigned,
+            const std::array<void*,4>&,const std::function<void(unsigned)>&,
+            const std::function<void(unsigned,const void*,std::int64_t)>&)>&execute,
+        std::array<std::uint64_t,5>&counters){
+    require_completed_window();
+    if(!row_cache_selected_||!execute||!row_indices||n_indices<=32||n_indices>8192||
+       !(bytes==256||bytes==320||bytes==4096||bytes==5120)||row_stride<bytes)return false;
+    const auto range=candidate_range([&](const auto&r){return base_at>=r.at&&base_at<r.at+r.bytes;});
+    if(range==ranges_.end())return false;
+    const std::size_t file=range->file;
+    const std::uint64_t file_bytes=files_[file].bytes;
+    const std::uint64_t base_off=range->offset+(base_at-range->at);
+
+    struct PendingRow {
+        std::uint64_t off;
+        std::uint64_t begin;
+        std::uint64_t end;
+    };
+    std::vector<PendingRow> miss_rows;
+    miss_rows.reserve(n_indices);
+    for(std::size_t k=0;k<n_indices;++k){
+        const std::int32_t ridx=row_indices[k];
+        if(ridx<0)continue;
+        const std::uint64_t rel=static_cast<std::uint64_t>(ridx)*row_stride;
+        if(rel>range->bytes-(base_at-range->at)||bytes>range->bytes-(base_at-range->at)-rel)continue;
+        const std::uint64_t off=base_off+rel;
+        if(row_cache_.contains_readonly(file,off,bytes))continue;
+        const std::uint64_t bg=off-(off%model_read_alignment);
+        const std::uint64_t ed=bg+rounded(off-bg+bytes);
+        if(ed>file_bytes)continue;
+        miss_rows.push_back({off,bg,ed});
+    }
+    if(miss_rows.empty())return true;
+
+    std::sort(miss_rows.begin(),miss_rows.end(),[](const PendingRow&a,const PendingRow&b){
+        return a.off<b.off;
+    });
+    miss_rows.erase(
+        std::unique(miss_rows.begin(),miss_rows.end(),[](const PendingRow&a,const PendingRow&b){
+            return a.off==b.off;
+        }),
+        miss_rows.end());
+
+    int fd=-1;
+    {ProfileScope timing(stats_.handle_ns);fd=handle(file);}
+    {ProfileScope timing(stats_.headroom_ns);
+     if(ops_.system_headroom()<model_read_system_reserve+model_read_flexible_metadata_margin)
+         fail("Wide small-row prewarm cannot preserve system memory reserves");}
+
+    std::array<void*,4>leases{};
+    for(unsigned i=0;i<4;++i)leases[i]=static_cast<unsigned char*>(scratch_)+i*(model_read_window/4);
+
+    constexpr std::uint64_t kCoalesceGap = 65536ull;
+    constexpr std::uint64_t kMaxSpan     = model_read_window / 4;
+    std::size_t cursor=0;
+    while(cursor<miss_rows.size()){
+        std::array<SourceReadRequest,12>requests{};
+        std::array<std::pair<std::size_t,std::size_t>,12>grp_slice{};
+        unsigned groups=0;
+        while(cursor<miss_rows.size()&&groups<12u){
+            const std::size_t g_start=cursor;
+            std::uint64_t g_begin=miss_rows[cursor].begin;
+            std::uint64_t g_end=miss_rows[cursor].end;
+            ++cursor;
+            while(cursor<miss_rows.size()){
+                const auto&nx=miss_rows[cursor];
+                const std::uint64_t cand_end=std::max(g_end,nx.end);
+                if(nx.begin<=g_end+kCoalesceGap&&(cand_end-g_begin)<=kMaxSpan){
+                    g_end=cand_end;
+                    ++cursor;
+                }else{
+                    break;
+                }
+            }
+            requests[groups]={fd,nullptr,static_cast<std::size_t>(g_end-g_begin),g_begin};
+            grp_slice[groups]={g_start,cursor};
+            ++groups;
+        }
+        const std::size_t wave_rows=grp_slice[groups-1u].second-grp_slice[0].first;
+        busy_=true;pending_windows_=wave_rows;
+        std::uint64_t consumer_ns=0;unsigned used=0,returned=0;
+        try{
+            const auto before=[&](unsigned g){
+                if(g>=groups)fail("Wide small-row prewarm group out of bounds");
+            };
+            const auto use=[&](unsigned g,const void*target,std::int64_t got){
+                if(g>=groups||got!=std::int64_t(requests[g].bytes))
+                    fail("Wide small-row prewarm returned incomplete input");
+                {ProfileScope timing(consumer_ns);
+                 for(std::size_t ri=grp_slice[g].first;ri<grp_slice[g].second;++ri){
+                     const void*row=static_cast<const unsigned char*>(target)+(miss_rows[ri].off-requests[g].offset);
+                     row_cache_.put(file,miss_rows[ri].off,bytes,row);
+                     ++used;
+                 }}
+                ++returned;++stats_.physical_read_calls;stats_.physical_read_bytes+=requests[g].bytes;
+                stats_.maximum_chunk=std::max<std::uint64_t>(stats_.maximum_chunk,requests[g].bytes);
+                counters[4]+=requests[g].bytes;
+            };
+            const auto started=ProfileClock::now();
+            execute(requests,groups,leases,before,use);
+            const auto elapsed=profile_elapsed_ns(started);
+            if(used!=wave_rows||returned!=groups)
+                fail("Wide small-row prewarm completion counters differ");
+            stats_.read_ns+=(elapsed>consumer_ns)?(elapsed-consumer_ns):0;
+            stats_.consumer_ns+=consumer_ns;
+            counters[2]+=groups;
+            consumer_started_=ProfileClock::now();completed();
+        }catch(...){failed_=true;throw;}
+    }
+    return true;
+}
+#endif

@@ -1,0 +1,156 @@
+// SPDX-License-Identifier: MIT
+// PS5 gfx1013 Wave64 fused indexed Q8_0 [2048, n_active] MTP draft LM-head matvec + 0-ULP Top-2 Argmax/Margin.
+// Each Wave64 subgroup (64 lanes) maps 1:1 onto the 64 Q8_0 blocks (64 * 32 = 2048 elements, 2176 B/row) of a
+// shortlisted vocabulary row in model.output, keeps x[0..2047] in 32 VGPRs per lane across the entire loop,
+// eliminates the [248320, 1] FP32 intermediate logits buffer write/read, and emits a standard "Q4AM" Top-2 packet
+// carrying the original [0..n_vocab-1] token IDs for 100% lossless 40-layer trunk verification.
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Parameters {
+    uint n_vocab;
+    uint n_active;
+    uint w_byte_off;
+    uint x_f32_off;
+    uint ids_u32_off;
+    uint dst_u32_off;
+} p;
+
+layout(binding = 0, std430) readonly  buffer WBuf   { uint  w_u32[];      };
+layout(binding = 1, std430) readonly  buffer XBuf   { float x_f32[];      };
+layout(binding = 2, std430) readonly  buffer IdsBuf { uint  active_ids[]; };
+layout(binding = 3, std430) writeonly buffer DstBuf { uint  dst_u[];      };
+
+shared float s_b1[4];
+shared float s_b2[4];
+shared int   s_i1[4];
+shared uint  s_bad[4];
+
+void main() {
+    const uint lane   = gl_SubgroupInvocationID; // 0..63 (1 Q8_0 block of 32 weights per lane)
+    const uint sub_id = gl_SubgroupID;           // 0..3  (4 Wave64 subgroups per 256-thread workgroup)
+    const uint wg     = gl_WorkGroupID.x;        // 0..255
+
+    // Preload this lane's 32 activation elements x[lane*32 .. lane*32+31] into VGPRs once and check finiteness.
+    float rx[32];
+    uint bad = (gl_SubgroupSize == 64u) ? 0u : 1u;
+    const uint x_base = p.x_f32_off + lane * 32u;
+    for (uint j = 0u; j < 32u; ++j) {
+        const float xv = x_f32[x_base + j];
+        rx[j] = xv;
+        if ((floatBitsToUint(xv) & 0x7F800000u) == 0x7F800000u) {
+            bad = 1u;
+        }
+    }
+    bad = subgroupMax(bad);
+
+    float b1 = uintBitsToFloat(0xFF800000u); // -inf
+    float b2 = uintBitsToFloat(0xFF800000u); // -inf
+    int   i1 = 2147483647;
+
+    const bool even_lane = ((lane & 1u) == 0u);
+    const uint lane_byte = lane * 34u;
+
+    // 256 workgroups * 4 subgroups = 1024 Wave64 subgroups striding across n_active shortlisted rows.
+    for (uint idx = wg * 4u + sub_id; idx < p.n_active; idx += 1024u) {
+        const uint tok_id = active_ids[p.ids_u32_off + idx];
+        if (tok_id >= p.n_vocab) {
+            bad = 1u;
+            continue;
+        }
+        const uint blk_byte = p.w_byte_off + tok_id * 2176u + lane_byte;
+        const uint u_idx    = blk_byte >> 2u;
+
+        float d = 0.0;
+        float acc = 0.0;
+        if (even_lane) {
+            const uint u0 = w_u32[u_idx + 0u];
+            d = unpackHalf2x16(u0).x;
+            acc += float(bitfieldExtract(int(u0), 16, 8)) * rx[0];
+            acc += float(bitfieldExtract(int(u0), 24, 8)) * rx[1];
+            for (uint w = 0u; w < 7u; ++w) {
+                const int uw = int(w_u32[u_idx + 1u + w]);
+                const uint b = 2u + w * 4u;
+                acc += float(bitfieldExtract(uw,  0, 8)) * rx[b + 0u];
+                acc += float(bitfieldExtract(uw,  8, 8)) * rx[b + 1u];
+                acc += float(bitfieldExtract(uw, 16, 8)) * rx[b + 2u];
+                acc += float(bitfieldExtract(uw, 24, 8)) * rx[b + 3u];
+            }
+            const int u8 = int(w_u32[u_idx + 8u]);
+            acc += float(bitfieldExtract(u8,  0, 8)) * rx[30];
+            acc += float(bitfieldExtract(u8,  8, 8)) * rx[31];
+        } else {
+            const uint u0 = w_u32[u_idx + 0u];
+            d = unpackHalf2x16(u0).y;
+            for (uint w = 0u; w < 8u; ++w) {
+                const int uw = int(w_u32[u_idx + 1u + w]);
+                const uint b = w * 4u;
+                acc += float(bitfieldExtract(uw,  0, 8)) * rx[b + 0u];
+                acc += float(bitfieldExtract(uw,  8, 8)) * rx[b + 1u];
+                acc += float(bitfieldExtract(uw, 16, 8)) * rx[b + 2u];
+                acc += float(bitfieldExtract(uw, 24, 8)) * rx[b + 3u];
+            }
+        }
+
+        const float logit = subgroupAdd(d * acc);
+        if (lane == 0u) {
+            const uint lu = floatBitsToUint(logit);
+            if ((lu & 0x7F800000u) == 0x7F800000u) {
+                bad = 1u;
+            } else {
+                const int j = int(tok_id);
+                if (logit > b1 || (logit == b1 && j < i1)) {
+                    b2 = b1;
+                    b1 = logit;
+                    i1 = j;
+                } else if (logit > b2) {
+                    b2 = logit;
+                }
+            }
+        }
+    }
+
+    if (lane == 0u && sub_id < 4u) {
+        s_b1[sub_id]  = b1;
+        s_b2[sub_id]  = b2;
+        s_i1[sub_id]  = i1;
+        s_bad[sub_id] = bad;
+    }
+    barrier();
+
+    if (sub_id == 0u && lane == 0u) {
+        float cb1  = s_b1[0];
+        float cb2  = s_b2[0];
+        int   ci1  = s_i1[0];
+        uint  cbad = s_bad[0];
+        for (uint k = 1u; k < 4u; ++k) {
+            cbad |= s_bad[k];
+            const float v1 = s_b1[k];
+            const float v2 = s_b2[k];
+            const int   j1 = s_i1[k];
+            if (v1 > cb1 || (v1 == cb1 && j1 < ci1)) {
+                cb2 = max(cb1, v2);
+                cb1 = v1;
+                ci1 = j1;
+            } else {
+                cb2 = max(cb2, v1);
+            }
+        }
+
+        const uint out_row = p.dst_u32_off;
+        if (wg == 0u) {
+            dst_u[out_row + 0u] = 0x5134414Du;
+            dst_u[out_row + 1u] = 0x34514D41u;
+            dst_u[out_row + 2u] = p.n_vocab;
+            dst_u[out_row + 3u] = 0xA55AA55Au;
+        }
+        const uint pkt = out_row + 4u + wg * 4u;
+        dst_u[pkt + 0u] = floatBitsToUint(cb1);
+        dst_u[pkt + 1u] = floatBitsToUint(cb2);
+        dst_u[pkt + 2u] = uint(ci1);
+        dst_u[pkt + 3u] = cbad;
+    }
+}

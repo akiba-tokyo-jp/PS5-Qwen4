@@ -20,8 +20,9 @@ namespace qwen_app {
 // checked by the reader on every access; no scratch pointer is retained here.
 class ImmutableRowCache {
 #if defined(QWEN4_NATIVE_TITLE)
-    template <unsigned Bytes, unsigned PrimarySets, unsigned FallbackSets, unsigned Ways = 4>
+    template <unsigned Bytes, unsigned PrimarySets, unsigned FallbackSets, unsigned Ways = 4, unsigned SuperSets = PrimarySets>
     struct SetBank {
+        static_assert(SuperSets >= PrimarySets && (SuperSets & (SuperSets - 1)) == 0, "Power-of-two super set count required");
         static_assert(PrimarySets > 0 && (PrimarySets & (PrimarySets - 1)) == 0, "Power-of-two primary set count required");
         static_assert(FallbackSets > 0 && (FallbackSets & (FallbackSets - 1)) == 0, "Power-of-two fallback set count required");
         static_assert(Ways >= 1 && Ways <= 8, "Bounded set associativity required");
@@ -60,7 +61,7 @@ class ImmutableRowCache {
             constexpr std::size_t kFlexReserveFloor = 312ull << 20; // >= 264 MiB OS reserve + 48 MiB safety margin
             std::size_t flex_avail = 0;
             const bool have_flex = (sceKernelAvailableFlexibleMemorySize(&flex_avail) == 0);
-            for (const std::size_t cand_sets : { std::size_t(PrimarySets), std::size_t(FallbackSets) }) {
+            for (const std::size_t cand_sets : { std::size_t(SuperSets), std::size_t(PrimarySets), std::size_t(FallbackSets) }) {
                 const std::size_t raw_bytes = cand_sets * sizeof(Set);
                 const std::size_t aligned_bytes = (raw_bytes + 16383ull) & ~std::size_t(16383ull);
                 if (have_flex && flex_avail >= aligned_bytes + kFlexReserveFloor) {
@@ -104,6 +105,16 @@ class ImmutableRowCache {
             h *= 0x94D049BB133111EBULL;
             h ^= h >> 31;
             return static_cast<std::size_t>(h & (set_count - 1u));
+        }
+        bool contains_readonly(std::size_t file, std::uint64_t offset) const noexcept {
+            if (!sets_ptr || active_sets == 0) return false;
+            const auto & s = sets_ptr[index(file, offset, active_sets)];
+            for (const auto & r : s.ways) {
+                if (r.valid && r.file == file && r.offset == offset) {
+                    return true;
+                }
+            }
+            return false;
         }
         const void * get(std::size_t file, std::uint64_t offset, std::uint64_t tick) noexcept {
             if (!sets_ptr || active_sets == 0) return nullptr;
@@ -151,8 +162,8 @@ class ImmutableRowCache {
             }
         }
     };
-    SetBank<320, 16384, 1024, 4> ple_;
-    SetBank<5120, 1024, 128, 4> embedding_;
+    SetBank<320, 16384, 1024, 4, 32768> ple_;
+    SetBank<5120, 1024, 128, 4, 1024> embedding_;
 #else
     template<unsigned Bytes,unsigned Count>struct Bank {
         struct Row {std::uint64_t offset=0,tick=0;std::size_t file=0;bool valid=false;alignas(16)std::array<unsigned char,Bytes> data{};};
@@ -182,6 +193,16 @@ public:
     static constexpr std::size_t embedding_capacity = 32ull;
     static constexpr std::size_t payload_bytes = 320 * 1024 + 5120 * 32;
 #endif
+    bool contains_readonly(std::size_t file, std::uint64_t offset, std::size_t bytes) const noexcept {
+#if defined(QWEN4_NATIVE_TITLE)
+        return is_ple_row(bytes) ? ple_.contains_readonly(file, offset)
+             : is_emb_row(bytes) ? embedding_.contains_readonly(file, offset)
+             : false;
+#else
+        (void)file; (void)offset; (void)bytes;
+        return false;
+#endif
+    }
     const void*get(std::size_t file,std::uint64_t offset,std::size_t bytes){
         const void*p=is_ple_row(bytes)?ple_.get(file,offset,++tick_):is_emb_row(bytes)?embedding_.get(file,offset,++tick_):nullptr;
         p?++hits_:++misses_;return p;
