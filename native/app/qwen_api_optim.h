@@ -57,6 +57,7 @@ extern "C" bool qwen_vk_set_mtp_base_vocab_ids(const std::uint32_t *, std::uint3
 extern "C" std::uint32_t qwen_vk_update_mtp_dynamic_vocab_ids(const std::uint32_t *, std::uint32_t) noexcept __attribute__((weak));
 extern "C" bool qwen_vk_append_mtp_dynamic_vocab_id(std::uint32_t) noexcept __attribute__((weak));
 extern "C" bool qwen_vk_mtp_shortlist_ready() noexcept __attribute__((weak));
+extern "C" void qwen_vk_set_ext_recurrent_ckpt_active(bool) noexcept __attribute__((weak));
 #endif
 extern "C" void qwen_app_protection_commit();
 
@@ -497,6 +498,53 @@ public:
         out_ext[1] = d_3;
         return 2u;
     }
+
+    llama_token draft_third_after_mtp2(
+        llama_token d_1,
+        llama_token d_2,
+        float margin_2,
+        float req_m2) const noexcept
+    {
+        if (in_think_ || hist_.size() < 7u || margin_2 < req_m2 + 0.5f) return -1;
+        const std::size_t hsz = hist_.size();
+        const std::size_t base_keep = std::min<std::size_t>(11u, hsz);
+        llama_token tail[14]{};
+        std::memcpy(tail, hist_.data() + (hsz - base_keep), base_keep * sizeof(llama_token));
+        std::size_t tlen = base_keep;
+        tail[tlen++] = d_1; // tlen >= 8 guaranteed because hsz >= 7
+
+        // Require neural-ngram consensus on d_2 (MTP2 and N-gram table both confirm verbatim span) before extending d_3!
+        const llama_token p12_d2 = (tlen >= 12u) ? tab12_.get(tail + (tlen - 12u)) : -1;
+        const llama_token p8_d2  = (tlen >= 8u)  ? tab8_.get(tail + (tlen - 8u))  : -1;
+        if (p12_d2 != d_2 && p8_d2 != d_2) return -1;
+
+        tail[tlen++] = d_2;
+        llama_token d_3 = (tlen >= 12u) ? tab12_.get(tail + (tlen - 12u)) : -1;
+        if (d_3 < 0 && tlen >= 8u) {
+            d_3 = tab8_.get(tail + (tlen - 8u));
+        }
+        return d_3;
+    }
+};
+
+struct ScopedExtRecurrentCkptGuard {
+    bool active_ = false;
+    explicit ScopedExtRecurrentCkptGuard(bool enable) noexcept : active_(enable) {
+#if defined(__ELF__)
+        if (active_ && qwen_vk_set_ext_recurrent_ckpt_active) {
+            qwen_vk_set_ext_recurrent_ckpt_active(true);
+        }
+#endif
+    }
+    ~ScopedExtRecurrentCkptGuard() {
+#if defined(__ELF__)
+        if (active_ && qwen_vk_set_ext_recurrent_ckpt_active) {
+            qwen_vk_set_ext_recurrent_ckpt_active(false);
+        }
+#endif
+    }
+    ScopedExtRecurrentCkptGuard(const ScopedExtRecurrentCkptGuard &) = delete;
+    ScopedExtRecurrentCkptGuard & operator=(const ScopedExtRecurrentCkptGuard &) = delete;
 };
 
 struct MtpSpeculativeStats {
@@ -513,6 +561,7 @@ struct MtpSpeculativeStats {
     std::uint64_t ngram_drafts = 0;
     std::uint64_t ngram_accepted = 0;
     std::uint64_t multi_accept_steps = 0;
+    std::uint64_t width4_accept_steps = 0;
 };
 
 class MtpSpeculativeDecoder {
@@ -583,7 +632,8 @@ public:
             dft_params.n_seq_max = 1;
             dft_params.n_rs_seq = 0;
             dft_params.n_outputs_max = 2u;
-            dft_params.n_threads = dft_params.n_threads_batch = 6;
+            dft_params.n_threads = 1;
+            dft_params.n_threads_batch = 6;
             dft_params.offload_kqv = true;
             dft_params.op_offload = true;
             dft_params.moe_cache_size = 0;
@@ -2561,7 +2611,11 @@ struct PrefixCacheHelper {
                         }
                     }
                     const bool out1 = true;
-                    run_target_batch(&pending_tok, &out1, 1u, cur_pos);
+                    {
+                        const bool snap_fin = mtp.snapshot_target_recurrent();
+                        qwen_api_opt::ScopedExtRecurrentCkptGuard ext_fin_guard(snap_fin);
+                        run_target_batch(&pending_tok, &out1, 1u, cur_pos);
+                    }
                     const float * lg = llama_get_logits_ith(engine.context_, 0);
                     const float * h_fin = llama_get_embeddings_nextn_ith(engine.context_, 0);
                     if (h_fin) {
@@ -2656,6 +2710,17 @@ struct PrefixCacheHelper {
                                             draft_src[1] = kSrcMtp2;
                                             m = 2u;
                                             ++mtp.stats_.mtp2_drafts;
+                                            if (max_extra >= 2u && mtp.should_try_ngram()) {
+                                                const llama_token d_3 =
+                                                    mtp.ngram_.draft_third_after_mtp2(d_1, d_2, margin_2, req_m2);
+                                                if (d_3 >= 0 && d_3 < mtp.n_vocab_ &&
+                                                    !llama_vocab_is_eog(mtp.vocab_, d_3)) {
+                                                    drafts[2] = d_3;
+                                                    draft_src[2] = kSrcNgram;
+                                                    m = 3u;
+                                                    ++mtp.stats_.ngram_drafts;
+                                                }
+                                            }
                                         }
                                     } else {
                                         mtp.mark_unsynced();
@@ -2691,7 +2756,10 @@ struct PrefixCacheHelper {
                 for (std::uint32_t k = 0; k < m; ++k) {
                     verify_toks[k + 1u] = drafts[k];
                 }
-                run_target_batch(verify_toks, verify_outs, m + 1u, cur_pos);
+                {
+                    qwen_api_opt::ScopedExtRecurrentCkptGuard ext_verify_guard(true);
+                    run_target_batch(verify_toks, verify_outs, m + 1u, cur_pos);
+                }
 
                 const float * lg_ptrs[4]{};
                 const float * h_ptrs[4]{};
@@ -2745,6 +2813,7 @@ struct PrefixCacheHelper {
                 if (n_acc == m) {
                     // Lossless FULL ACCEPT (2, 3, or 4 tokens in 1 single 40-layer trunk forward pass!).
                     if (m >= 2u) ++mtp.stats_.multi_accept_steps;
+                    if (m >= 3u) ++mtp.stats_.width4_accept_steps;
                     for (std::uint32_t j = 0; j <= m; ++j) {
                         std::memcpy(mtp.h_scratch_[j].data(), h_ptrs[j], mtp.n_embd_out_ * sizeof(float));
                     }
@@ -2806,7 +2875,10 @@ struct PrefixCacheHelper {
                     rec_toks[j + 1u] = tgt_toks[j];
                 }
                 rec_outs[rec_cnt - 1u] = true;
-                run_target_batch(rec_toks, rec_outs, rec_cnt, cur_pos);
+                {
+                    qwen_api_opt::ScopedExtRecurrentCkptGuard ext_rec_guard(true);
+                    run_target_batch(rec_toks, rec_outs, rec_cnt, cur_pos);
+                }
                 ++mtp.stats_.recovery_batches;
 
                 const float * lg_rec = llama_get_logits_ith(engine.context_, static_cast<int32_t>(rec_cnt - 1u));

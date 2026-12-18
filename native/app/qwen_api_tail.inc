@@ -389,6 +389,7 @@
                     {"elided_layer_syncs", cont_st[1]},
                     {"window_replays", cont_st[2]},
                     {"zero_replay_rescues", (qwen_vk_continuous_zero_replay_count ? qwen_vk_continuous_zero_replay_count() : 0ull)},
+                    {"ext_ckpt_reuses", (qwen_vk_continuous_ext_ckpt_reuse_count ? qwen_vk_continuous_ext_ckpt_reuse_count() : 0ull)},
                     {"single_splits", cont_st[3]},
                     {"window_width", cont_st[4]}
                 };
@@ -417,6 +418,7 @@
                     {"ngram_drafts", mtp_decoder.stats_.ngram_drafts},
                     {"ngram_accepted", mtp_decoder.stats_.ngram_accepted},
                     {"multi_accept_steps", mtp_decoder.stats_.multi_accept_steps},
+                    {"width4_accept_steps", mtp_decoder.stats_.width4_accept_steps},
                     {"ckpt_vk_batches", ckpt_st[2]},
                     {"ckpt_vk_tensors", ckpt_st[3]},
                     {"ckpt_individual_fallbacks", ckpt_st[4]}

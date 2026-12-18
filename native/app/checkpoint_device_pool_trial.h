@@ -5,17 +5,32 @@
 #include <cstring>
 #include <limits>
 extern "C" bool qwen_checkpoint_vk_copy_batch(ggml_tensor*const*,ggml_tensor*const*,std::size_t);
+#if defined(__ELF__)
+extern "C" __attribute__((weak)) void qwen_vk_publish_ext_recurrent_ckpt(
+    ggml_tensor * const * org, ggml_tensor * const * cpy, std::size_t count) noexcept;
+#endif
 namespace qwen_checkpoint_trial {
 struct Counters {std::atomic<std::uint64_t>descriptor_hits{0},high_water_hits{0},batches{0},tensors{0},individual{0};};
 static std::atomic<unsigned>mode{0};static Counters counters;
 constexpr std::size_t bucket=2u<<20,maximum=136u<<20;
 inline bool reuse_enabled(){const auto m=mode.load(std::memory_order_relaxed);return m==1||m==2;}
+inline void maybe_publish_ext_ckpt(const std::vector<ggml_tensor*>&src,const std::vector<ggml_tensor*>&dst) noexcept {
+#if defined(__ELF__)
+    if(qwen_vk_publish_ext_recurrent_ckpt&&!src.empty()&&src.size()==dst.size()&&
+       src[0]&&src[0]->view_src!=nullptr&&dst[0]&&dst[0]->view_src==nullptr){
+        qwen_vk_publish_ext_recurrent_ckpt(src.data(),dst.data(),src.size());
+    }
+#else
+    (void)src;(void)dst;
+#endif
+}
 inline void copy(const std::vector<ggml_tensor*>&src,const std::vector<ggml_tensor*>&dst){
     GGML_ASSERT(src.size()==dst.size());const auto m=mode.load(std::memory_order_relaxed);
     if((m==2||m==3)&&!src.empty()&&qwen_checkpoint_vk_copy_batch(src.data(),dst.data(),src.size())){
-        ++counters.batches;counters.tensors+=src.size();return;
+        ++counters.batches;counters.tensors+=src.size();maybe_publish_ext_ckpt(src,dst);return;
     }
     for(std::size_t i=0;i<src.size();++i){ggml_backend_tensor_copy(src[i],dst[i]);++counters.individual;}
+    maybe_publish_ext_ckpt(src,dst);
 }
 inline bool add(std::size_t&offset,std::size_t size,std::size_t alignment){
     if(!alignment)return false;const auto pad=(alignment-size%alignment)%alignment;
