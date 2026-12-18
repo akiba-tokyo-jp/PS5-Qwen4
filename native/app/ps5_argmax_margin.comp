@@ -1,0 +1,97 @@
+// SPDX-License-Identifier: MIT
+// PS5 gfx1013 Wave64 256-thread 0-ULP GPU Top-2 Argmax + Margin + IEEE-754 NaN/Inf reduction kernel.
+// Reduces [n_vocab, n_out] FP32 logits in GL2/GDDR6 (448 GB/s) down to [1028, n_out] 32-bit words
+// (16-byte "Q4AM" header + 256 x 16-byte workgroup Top-2 packets = 4,112 B/token vs 993,280 B/token).
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Parameters {
+    uint n_vocab;
+    uint nb_src1_f32;
+    uint nb_dst1_u32;
+    uint src_off;
+    uint dst_off;
+} p;
+
+layout(binding = 0, std430) readonly  buffer SrcBuf { float src[];   };
+layout(binding = 1, std430) writeonly buffer DstBuf { uint  dst_u[]; };
+
+shared float s_b1[256];
+shared float s_b2[256];
+shared int   s_i1[256];
+shared uint  s_bad[256];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x; // 0..255
+    const uint wg  = gl_WorkGroupID.x;       // 0..255
+    const uint tok = gl_WorkGroupID.y;       // 0..n_out-1
+
+    const uint row_base = p.src_off + tok * p.nb_src1_f32;
+
+    float b1  = uintBitsToFloat(0xFF800000u); // -inf
+    float b2  = uintBitsToFloat(0xFF800000u); // -inf
+    int   i1  = 2147483647;
+    uint  bad = 0u;
+
+    for (uint idx = wg * 256u + tid; idx < p.n_vocab; idx += 65536u) {
+        const float v  = src[row_base + idx];
+        const uint  vu = floatBitsToUint(v);
+        if ((vu & 0x7F800000u) == 0x7F800000u) {
+            bad = 1u;
+        } else {
+            const int j = int(idx);
+            if (v > b1 || (v == b1 && j < i1)) {
+                b2 = b1;
+                b1 = v;
+                i1 = j;
+            } else if (v > b2) {
+                b2 = v;
+            }
+        }
+    }
+
+    s_b1[tid]  = b1;
+    s_b2[tid]  = b2;
+    s_i1[tid]  = i1;
+    s_bad[tid] = bad;
+    barrier();
+
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            s_bad[tid] |= s_bad[tid + stride];
+            const float v1 = s_b1[tid + stride];
+            const float v2 = s_b2[tid + stride];
+            const int   j1 = s_i1[tid + stride];
+            float cb1 = s_b1[tid];
+            float cb2 = s_b2[tid];
+            int   ci1 = s_i1[tid];
+            if (v1 > cb1 || (v1 == cb1 && j1 < ci1)) {
+                cb2 = max(cb1, v2);
+                cb1 = v1;
+                ci1 = j1;
+            } else {
+                cb2 = max(cb2, v1);
+            }
+            s_b1[tid] = cb1;
+            s_b2[tid] = cb2;
+            s_i1[tid] = ci1;
+        }
+        barrier();
+    }
+
+    if (tid == 0u) {
+        const uint out_row = p.dst_off + tok * p.nb_dst1_u32;
+        if (wg == 0u) {
+            dst_u[out_row + 0u] = 0x5134414Du;
+            dst_u[out_row + 1u] = 0x34514D41u;
+            dst_u[out_row + 2u] = p.n_vocab;
+            dst_u[out_row + 3u] = 0xA55AA55Au;
+        }
+        const uint pkt = out_row + 4u + wg * 4u;
+        dst_u[pkt + 0u] = floatBitsToUint(s_b1[0]);
+        dst_u[pkt + 1u] = floatBitsToUint(s_b2[0]);
+        dst_u[pkt + 2u] = uint(s_i1[0]);
+        dst_u[pkt + 3u] = s_bad[0];
+    }
+}

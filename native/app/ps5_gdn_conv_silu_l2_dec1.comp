@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// PS5 gfx1013 Wave64 128-thread 0-ULP single-token in-place conv_state shift + ssm_conv(k=4) + SiLU + Dual L2-Norm.
+// PS5 gfx1013 Wave64 128-thread 0-ULP 1..4-token in-place conv_state shift + ssm_conv(k=4) + SiLU + Dual L2-Norm.
 #version 450
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_KHR_shader_subgroup_basic : enable
@@ -9,6 +9,9 @@ layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 layout(push_constant) uniform Parameters {
     uint nb11_f32;
+    uint nb_x1_f32;
+    uint dst_nb1_f32;
+    uint n_tokens;
     uint qk_heads;
     uint sin_off;
     uint x_off;
@@ -29,74 +32,89 @@ shared float sumsh[128];
 
 void main() {
     const uint tid = gl_LocalInvocationID.x; // 0..127
-    const uint h   = gl_WorkGroupID.x;       // 0..79
+    const uint h   = gl_WorkGroupID.x;       // 0..63 (Qwen4) or 0..79 (Qwen3.8)
     const uint i1  = h * 128u + tid;
 
     const uint st_idx = i1 * 3u;
-    const float s0 = state_in[p.sin_off + st_idx + 0u];
-    const float s1 = state_in[p.sin_off + st_idx + 1u];
-    const float s2 = state_in[p.sin_off + st_idx + 2u];
-    const float s3 = x_in[p.x_off + i1];
+    float h0 = state_in[p.sin_off + st_idx + 0u];
+    float h1 = state_in[p.sin_off + st_idx + 1u];
+    float h2 = state_in[p.sin_off + st_idx + 2u];
 
     const uint w_base = p.w_off + i1 * p.nb11_f32;
-    float sum = fma(s0, w_conv[w_base + 0u], 0.0f);
-    sum = fma(s1, w_conv[w_base + 1u], sum);
-    sum = fma(s2, w_conv[w_base + 2u], sum);
-    sum = fma(s3, w_conv[w_base + 3u], sum);
+    const float w0 = w_conv[w_base + 0u];
+    const float w1 = w_conv[w_base + 1u];
+    const float w2 = w_conv[w_base + 2u];
+    const float w3 = w_conv[w_base + 3u];
 
-    state_out[p.sout_off + st_idx + 0u] = s1;
-    state_out[p.sout_off + st_idx + 1u] = s2;
-    state_out[p.sout_off + st_idx + 2u] = s3;
+    for (uint t = 0u; t < p.n_tokens; ++t) {
+        if (t > 0u && h < p.qk_heads) {
+            barrier();
+        }
+        const float xt = x_in[p.x_off + t * p.nb_x1_f32 + i1];
 
-    precise float xi = sum / (1.0f + exp(-sum));
-    float out_v = xi;
+        float sum = fma(h0, w0, 0.0f);
+        sum = fma(h1, w1, sum);
+        sum = fma(h2, w2, sum);
+        sum = fma(xt, w3, sum);
 
-    if (h < p.qk_heads) {
-        float acc = xi * xi;
-        if (gl_SubgroupSize == 64u) {
-            if (tid >= 64u) {
-                sumsh[tid] = acc;
-            }
-            barrier();
-            if (tid < 64u) {
-                acc += sumsh[tid + 64u];
-                [[unroll]] for (uint s = 32u; s > 0u; s >>= 1u) {
-                    acc += subgroupShuffleXor(acc, s);
-                }
-                if (tid == 0u) {
-                    sumsh[0] = acc;
-                }
-            }
-            barrier();
-            acc = sumsh[0];
-        } else {
-            sumsh[tid] = acc;
-            barrier();
-            if (tid < 64u) {
-                acc += sumsh[tid + 64u];
-                if (tid >= 32u) {
+        h0 = h1;
+        h1 = h2;
+        h2 = xt;
+
+        precise float xi = sum / (1.0f + exp(-sum));
+        float out_v = xi;
+
+        if (h < p.qk_heads) {
+            float acc = xi * xi;
+            if (gl_SubgroupSize == 64u) {
+                if (tid >= 64u) {
                     sumsh[tid] = acc;
                 }
-            }
-            barrier();
-            if (tid < 32u) {
-                acc += sumsh[tid + 32u];
-                [[unroll]] for (uint s = 16u; s > 0u; s >>= 1u) {
-                    acc += subgroupShuffleXor(acc, s);
+                barrier();
+                if (tid < 64u) {
+                    acc += sumsh[tid + 64u];
+                    [[unroll]] for (uint s = 32u; s > 0u; s >>= 1u) {
+                        acc += subgroupShuffleXor(acc, s);
+                    }
+                    if (tid == 0u) {
+                        sumsh[0] = acc;
+                    }
                 }
-                if (tid == 0u) {
-                    sumsh[0] = acc;
+                barrier();
+                acc = sumsh[0];
+            } else {
+                sumsh[tid] = acc;
+                barrier();
+                if (tid < 64u) {
+                    acc += sumsh[tid + 64u];
+                    if (tid >= 32u) {
+                        sumsh[tid] = acc;
+                    }
                 }
+                barrier();
+                if (tid < 32u) {
+                    acc += sumsh[tid + 32u];
+                    [[unroll]] for (uint s = 16u; s > 0u; s >>= 1u) {
+                        acc += subgroupShuffleXor(acc, s);
+                    }
+                    if (tid == 0u) {
+                        sumsh[0] = acc;
+                    }
+                }
+                barrier();
+                acc = sumsh[0];
             }
-            barrier();
-            acc = sumsh[0];
+            const float mean = acc * 0.0078125f;
+            const float scale = 1.0f / sqrt(mean + p.eps_div_128);
+            precise float rms_out = xi * scale;
+            precise float l2_out = rms_out * p.inv_sqrt_128;
+            out_v = l2_out;
         }
-        const float mean = acc * 0.0078125f;
-        const float scale = 1.0f / sqrt(mean + p.eps_div_128);
-        precise float rms_out = xi * scale;
-        precise float l2_out = rms_out * p.inv_sqrt_128;
-        out_v = l2_out;
+
+        dst[p.dst_off + t * p.dst_nb1_f32 + i1] = out_v;
     }
 
-    dst[p.dst_off + i1] = out_v;
+    state_out[p.sout_off + st_idx + 0u] = h0;
+    state_out[p.sout_off + st_idx + 1u] = h1;
+    state_out[p.sout_off + st_idx + 2u] = h2;
 }

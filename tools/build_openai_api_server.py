@@ -103,6 +103,7 @@ def transform_candidate_entry(
         'extern "C" __attribute__((weak)) bool qwen_vk_mtp_restore_tensors() noexcept;',
         'extern "C" __attribute__((weak)) void qwen_gdn_fused_stats(std::uint64_t * out3) noexcept;',
         'extern "C" __attribute__((weak)) void qwen_gdn_conv_l2_stats(std::uint64_t * out2) noexcept;',
+        'extern "C" __attribute__((weak)) std::uint64_t qwen_argmax_margin_dispatch_count() noexcept;',
         'extern "C" __attribute__((weak)) void qwen_app_small_rows_select(bool);',
         'extern "C" __attribute__((weak)) void qwen_app_small_rows_stats(std::uint64_t *);',
         'extern "C" __attribute__((weak)) void qwen_app_row_cache_stats(std::uint64_t *);',
@@ -1515,6 +1516,7 @@ def build_ps5_gdn_fused_spv_header(
         ("qwen_ps5_rms_norm_gated128_spv", "ps5_rms_norm_gated128.comp"),
         ("qwen_ps5_gdn_conv_silu_l2_spv", "ps5_gdn_conv_silu_l2.comp"),
         ("qwen_ps5_gdn_conv_silu_l2_dec1_spv", "ps5_gdn_conv_silu_l2_dec1.comp"),
+        ("qwen_ps5_argmax_margin_spv", "ps5_argmax_margin.comp"),
     )
     lines = ["#pragma once", "#include <cstddef>", "#include <cstdint>", ""]
     for sym, fname in fused_kernels:
@@ -4402,6 +4404,498 @@ def transform_model_graph_skip_zero_output_head(post_trunk_text: str) -> str:
     return out
 
 
+def transform_model_graph_multitoken_mtp_turbo(post_trunk_text: str) -> str:
+    """Lossless Width-2..4 Q8_0 joins, 1..4-token in-place Wave64 GDN conv+L2, blk.40 pre-FFN crop, and GPU Top-2 Argmax+Margin."""
+    out = post_trunk_text
+
+    # 1. Multi-token (n_tokens <= 4) zero-copy resident Q8_0 projection joins & strided views.
+    out = _require_replace(
+        out,
+        "\n".join([
+            "    if (n_tokens == 1 && !model.layers[il].wqkv_s && !model.layers[il].wqkv_gate_s) {",
+            "        if (ggml_tensor * jw = qwen_try_join_adjacent_2d_weights(",
+            '                ctx0, model.layers[il].wqkv, model.layers[il].wqkv_gate, loras->empty(), hdmd, "joined_gate")) {',
+            "            const int64_t n1 = model.layers[il].wqkv->ne[1];",
+            "            const int64_t n2 = model.layers[il].wqkv_gate->ne[1];",
+            "            ggml_tensor * jout = build_lora_mm(jw, input);",
+            "            qkv_mixed = ggml_view_2d(ctx0, jout, n1, 1, static_cast<std::size_t>(n1) * sizeof(float), 0);",
+            "            z         = ggml_view_2d(ctx0, jout, n2, 1, static_cast<std::size_t>(n2) * sizeof(float), static_cast<std::size_t>(n1) * sizeof(float));",
+            "            g_ple_conv_cache.joined_kv_hits.fetch_add(1, std::memory_order_relaxed);",
+            "        }",
+            "    }",
+            "    if (!qkv_mixed || !z) {",
+            "        qkv_mixed = build_lora_mm(model.layers[il].wqkv, input, model.layers[il].wqkv_s);",
+            "        z         = build_lora_mm(model.layers[il].wqkv_gate, input, model.layers[il].wqkv_gate_s);",
+            "    }",
+            "    qkv_mixed = ggml_reshape_3d(ctx0, qkv_mixed, qkv_mixed->ne[0], n_seq_tokens, n_seqs);",
+        ]),
+        "\n".join([
+            "    if (n_tokens <= 4 && !model.layers[il].wqkv_s && !model.layers[il].wqkv_gate_s) {",
+            "        if (ggml_tensor * jw = qwen_try_join_adjacent_2d_weights(",
+            '                ctx0, model.layers[il].wqkv, model.layers[il].wqkv_gate, loras->empty(), hdmd, "joined_gate")) {',
+            "            const int64_t n1 = model.layers[il].wqkv->ne[1];",
+            "            const int64_t n2 = model.layers[il].wqkv_gate->ne[1];",
+            "            ggml_tensor * jout = build_lora_mm(jw, input);",
+            "            qkv_mixed = ggml_view_2d(ctx0, jout, n1, n_tokens, jout->nb[1], 0);",
+            "            z         = ggml_view_2d(ctx0, jout, n2, n_tokens, jout->nb[1], static_cast<std::size_t>(n1) * sizeof(float));",
+            "            g_ple_conv_cache.joined_kv_hits.fetch_add(1, std::memory_order_relaxed);",
+            "        }",
+            "    }",
+            "    if (!qkv_mixed || !z) {",
+            "        qkv_mixed = build_lora_mm(model.layers[il].wqkv, input, model.layers[il].wqkv_s);",
+            "        z         = build_lora_mm(model.layers[il].wqkv_gate, input, model.layers[il].wqkv_gate_s);",
+            "    }",
+            "    qkv_mixed = ggml_is_contiguous(qkv_mixed)",
+            "        ? ggml_reshape_3d(ctx0, qkv_mixed, qkv_mixed->ne[0], n_seq_tokens, n_seqs)",
+            "        : ggml_view_3d(ctx0, qkv_mixed, qkv_mixed->ne[0], n_seq_tokens, n_seqs,",
+            "              qkv_mixed->nb[1], qkv_mixed->nb[1] * static_cast<std::size_t>(n_seq_tokens), 0);",
+        ]),
+        "turbo_multitoken_join_wqkv_gate",
+    )
+
+    out = _require_replace(
+        out,
+        "\n".join([
+            "    if (n_tokens == 1 && !model.layers[il].ssm_alpha_s && !model.layers[il].ssm_beta_s) {",
+            "        if (ggml_tensor * jw = qwen_try_join_adjacent_2d_weights(",
+            '                ctx0, model.layers[il].ssm_alpha, model.layers[il].ssm_beta, loras->empty(), hdmd, "joined_beta")) {',
+            "            const int64_t n1 = model.layers[il].ssm_alpha->ne[1];",
+            "            const int64_t n2 = model.layers[il].ssm_beta->ne[1];",
+            "            ggml_tensor * jout = build_lora_mm(jw, cur);",
+            "            alpha = ggml_view_2d(ctx0, jout, n1, 1, static_cast<std::size_t>(n1) * sizeof(float), 0);",
+            "            beta  = ggml_view_2d(ctx0, jout, n2, 1, static_cast<std::size_t>(n2) * sizeof(float), static_cast<std::size_t>(n1) * sizeof(float));",
+            "            g_ple_conv_cache.joined_kv_hits.fetch_add(1, std::memory_order_relaxed);",
+            "        } else if (ggml_tensor * jw_ba = qwen_try_join_adjacent_2d_weights(",
+            '                ctx0, model.layers[il].ssm_beta, model.layers[il].ssm_alpha, loras->empty(), hdmd, "joined_alpha")) {',
+            "            const int64_t n1 = model.layers[il].ssm_beta->ne[1];",
+            "            const int64_t n2 = model.layers[il].ssm_alpha->ne[1];",
+            "            ggml_tensor * jout = build_lora_mm(jw_ba, cur);",
+            "            beta  = ggml_view_2d(ctx0, jout, n1, 1, static_cast<std::size_t>(n1) * sizeof(float), 0);",
+            "            alpha = ggml_view_2d(ctx0, jout, n2, 1, static_cast<std::size_t>(n2) * sizeof(float), static_cast<std::size_t>(n1) * sizeof(float));",
+            "            g_ple_conv_cache.joined_kv_hits.fetch_add(1, std::memory_order_relaxed);",
+            "        }",
+            "    }",
+        ]),
+        "\n".join([
+            "    if (n_tokens <= 4 && !model.layers[il].ssm_alpha_s && !model.layers[il].ssm_beta_s) {",
+            "        if (ggml_tensor * jw = qwen_try_join_adjacent_2d_weights(",
+            '                ctx0, model.layers[il].ssm_alpha, model.layers[il].ssm_beta, loras->empty(), hdmd, "joined_beta")) {',
+            "            const int64_t n1 = model.layers[il].ssm_alpha->ne[1];",
+            "            const int64_t n2 = model.layers[il].ssm_beta->ne[1];",
+            "            ggml_tensor * jout = build_lora_mm(jw, cur);",
+            "            alpha = ggml_view_2d(ctx0, jout, n1, n_tokens, jout->nb[1], 0);",
+            "            beta  = ggml_view_2d(ctx0, jout, n2, n_tokens, jout->nb[1], static_cast<std::size_t>(n1) * sizeof(float));",
+            "            g_ple_conv_cache.joined_kv_hits.fetch_add(1, std::memory_order_relaxed);",
+            "        } else if (ggml_tensor * jw_ba = qwen_try_join_adjacent_2d_weights(",
+            '                ctx0, model.layers[il].ssm_beta, model.layers[il].ssm_alpha, loras->empty(), hdmd, "joined_alpha")) {',
+            "            const int64_t n1 = model.layers[il].ssm_beta->ne[1];",
+            "            const int64_t n2 = model.layers[il].ssm_alpha->ne[1];",
+            "            ggml_tensor * jout = build_lora_mm(jw_ba, cur);",
+            "            beta  = ggml_view_2d(ctx0, jout, n1, n_tokens, jout->nb[1], 0);",
+            "            alpha = ggml_view_2d(ctx0, jout, n2, n_tokens, jout->nb[1], static_cast<std::size_t>(n1) * sizeof(float));",
+            "            g_ple_conv_cache.joined_kv_hits.fetch_add(1, std::memory_order_relaxed);",
+            "        }",
+            "    }",
+        ]),
+        "turbo_multitoken_join_alpha_beta",
+    )
+
+    out = _require_replace(
+        out,
+        "    } else {\n"
+        "        beta = ggml_reshape_4d(ctx0, beta, 1, num_v_heads, n_seq_tokens, n_seqs);\n"
+        "        beta = ggml_sigmoid(ctx0, beta);\n"
+        "        alpha = ggml_reshape_3d(ctx0, alpha, num_v_heads, n_seq_tokens, n_seqs);",
+        "    } else {\n"
+        "        if (!ggml_is_contiguous(beta)) beta = ggml_cont(ctx0, beta);\n"
+        "        if (!ggml_is_contiguous(alpha)) alpha = ggml_cont(ctx0, alpha);\n"
+        "        beta = ggml_reshape_4d(ctx0, beta, 1, num_v_heads, n_seq_tokens, n_seqs);\n"
+        "        beta = ggml_sigmoid(ctx0, beta);\n"
+        "        alpha = ggml_reshape_3d(ctx0, alpha, num_v_heads, n_seq_tokens, n_seqs);",
+        "turbo_guard_fallback_alpha_beta_cont",
+    )
+
+    out = _require_replace(
+        out,
+        "    ggml_tensor * z_2d = ggml_reshape_4d(ctx0, z, head_v_dim, num_v_heads, n_seq_tokens, n_seqs);",
+        "    ggml_tensor * z_2d = ggml_is_contiguous(z)\n"
+        "        ? ggml_reshape_4d(ctx0, z, head_v_dim, num_v_heads, n_seq_tokens, n_seqs)\n"
+        "        : ggml_view_4d(ctx0, z, head_v_dim, num_v_heads, n_seq_tokens, n_seqs,\n"
+        "              static_cast<std::size_t>(head_v_dim) * ggml_element_size(z),\n"
+        "              z->nb[1], z->nb[1] * static_cast<std::size_t>(n_seq_tokens), 0);",
+        "turbo_multitoken_strided_z_view",
+    )
+
+    out = _require_replace(
+        out,
+        "\n".join([
+            "    if (n_tokens == 1) {",
+            "        if (ggml_tensor * jw = qwen_try_join_adjacent_2d_weights(",
+            '                ctx0, model.layers[il].index_q_proj, model.layers[il].index_k_proj, loras->empty(), hdmd, "joined_ik")) {',
+            "            const int64_t n1 = model.layers[il].index_q_proj->ne[1];",
+            "            const int64_t n2 = model.layers[il].index_k_proj->ne[1];",
+            "            ggml_tensor * jout = build_lora_mm(jw, cur);",
+            "            q_prejoined = ggml_view_2d(ctx0, jout, n1, 1, static_cast<std::size_t>(n1) * sizeof(float), 0);",
+            "            k_raw       = ggml_view_2d(ctx0, jout, n2, 1, static_cast<std::size_t>(n2) * sizeof(float), static_cast<std::size_t>(n1) * sizeof(float));",
+            "            g_ple_conv_cache.joined_kv_hits.fetch_add(1, std::memory_order_relaxed);",
+            "        }",
+            "    }",
+        ]),
+        "\n".join([
+            "    if (n_tokens <= 4) {",
+            "        if (ggml_tensor * jw = qwen_try_join_adjacent_2d_weights(",
+            '                ctx0, model.layers[il].index_q_proj, model.layers[il].index_k_proj, loras->empty(), hdmd, "joined_ik")) {',
+            "            const int64_t n1 = model.layers[il].index_q_proj->ne[1];",
+            "            const int64_t n2 = model.layers[il].index_k_proj->ne[1];",
+            "            ggml_tensor * jout = build_lora_mm(jw, cur);",
+            "            q_prejoined = ggml_view_2d(ctx0, jout, n1, n_tokens, jout->nb[1], 0);",
+            "            k_raw       = ggml_view_2d(ctx0, jout, n2, n_tokens, jout->nb[1], static_cast<std::size_t>(n1) * sizeof(float));",
+            "            g_ple_conv_cache.joined_kv_hits.fetch_add(1, std::memory_order_relaxed);",
+            "        }",
+            "    }",
+        ]),
+        "turbo_multitoken_join_qsa_iq_ik",
+    )
+
+    out = _require_replace(
+        out,
+        "    ggml_tensor * q = q_prejoined ? q_prejoined : build_lora_mm(model.layers[il].index_q_proj, cur);\n"
+        "    q = ggml_reshape_3d(ctx0, q, idx_dim, n_idx_h, n_tokens);",
+        "    ggml_tensor * q = q_prejoined ? q_prejoined : build_lora_mm(model.layers[il].index_q_proj, cur);\n"
+        "    q = ggml_is_contiguous(q)\n"
+        "        ? ggml_reshape_3d(ctx0, q, idx_dim, n_idx_h, n_tokens)\n"
+        "        : ggml_view_3d(ctx0, q, idx_dim, n_idx_h, n_tokens,\n"
+        "              static_cast<std::size_t>(idx_dim) * ggml_element_size(q), q->nb[1], 0);",
+        "turbo_multitoken_strided_qsa_q_view",
+    )
+
+    out = _require_replace(
+        out,
+        "\n".join([
+            "    if (n_tokens == 1 && !model.layers[il].wq_s && !model.layers[il].wv_s) {",
+            "        if (!model.layers[il].wk_s && model.layers[il].wk) {",
+            "            if (ggml_tensor * jw_qk = qwen_try_join_adjacent_2d_weights(",
+            '                    ctx0, model.layers[il].wq, model.layers[il].wk, loras->empty(), hdmd, "joined_wk")) {',
+            "                const int64_t nq = model.layers[il].wq->ne[1];",
+            "                const int64_t nk = model.layers[il].wk->ne[1];",
+            "                if (ggml_tensor * jw_qkv = qwen_try_join_adjacent_2d_weights(",
+            '                        ctx0, jw_qk, model.layers[il].wv, loras->empty(), hdmd, "joined_qkv")) {',
+            "                    const int64_t nv = model.layers[il].wv->ne[1];",
+            "                    ggml_tensor * jout = build_lora_mm(jw_qkv, cur);",
+            "                    Qcur_full      = ggml_view_2d(ctx0, jout, nq, 1, static_cast<std::size_t>(nq) * sizeof(float), 0);",
+            "                    Kcur_prejoined = ggml_view_2d(ctx0, jout, nk, 1, static_cast<std::size_t>(nk) * sizeof(float), static_cast<std::size_t>(nq) * sizeof(float));",
+            "                    Vcur_prejoined = ggml_view_2d(ctx0, jout, nv, 1, static_cast<std::size_t>(nv) * sizeof(float), static_cast<std::size_t>(nq + nk) * sizeof(float));",
+            "                    g_ple_conv_cache.joined_kv_hits.fetch_add(2, std::memory_order_relaxed);",
+            "                } else {",
+            "                    ggml_tensor * jout = build_lora_mm(jw_qk, cur);",
+            "                    Qcur_full      = ggml_view_2d(ctx0, jout, nq, 1, static_cast<std::size_t>(nq) * sizeof(float), 0);",
+            "                    Kcur_prejoined = ggml_view_2d(ctx0, jout, nk, 1, static_cast<std::size_t>(nk) * sizeof(float), static_cast<std::size_t>(nq) * sizeof(float));",
+            "                    g_ple_conv_cache.joined_kv_hits.fetch_add(1, std::memory_order_relaxed);",
+            "                }",
+            "            }",
+            "        }",
+            "        if (!Qcur_full) {",
+            "            if (ggml_tensor * jw = qwen_try_join_adjacent_2d_weights(",
+            '                    ctx0, model.layers[il].wq, model.layers[il].wv, loras->empty(), hdmd, "joined_wv")) {',
+            "                const int64_t n1 = model.layers[il].wq->ne[1];",
+            "                const int64_t n2 = model.layers[il].wv->ne[1];",
+            "                ggml_tensor * jout = build_lora_mm(jw, cur);",
+            "                Qcur_full      = ggml_view_2d(ctx0, jout, n1, 1, static_cast<std::size_t>(n1) * sizeof(float), 0);",
+            "                Vcur_prejoined = ggml_view_2d(ctx0, jout, n2, 1, static_cast<std::size_t>(n2) * sizeof(float), static_cast<std::size_t>(n1) * sizeof(float));",
+            "                g_ple_conv_cache.joined_kv_hits.fetch_add(1, std::memory_order_relaxed);",
+            "            }",
+            "        }",
+            "    }",
+        ]),
+        "\n".join([
+            "    if (n_tokens <= 4 && !model.layers[il].wq_s && !model.layers[il].wv_s) {",
+            "        if (!model.layers[il].wk_s && model.layers[il].wk) {",
+            "            if (ggml_tensor * jw_qk = qwen_try_join_adjacent_2d_weights(",
+            '                    ctx0, model.layers[il].wq, model.layers[il].wk, loras->empty(), hdmd, "joined_wk")) {',
+            "                const int64_t nq = model.layers[il].wq->ne[1];",
+            "                const int64_t nk = model.layers[il].wk->ne[1];",
+            "                if (ggml_tensor * jw_qkv = qwen_try_join_adjacent_2d_weights(",
+            '                        ctx0, jw_qk, model.layers[il].wv, loras->empty(), hdmd, "joined_qkv")) {',
+            "                    const int64_t nv = model.layers[il].wv->ne[1];",
+            "                    ggml_tensor * jout = build_lora_mm(jw_qkv, cur);",
+            "                    Qcur_full      = ggml_view_2d(ctx0, jout, nq, n_tokens, jout->nb[1], 0);",
+            "                    Kcur_prejoined = ggml_view_2d(ctx0, jout, nk, n_tokens, jout->nb[1], static_cast<std::size_t>(nq) * sizeof(float));",
+            "                    Vcur_prejoined = ggml_view_2d(ctx0, jout, nv, n_tokens, jout->nb[1], static_cast<std::size_t>(nq + nk) * sizeof(float));",
+            "                    g_ple_conv_cache.joined_kv_hits.fetch_add(2, std::memory_order_relaxed);",
+            "                } else {",
+            "                    ggml_tensor * jout = build_lora_mm(jw_qk, cur);",
+            "                    Qcur_full      = ggml_view_2d(ctx0, jout, nq, n_tokens, jout->nb[1], 0);",
+            "                    Kcur_prejoined = ggml_view_2d(ctx0, jout, nk, n_tokens, jout->nb[1], static_cast<std::size_t>(nq) * sizeof(float));",
+            "                    g_ple_conv_cache.joined_kv_hits.fetch_add(1, std::memory_order_relaxed);",
+            "                }",
+            "            }",
+            "        }",
+            "        if (!Qcur_full) {",
+            "            if (ggml_tensor * jw = qwen_try_join_adjacent_2d_weights(",
+            '                    ctx0, model.layers[il].wq, model.layers[il].wv, loras->empty(), hdmd, "joined_wv")) {',
+            "                const int64_t n1 = model.layers[il].wq->ne[1];",
+            "                const int64_t n2 = model.layers[il].wv->ne[1];",
+            "                ggml_tensor * jout = build_lora_mm(jw, cur);",
+            "                Qcur_full      = ggml_view_2d(ctx0, jout, n1, n_tokens, jout->nb[1], 0);",
+            "                Vcur_prejoined = ggml_view_2d(ctx0, jout, n2, n_tokens, jout->nb[1], static_cast<std::size_t>(n1) * sizeof(float));",
+            "                g_ple_conv_cache.joined_kv_hits.fetch_add(1, std::memory_order_relaxed);",
+            "            }",
+            "        }",
+            "    }",
+        ]),
+        "turbo_multitoken_join_attn_qkv",
+    )
+
+    out = _require_replace(
+        out,
+        "\n".join([
+            "    ggml_tensor * Qcur = ggml_view_3d(ctx0, Qcur_full, n_embd_head, n_head, n_tokens,",
+            "        ggml_element_size(Qcur_full) * n_embd_head * 2,",
+            "        ggml_element_size(Qcur_full) * n_embd_head * 2 * n_head, 0);",
+            '    cb(Qcur, "Qcur_reshaped", il);',
+            "",
+            "    Qcur = build_norm(Qcur, model.layers[il].attn_q_norm, nullptr, LLM_NORM_RMS, il);",
+            '    cb(Qcur, "Qcur_normed", il);',
+            "",
+            "    ggml_tensor * Kcur = Kcur_prejoined ? Kcur_prejoined : build_lora_mm(model.layers[il].wk, cur, model.layers[il].wk_s);",
+            '    cb(Kcur, "Kcur", il);',
+            "",
+            "    ggml_tensor * Vcur = Vcur_prejoined ? Vcur_prejoined : build_lora_mm(model.layers[il].wv, cur, model.layers[il].wv_s);",
+            '    cb(Vcur, "Vcur", il);',
+            "",
+            "    Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);",
+            "    Kcur = build_norm(Kcur, model.layers[il].attn_k_norm, nullptr, LLM_NORM_RMS, il);",
+            '    cb(Kcur, "Kcur_normed", il);',
+            "",
+            "    ggml_tensor * gate = ggml_view_3d(ctx0, Qcur_full, n_embd_head, n_head, n_tokens,",
+            "        ggml_element_size(Qcur_full) * n_embd_head * 2,",
+            "        ggml_element_size(Qcur_full) * n_embd_head * 2 * n_head,",
+            "        ggml_element_size(Qcur_full) * n_embd_head);",
+            "    gate = ggml_cont_2d(ctx0, gate, n_embd_head * n_head, n_tokens);",
+            '    cb(gate, "gate_reshaped", il);',
+            "",
+            "    Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);",
+        ]),
+        "\n".join([
+            "    ggml_tensor * Qcur = ggml_view_3d(ctx0, Qcur_full, n_embd_head, n_head, n_tokens,",
+            "        ggml_element_size(Qcur_full) * n_embd_head * 2,",
+            "        Qcur_full->nb[1], 0);",
+            '    cb(Qcur, "Qcur_reshaped", il);',
+            "",
+            "    Qcur = build_norm(Qcur, model.layers[il].attn_q_norm, nullptr, LLM_NORM_RMS, il);",
+            '    cb(Qcur, "Qcur_normed", il);',
+            "",
+            "    ggml_tensor * Kcur = Kcur_prejoined ? Kcur_prejoined : build_lora_mm(model.layers[il].wk, cur, model.layers[il].wk_s);",
+            '    cb(Kcur, "Kcur", il);',
+            "",
+            "    ggml_tensor * Vcur = Vcur_prejoined ? Vcur_prejoined : build_lora_mm(model.layers[il].wv, cur, model.layers[il].wv_s);",
+            '    cb(Vcur, "Vcur", il);',
+            "",
+            "    Kcur = ggml_is_contiguous(Kcur)",
+            "        ? ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens)",
+            "        : ggml_view_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens,",
+            "              static_cast<std::size_t>(n_embd_head) * ggml_element_size(Kcur), Kcur->nb[1], 0);",
+            "    Kcur = build_norm(Kcur, model.layers[il].attn_k_norm, nullptr, LLM_NORM_RMS, il);",
+            '    cb(Kcur, "Kcur_normed", il);',
+            "",
+            "    ggml_tensor * gate = ggml_view_3d(ctx0, Qcur_full, n_embd_head, n_head, n_tokens,",
+            "        ggml_element_size(Qcur_full) * n_embd_head * 2,",
+            "        Qcur_full->nb[1],",
+            "        ggml_element_size(Qcur_full) * n_embd_head);",
+            "    gate = ggml_cont_2d(ctx0, gate, n_embd_head * n_head, n_tokens);",
+            '    cb(gate, "gate_reshaped", il);',
+            "",
+            "    Vcur = ggml_is_contiguous(Vcur)",
+            "        ? ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens)",
+            "        : ggml_view_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens,",
+            "              static_cast<std::size_t>(n_embd_head) * ggml_element_size(Vcur), Vcur->nb[1], 0);",
+        ]),
+        "turbo_multitoken_strided_attn_qkv_views",
+    )
+
+    out = _require_replace(
+        out,
+        "            hparams.swiglu_clamp_shexp[il] <= 1e-6f &&\n            n_tokens <= 4) {",
+        "            hparams.swiglu_clamp_shexp[il] <= 1e-6f &&\n            cur->ne[1] <= 4) {",
+        "turbo_shexp_join_cur_ne1",
+    )
+
+    # 2. Multi-token (1 <= n_seq_tokens <= 4) in-place fused Wave64 GDN conv_state + ssm_conv(k=4) + SiLU + Dual L2-Norm.
+    out = _require_replace(
+        out,
+        "    if (can_fuse_conv_l2 && n_seq_tokens == 1 && n_seqs == 1 && cparams.n_rs_seq == 0) {\n"
+        "        const int64_t state_cols = conv_kernel_size - 1;\n"
+        "        const int64_t row_total  = state_cols * conv_channels;\n"
+        "        GGML_ASSERT(row_total == conv_states_all->ne[0]);\n"
+        "        auto it_cs = rs_rows.find(conv_states_all);\n"
+        "        if (it_cs == rs_rows.end()) {\n"
+        "            it_cs = rs_rows.emplace(conv_states_all, build_rs(inp, conv_states_all, row_total, 1)).first;\n"
+        "        }\n"
+        "        ggml_tensor * cs_in = it_cs->second;\n"
+        "        const auto kv_head_cs = mctx_cur->get_head();\n"
+        "        const size_t cs_row_bytes = ggml_row_size(conv_states_all->type, row_total);\n"
+        "        ggml_tensor * cs_out = ggml_view_2d(ctx0, conv_states_all, row_total, 1,\n"
+        "                conv_states_all->nb[1], kv_head_cs * cs_row_bytes);\n"
+        "        conv_qkv_mix = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, conv_channels, 1, 1);",
+        "    if (can_fuse_conv_l2 && n_seq_tokens >= 1 && n_seq_tokens <= 4 && n_seqs == 1 && cparams.n_rs_seq == 0) {\n"
+        "        const int64_t state_cols = conv_kernel_size - 1;\n"
+        "        const int64_t row_total  = state_cols * conv_channels;\n"
+        "        GGML_ASSERT(row_total == conv_states_all->ne[0]);\n"
+        "        auto it_cs = rs_rows.find(conv_states_all);\n"
+        "        if (it_cs == rs_rows.end()) {\n"
+        "            it_cs = rs_rows.emplace(conv_states_all, build_rs(inp, conv_states_all, row_total, 1)).first;\n"
+        "        }\n"
+        "        ggml_tensor * cs_in = it_cs->second;\n"
+        "        const auto kv_head_cs = mctx_cur->get_head();\n"
+        "        const size_t cs_row_bytes = ggml_row_size(conv_states_all->type, row_total);\n"
+        "        ggml_tensor * cs_out = ggml_view_2d(ctx0, conv_states_all, row_total, 1,\n"
+        "                conv_states_all->nb[1], kv_head_cs * cs_row_bytes);\n"
+        "        conv_qkv_mix = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, conv_channels, n_seq_tokens, 1);",
+        "turbo_multitoken_gdn_conv_silu_l2_inplace",
+    )
+
+    # 3. blk.40 (graph_mtp) n_outputs == 0 early return & pre-FFN inp_out_ids cropping + 4. GPU Top-2 Argmax+Margin reduction.
+    out = _require_replace(
+        out,
+        "\n".join([
+            "    cur = build_lora_mm(model.output, cur, model.output_s);",
+            '    cb(cur, "result_output", -1);',
+            "    res->t_logits = cur;",
+            "}",
+            "",
+            "llama_model_qwen4exp::graph_mtp::graph_mtp(const llama_model & model, const llm_graph_params & params) :",
+        ]),
+        "\n".join([
+            "    cur = build_lora_mm(model.output, cur, model.output_s);",
+            '    cb(cur, "result_output", -1);',
+            "    if (n_tokens <= 4 && n_outputs >= 2 && n_outputs <= 4 &&",
+            "        cur->type == GGML_TYPE_F32 && ggml_is_contiguous(cur) && cur->ne[0] >= 1028 && cur->ne[1] == n_outputs) {",
+            "        ggml_tensor * am = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1028, n_outputs);",
+            "        am->op = GGML_OP_UPSCALE;",
+            "        am->op_params[0] = 0;",
+            "        am->src[0] = cur;",
+            '        ggml_set_name(am, "qwen_argmax_m");',
+            "        cur = am;",
+            "    }",
+            "    res->t_logits = cur;",
+            "}",
+            "",
+            "llama_model_qwen4exp::graph_mtp::graph_mtp(const llama_model & model, const llm_graph_params & params) :",
+        ]),
+        "turbo_trunk_gpu_argmax_margin",
+    )
+
+    out = _require_replace(
+        out,
+        "\n".join([
+            "    ggml_tensor * inp_pos     = build_inp_pos();",
+            "    ggml_tensor * inp_out_ids = build_inp_out_ids();",
+            "",
+            "    ggml_tensor * h_norm = build_norm(ggml_reshape_3d(ctx0, h, n_embd, hc, n_tokens), layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il);",
+            '    cb(h_norm, "mtp_hnorm", il);',
+            "",
+            "    ggml_tensor * e_norm = build_norm(tok_embd, layer.nextn.enorm, nullptr, LLM_NORM_RMS, il);",
+            "    e_norm = ggml_repeat_4d(ctx0, ggml_reshape_3d(ctx0, e_norm, n_embd, 1, n_tokens), n_embd, hc, n_tokens, 1);",
+            '    cb(e_norm, "mtp_enorm", il);',
+            "",
+            "    ggml_tensor * res_hc = build_lora_mm(layer.nextn.eh_proj, ggml_concat(ctx0, e_norm, h_norm, 0)); // [n_embd, hc, n_tokens]",
+            '    cb(res_hc, "mtp_eh_proj", il);',
+            "",
+            "    ggml_tensor * inject = nullptr;",
+            "    ggml_tensor * cur = build_hc_mix(res_hc, layer.hc_attn_norm, layer.hc_attn_down, layer.hc_attn_up, layer.hc_attn_inject, &inject, il);",
+            "    cur    = build_layer_attn(inp_hyb->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, sections, il);",
+            "    res_hc = build_hc_combine(res_hc, cur, inject, il);",
+            "",
+            "    cur    = build_hc_mix(res_hc, layer.hc_ffn_norm, layer.hc_ffn_down, layer.hc_ffn_up, layer.hc_ffn_inject, &inject, il);",
+            "    cur    = build_layer_ffn(cur, il);",
+            "    res_hc = build_hc_combine(res_hc, cur, inject, il);",
+            "",
+            "    // the next draft step reads this residual as its h",
+            "    ggml_tensor * flat     = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, n_tokens);",
+            "    ggml_tensor * flat_out = inp_out_ids ? ggml_get_rows(ctx0, flat, inp_out_ids) : flat;",
+            "    res->t_h_nextn = cparams.embeddings_nextn_masked ? flat_out : flat;",
+            '    cb(res->t_h_nextn, "h_nextn", il);',
+            "    ggml_build_forward_expand(gf, res->t_h_nextn);",
+            "",
+            "    cur = build_hc_mix(ggml_reshape_3d(ctx0, flat_out, n_embd, hc, flat_out->ne[1]),",
+            "            layer.nextn.hc_head_norm, layer.nextn.hc_head_down, layer.nextn.hc_head_up,",
+            "            nullptr, nullptr, il);",
+            '    cb(cur, "result_norm", -1);',
+            "    res->t_embd = cur;",
+            "",
+            "    cur = build_lora_mm(model.output, cur, model.output_s);",
+            '    cb(cur, "result_output", -1);',
+            "    res->t_logits = cur;",
+        ]),
+        "\n".join([
+            "    ggml_tensor * inp_pos     = build_inp_pos();",
+            "    ggml_tensor * inp_out_ids = n_outputs > 0 ? build_inp_out_ids() : nullptr;",
+            "",
+            "    ggml_tensor * h_norm = build_norm(ggml_reshape_3d(ctx0, h, n_embd, hc, n_tokens), layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il);",
+            '    cb(h_norm, "mtp_hnorm", il);',
+            "",
+            "    ggml_tensor * e_norm = build_norm(tok_embd, layer.nextn.enorm, nullptr, LLM_NORM_RMS, il);",
+            "    e_norm = ggml_repeat_4d(ctx0, ggml_reshape_3d(ctx0, e_norm, n_embd, 1, n_tokens), n_embd, hc, n_tokens, 1);",
+            '    cb(e_norm, "mtp_enorm", il);',
+            "",
+            "    ggml_tensor * res_hc = build_lora_mm(layer.nextn.eh_proj, ggml_concat(ctx0, e_norm, h_norm, 0)); // [n_embd, hc, n_tokens]",
+            '    cb(res_hc, "mtp_eh_proj", il);',
+            "",
+            "    ggml_tensor * inject = nullptr;",
+            "    ggml_tensor * cur = build_hc_mix(res_hc, layer.hc_attn_norm, layer.hc_attn_down, layer.hc_attn_up, layer.hc_attn_inject, &inject, il);",
+            "    cur    = build_layer_attn(inp_hyb->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, sections, il);",
+            "    if (n_outputs == 0 && (!cparams.embeddings_nextn || cparams.embeddings_nextn_masked)) {",
+            "        return;",
+            "    }",
+            "    const bool cropped_pre_ffn = inp_out_ids && n_outputs < n_tokens &&",
+            "                                 (!cparams.embeddings_nextn || cparams.embeddings_nextn_masked);",
+            "    if (cropped_pre_ffn) {",
+            "        cur    = ggml_get_rows(ctx0, cur,    inp_out_ids);",
+            "        inject = ggml_get_rows(ctx0, inject, inp_out_ids);",
+            "        res_hc = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, res_hc->ne[2]);",
+            "        res_hc = ggml_get_rows(ctx0, res_hc, inp_out_ids);",
+            "        res_hc = ggml_reshape_3d(ctx0, res_hc, n_embd, hc, res_hc->ne[1]);",
+            "    }",
+            "    res_hc = build_hc_combine(res_hc, cur, inject, il);",
+            "",
+            "    cur    = build_hc_mix(res_hc, layer.hc_ffn_norm, layer.hc_ffn_down, layer.hc_ffn_up, layer.hc_ffn_inject, &inject, il);",
+            "    cur    = build_layer_ffn(cur, il);",
+            "    res_hc = build_hc_combine(res_hc, cur, inject, il);",
+            "",
+            "    // the next draft step reads this residual as its h",
+            "    ggml_tensor * flat     = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, res_hc->ne[2]);",
+            "    ggml_tensor * flat_out = (!cropped_pre_ffn && inp_out_ids) ? ggml_get_rows(ctx0, flat, inp_out_ids) : flat;",
+            "    res->t_h_nextn = cparams.embeddings_nextn_masked ? flat_out : flat;",
+            '    cb(res->t_h_nextn, "h_nextn", il);',
+            "    ggml_build_forward_expand(gf, res->t_h_nextn);",
+            "    if (n_outputs == 0) {",
+            "        return;",
+            "    }",
+            "",
+            "    cur = build_hc_mix(ggml_reshape_3d(ctx0, flat_out, n_embd, hc, flat_out->ne[1]),",
+            "            layer.nextn.hc_head_norm, layer.nextn.hc_head_down, layer.nextn.hc_head_up,",
+            "            nullptr, nullptr, il);",
+            '    cb(cur, "result_norm", -1);',
+            "    res->t_embd = cur;",
+            "",
+            "    cur = build_lora_mm(model.output, cur, model.output_s);",
+            '    cb(cur, "result_output", -1);',
+            "    if (n_tokens <= 4 && n_outputs >= 1 && n_outputs <= 4 &&",
+            "        cur->type == GGML_TYPE_F32 && ggml_is_contiguous(cur) && cur->ne[0] >= 1028 && cur->ne[1] == n_outputs) {",
+            "        ggml_tensor * am = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1028, n_outputs);",
+            "        am->op = GGML_OP_UPSCALE;",
+            "        am->op_params[0] = 0;",
+            "        am->src[0] = cur;",
+            '        ggml_set_name(am, "qwen_argmax_m");',
+            "        cur = am;",
+            "    }",
+            "    res->t_logits = cur;",
+        ]),
+        "turbo_mtp_pre_ffn_crop_and_gpu_argmax",
+    )
+    return out
+
+
 def build_model_graph_compile_command(
     orig_command: list[str],
     model_graph_obj: Path,
@@ -4746,13 +5240,15 @@ def main() -> None:
     p1_providers = json.loads(p1_providers_json.read_text(encoding="utf-8"))
     post_trunk_out = out_dir / "qwen_api_qwen4exp.post-trunk.cpp"
     post_trunk_out.write_text(
-        transform_model_graph_skip_zero_output_head(
-            transform_model_graph_wave64_gdn_fusion(
-                transform_model_graph_zero_copy_decode_views(
-                    transform_model_graph_qsa_and_decode_pairs(
-                        transform_model_graph_ple_fusion(
-                            transform_model_graph_qwen4_geometry_and_hc_norm(
-                                p1_post_trunk_src.read_text(encoding="utf-8")
+        transform_model_graph_multitoken_mtp_turbo(
+            transform_model_graph_skip_zero_output_head(
+                transform_model_graph_wave64_gdn_fusion(
+                    transform_model_graph_zero_copy_decode_views(
+                        transform_model_graph_qsa_and_decode_pairs(
+                            transform_model_graph_ple_fusion(
+                                transform_model_graph_qwen4_geometry_and_hc_norm(
+                                    p1_post_trunk_src.read_text(encoding="utf-8")
+                                )
                             )
                         )
                     )

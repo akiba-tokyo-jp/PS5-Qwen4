@@ -395,15 +395,28 @@ class NgramModDrafter {
     TaggedTable<12u, 16384u> tab12_{};
     TaggedTable<8u, 16384u> tab8_{};
     std::vector<llama_token> hist_;
+    llama_token think_open_ = -1;
+    llama_token think_close_ = -1;
+    bool in_think_ = false;
 
 public:
+    void configure_think_tokens(llama_token open_tok, llama_token close_tok) noexcept {
+        think_open_ = open_tok;
+        think_close_ = close_tok;
+    }
+
     void seed(const llama_token * prompt, std::size_t len, std::size_t reserve_extra = 256u) {
         tab12_.reset();
         tab8_.reset();
         hist_.clear();
+        in_think_ = false;
         if (!prompt || len == 0u) return;
         hist_.reserve(len + reserve_extra);
         hist_.assign(prompt, prompt + len);
+        for (std::size_t i = 0; i < len; ++i) {
+            if (think_open_ >= 0 && prompt[i] == think_open_) in_think_ = true;
+            else if (think_close_ >= 0 && prompt[i] == think_close_) in_think_ = false;
+        }
         for (std::size_t i = 0; i + 8u < len; ++i) {
             tab8_.add(prompt + i);
         }
@@ -413,6 +426,8 @@ public:
     }
 
     void on_emitted(llama_token tok) {
+        if (think_open_ >= 0 && tok == think_open_) in_think_ = true;
+        else if (think_close_ >= 0 && tok == think_close_) in_think_ = false;
         hist_.push_back(tok);
         const std::size_t sz = hist_.size();
         if (sz >= 9u) tab8_.add(hist_.data() + (sz - 9u));
@@ -425,7 +440,7 @@ public:
         std::uint32_t max_extra,
         llama_token * out_ext) const noexcept
     {
-        if (max_extra == 0u || !out_ext || hist_.size() < 8u) return 0u;
+        if (in_think_ || max_extra == 0u || !out_ext || hist_.size() < 8u) return 0u;
         const std::size_t hsz = hist_.size();
         const llama_token p12_d1 = (hsz >= 12u) ? tab12_.get(hist_.data() + (hsz - 12u)) : -1;
         const llama_token p8_d1  = tab8_.get(hist_.data() + (hsz - 8u));
@@ -565,6 +580,15 @@ public:
             synced_pos_ = -1;
             mtp2_ema_ = 0.76f;
             ngram_ema_ = 0.80f;
+            {
+                llama_token to_tok[2]{ -1, -1 };
+                llama_token tc_tok[2]{ -1, -1 };
+                const int n_to = llama_tokenize(vocab, "<think>", 7, to_tok, 2, false, true);
+                const int n_tc = llama_tokenize(vocab, "</think>", 8, tc_tok, 2, false, true);
+                ngram_.configure_think_tokens(
+                    n_to == 1 ? to_tok[0] : -1,
+                    n_tc == 1 ? tc_tok[0] : -1);
+            }
             stats_.active = true;
             return true;
         } catch (...) {
@@ -773,8 +797,54 @@ public:
     }
 #endif
 
+    static bool try_decode_gpu_argmax_packet(
+        const float * logits, int count, llama_token * out_id, float * out_margin)
+    {
+        if (!logits || count < 1028) return false;
+        std::uint32_t hdr[4]{};
+        std::memcpy(hdr, logits, sizeof(hdr));
+        if (hdr[0] != 0x5134414Du || hdr[1] != 0x34514D41u ||
+            hdr[2] != static_cast<std::uint32_t>(count) || hdr[3] != 0xA55AA55Au) {
+            return false;
+        }
+        float best1 = -std::numeric_limits<float>::infinity();
+        float best2 = -std::numeric_limits<float>::infinity();
+        int best_id = 2147483647;
+        std::uint32_t bad_acc = 0u;
+        for (unsigned wg = 0; wg < 256u; ++wg) {
+            std::uint32_t pkt[4]{};
+            std::memcpy(pkt, logits + 4u + wg * 4u, sizeof(pkt));
+            bad_acc |= pkt[3];
+            const int j1 = static_cast<int>(pkt[2]);
+            if (j1 < 0 || j1 >= count) continue;
+            float v1 = 0.0f;
+            float v2 = 0.0f;
+            std::memcpy(&v1, &pkt[0], sizeof(float));
+            std::memcpy(&v2, &pkt[1], sizeof(float));
+            if (v1 > best1 || (v1 == best1 && j1 < best_id)) {
+                best2 = std::max(best1, v2);
+                best1 = v1;
+                best_id = j1;
+            } else {
+                best2 = std::max(best2, v1);
+            }
+        }
+        if (bad_acc != 0u || !std::isfinite(best1) || best_id < 0 || best_id >= count) {
+            throw std::runtime_error("Non-finite model logits");
+        }
+        if (out_margin) {
+            *out_margin = std::isfinite(best2) ? (best1 - best2) : 0.0f;
+        }
+        *out_id = static_cast<llama_token>(best_id);
+        return true;
+    }
+
     static llama_token greedy_argmax(const float * logits, int count) {
         if (!logits || count <= 0) throw std::runtime_error("Missing logits for greedy argmax");
+        llama_token gpu_tok = 0;
+        if (try_decode_gpu_argmax_packet(logits, count, &gpu_tok, nullptr)) {
+            return gpu_tok;
+        }
 #if defined(__x86_64__) || defined(_M_X64)
         if (count >= 16) {
             return greedy_argmax_avx2(logits, count);
@@ -863,6 +933,10 @@ public:
 
     static llama_token greedy_argmax_with_margin(const float * logits, int count, float * out_margin) {
         if (!logits || count <= 0) throw std::runtime_error("Missing logits for greedy argmax");
+        llama_token gpu_tok = 0;
+        if (try_decode_gpu_argmax_packet(logits, count, &gpu_tok, out_margin)) {
+            return gpu_tok;
+        }
 #if defined(__x86_64__) || defined(_M_X64)
         if (count >= 16) {
             return greedy_argmax_with_margin_avx2(logits, count, out_margin);

@@ -127,6 +127,9 @@ struct QwenGdnConvSiluL2PushConstants {
 
 struct QwenGdnConvSiluL2Dec1PushConstants {
     uint32_t nb11_f32;
+    uint32_t nb_x1_f32;
+    uint32_t dst_nb1_f32;
+    uint32_t n_tokens;
     uint32_t qk_heads;
     uint32_t sin_off;
     uint32_t x_off;
@@ -137,6 +140,14 @@ struct QwenGdnConvSiluL2Dec1PushConstants {
     float    inv_sqrt_128;
 };
 
+struct QwenArgmaxMarginPushConstants {
+    uint32_t n_vocab;
+    uint32_t nb_src1_f32;
+    uint32_t nb_dst1_u32;
+    uint32_t src_off;
+    uint32_t dst_off;
+};
+
 struct QwenGdnFusedPipelines {
     vk_device_struct * bound_dev = nullptr;
     vk_pipeline gdn_gt;
@@ -144,11 +155,13 @@ struct QwenGdnFusedPipelines {
     vk_pipeline rng_128;
     vk_pipeline gdn_csl;
     vk_pipeline gdn_cs1;
+    vk_pipeline argmax_m;
 };
 
 static QwenGdnFusedPipelines g_qwen_gdn_pipes;
 static std::mutex g_qwen_gdn_pipe_mtx;
 static std::atomic<uint64_t> g_qwen_gdn_counts[5]{};
+static std::atomic<uint64_t> g_qwen_argmax_margin_dispatches{0};
 static std::atomic<uint64_t> g_qwen_gpu_cache_rank_dispatches{0};
 
 // === Route ② & ①: Coherent UMA Router Trace + GPU Checkpoint Buffers ===
@@ -337,6 +350,9 @@ static void qwen_ensure_gdn_pipelines(ggml_backend_vk_context * ctx) {
     g_qwen_gdn_pipes.gdn_cs1 = qwen_create_raw_spv_pipeline(
         dev, "qwen_ps5_gdn_conv_silu_l2_dec1", qwen_ps5_gdn_conv_silu_l2_dec1_spv, qwen_ps5_gdn_conv_silu_l2_dec1_spv_bytes,
         5, sizeof(QwenGdnConvSiluL2Dec1PushConstants), {128u, 1u, 1u}, true, sg);
+    g_qwen_gdn_pipes.argmax_m = qwen_create_raw_spv_pipeline(
+        dev, "qwen_ps5_argmax_margin", qwen_ps5_argmax_margin_spv, qwen_ps5_argmax_margin_spv_bytes,
+        2, sizeof(QwenArgmaxMarginPushConstants), {256u, 1u, 1u}, false, 0);
     g_qwen_gdn_pipes.bound_dev = dev.get();
 }
 
@@ -363,6 +379,10 @@ extern "C" __attribute__((visibility("default"))) uint64_t qwen_gpu_cache_rank_d
     return g_qwen_gpu_cache_rank_dispatches.load(std::memory_order_relaxed);
 }
 
+extern "C" __attribute__((visibility("default"))) uint64_t qwen_argmax_margin_dispatch_count() noexcept {
+    return g_qwen_argmax_margin_dispatches.load(std::memory_order_relaxed);
+}
+
 void __wrap__Z15ggml_vk_upscaleP23ggml_backend_vk_contextRNSt3__110shared_ptrI17vk_context_structEEPK11ggml_tensorPS6_(
     ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_tensor * src0, ggml_tensor * dst)
 {
@@ -385,9 +405,13 @@ void __wrap__Z15ggml_vk_upscaleP23ggml_backend_vk_contextRNSt3__110shared_ptrI17
         float eps = 1e-6f;
         std::memcpy(&eps, &dst->op_params[1], sizeof(float));
         const uint32_t conv_channels = static_cast<uint32_t>(dst->ne[0]);
+        const uint32_t n_tokens      = static_cast<uint32_t>(dst->ne[1]);
 
         QwenGdnConvSiluL2Dec1PushConstants pc{
             static_cast<uint32_t>(t_w->nb[1] / sizeof(float)),
+            static_cast<uint32_t>(t_x->nb[1] / sizeof(float)),
+            static_cast<uint32_t>(dst->nb[1] / sizeof(float)),
+            n_tokens,
             qk_heads,
             qwen_f32_off(ctx, t_sin),
             qwen_f32_off(ctx, t_x),
@@ -407,6 +431,31 @@ void __wrap__Z15ggml_vk_upscaleP23ggml_backend_vk_contextRNSt3__110shared_ptrI17
         ggml_vk_dispatch_pipeline(ctx, subctx, pipe, { b_sin, b_x, b_w, b_sout, b_d }, pc, { conv_channels, 1u, 1u });
         ctx->unsynced_nodes_written.push_back(t_sout);
         g_qwen_gdn_counts[3].fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+
+    if (std::strncmp(dst->name, "qwen_argmax_m", 13) == 0) {
+        qwen_ensure_gdn_pipelines(ctx);
+        auto & pipe = g_qwen_gdn_pipes.argmax_m;
+        _Z37ggml_pipeline_request_descriptor_setsP23ggml_backend_vk_contextRNSt3__110shared_ptrI18vk_pipeline_structEEj(ctx, pipe, 1);
+
+        const ggml_tensor * t_src = dst->src[0];
+        const uint32_t n_vocab = static_cast<uint32_t>(t_src->ne[0]);
+        const uint32_t n_out   = static_cast<uint32_t>(dst->ne[1]);
+
+        QwenArgmaxMarginPushConstants pc{
+            n_vocab,
+            static_cast<uint32_t>(t_src->nb[1] / sizeof(float)),
+            static_cast<uint32_t>(dst->nb[1] / sizeof(uint32_t)),
+            qwen_f32_off(ctx, t_src),
+            qwen_f32_off(ctx, dst),
+        };
+
+        const vk_subbuffer b_src = _Z24ggml_vk_tensor_subbufferPK23ggml_backend_vk_contextPK11ggml_tensorb(ctx, t_src, true);
+        const vk_subbuffer b_dst = _Z24ggml_vk_tensor_subbufferPK23ggml_backend_vk_contextPK11ggml_tensorb(ctx, dst,   true);
+
+        ggml_vk_dispatch_pipeline(ctx, subctx, pipe, { b_src, b_dst }, pc, { 256u * 256u, n_out, 1u });
+        g_qwen_argmax_margin_dispatches.fetch_add(1, std::memory_order_relaxed);
         return;
     }
 

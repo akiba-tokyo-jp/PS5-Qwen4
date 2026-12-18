@@ -686,11 +686,311 @@ static bool verify_3way_qsa_qkv_join() {
     return true;
 }
 
+static bool verify_gdn_conv_silu_l2_multitoken_0ulp() {
+    constexpr unsigned conv_channels = 512u; // 4 heads x 128 (2 QK heads + 2 V heads)
+    constexpr unsigned qk_heads = 2u;
+    constexpr unsigned nb_x1 = 768u; // strided joined wqkv + gate layout
+    constexpr float eps_div_128 = 1e-6f / 128.0f;
+    const float inv_sqrt_128 = 1.0f / std::sqrt(128.0f);
+
+    std::vector<float> w_conv(conv_channels * 4u);
+    for (unsigned i = 0; i < w_conv.size(); ++i) {
+        w_conv[i] = std::cos(static_cast<float>(i * 11u + 5u) * 0.031f) * 0.45f;
+    }
+
+    for (unsigned n_tokens : {1u, 2u, 3u, 4u}) {
+        std::vector<float> init_state(conv_channels * 3u);
+        for (unsigned i = 0; i < init_state.size(); ++i) {
+            init_state[i] = std::sin(static_cast<float>(i * 7u + n_tokens) * 0.019f) * 0.8f;
+        }
+        std::vector<float> x_strided(nb_x1 * n_tokens, -999.0f);
+        for (unsigned t = 0; t < n_tokens; ++t) {
+            for (unsigned c = 0; c < conv_channels; ++c) {
+                x_strided[t * nb_x1 + c] = std::sin(static_cast<float>((t + 1u) * 97u + c * 13u) * 0.023f) * 1.1f;
+            }
+        }
+
+        // Reference: step-by-step single-token conv + SiLU + Wave64 L2-Norm + state shift
+        std::vector<float> ref_state = init_state;
+        std::vector<float> ref_dst(conv_channels * n_tokens, 0.0f);
+        for (unsigned t = 0; t < n_tokens; ++t) {
+            for (unsigned h = 0; h < conv_channels / 128u; ++h) {
+                std::array<float, 128> xi_arr{};
+                std::array<float, 128> sumsh{};
+                for (unsigned tid = 0; tid < 128u; ++tid) {
+                    const unsigned i1 = h * 128u + tid;
+                    const float s0 = ref_state[i1 * 3u + 0u];
+                    const float s1 = ref_state[i1 * 3u + 1u];
+                    const float s2 = ref_state[i1 * 3u + 2u];
+                    const float s3 = x_strided[t * nb_x1 + i1];
+                    float sum = std::fma(s0, w_conv[i1 * 4u + 0u], 0.0f);
+                    sum = std::fma(s1, w_conv[i1 * 4u + 1u], sum);
+                    sum = std::fma(s2, w_conv[i1 * 4u + 2u], sum);
+                    sum = std::fma(s3, w_conv[i1 * 4u + 3u], sum);
+                    ref_state[i1 * 3u + 0u] = s1;
+                    ref_state[i1 * 3u + 1u] = s2;
+                    ref_state[i1 * 3u + 2u] = s3;
+                    xi_arr[tid] = sum / (1.0f + std::exp(-sum));
+                    if (tid >= 64u) sumsh[tid] = xi_arr[tid] * xi_arr[tid];
+                }
+                if (h < qk_heads) {
+                    std::array<float, 64> sg{};
+                    for (unsigned tid = 0; tid < 64u; ++tid) {
+                        sg[tid] = xi_arr[tid] * xi_arr[tid] + sumsh[tid + 64u];
+                    }
+                    for (unsigned s = 32u; s > 0u; s >>= 1u) {
+                        std::array<float, 64> nxt{};
+                        for (unsigned tid = 0; tid < 64u; ++tid) nxt[tid] = sg[tid] + sg[tid ^ s];
+                        sg = nxt;
+                    }
+                    const float scale = 1.0f / std::sqrt(sg[0] * 0.0078125f + eps_div_128);
+                    for (unsigned tid = 0; tid < 128u; ++tid) {
+                        ref_dst[t * conv_channels + h * 128u + tid] = (xi_arr[tid] * scale) * inv_sqrt_128;
+                    }
+                } else {
+                    for (unsigned tid = 0; tid < 128u; ++tid) {
+                        ref_dst[t * conv_channels + h * 128u + tid] = xi_arr[tid];
+                    }
+                }
+            }
+        }
+
+        // In-place multi-token Wave64 ps5_gdn_conv_silu_l2_dec1 simulation (state_in == state_out alias!)
+        std::vector<float> fast_state = init_state;
+        std::vector<float> fast_dst(conv_channels * n_tokens, 0.0f);
+        for (unsigned h = 0; h < conv_channels / 128u; ++h) {
+            std::array<float, 128> h0{}, h1{}, h2{}, w0{}, w1{}, w2{}, w3{};
+            for (unsigned tid = 0; tid < 128u; ++tid) {
+                const unsigned i1 = h * 128u + tid;
+                h0[tid] = fast_state[i1 * 3u + 0u];
+                h1[tid] = fast_state[i1 * 3u + 1u];
+                h2[tid] = fast_state[i1 * 3u + 2u];
+                w0[tid] = w_conv[i1 * 4u + 0u];
+                w1[tid] = w_conv[i1 * 4u + 1u];
+                w2[tid] = w_conv[i1 * 4u + 2u];
+                w3[tid] = w_conv[i1 * 4u + 3u];
+            }
+            for (unsigned t = 0; t < n_tokens; ++t) {
+                std::array<float, 128> xi_arr{};
+                std::array<float, 128> sumsh{};
+                for (unsigned tid = 0; tid < 128u; ++tid) {
+                    const unsigned i1 = h * 128u + tid;
+                    const float xt = x_strided[t * nb_x1 + i1];
+                    float sum = std::fma(h0[tid], w0[tid], 0.0f);
+                    sum = std::fma(h1[tid], w1[tid], sum);
+                    sum = std::fma(h2[tid], w2[tid], sum);
+                    sum = std::fma(xt, w3[tid], sum);
+                    h0[tid] = h1[tid];
+                    h1[tid] = h2[tid];
+                    h2[tid] = xt;
+                    xi_arr[tid] = sum / (1.0f + std::exp(-sum));
+                    if (tid >= 64u) sumsh[tid] = xi_arr[tid] * xi_arr[tid];
+                }
+                if (h < qk_heads) {
+                    std::array<float, 64> sg{};
+                    for (unsigned tid = 0; tid < 64u; ++tid) {
+                        sg[tid] = xi_arr[tid] * xi_arr[tid] + sumsh[tid + 64u];
+                    }
+                    for (unsigned s = 32u; s > 0u; s >>= 1u) {
+                        std::array<float, 64> nxt{};
+                        for (unsigned tid = 0; tid < 64u; ++tid) nxt[tid] = sg[tid] + sg[tid ^ s];
+                        sg = nxt;
+                    }
+                    const float scale = 1.0f / std::sqrt(sg[0] * 0.0078125f + eps_div_128);
+                    for (unsigned tid = 0; tid < 128u; ++tid) {
+                        fast_dst[t * conv_channels + h * 128u + tid] = (xi_arr[tid] * scale) * inv_sqrt_128;
+                    }
+                } else {
+                    for (unsigned tid = 0; tid < 128u; ++tid) {
+                        fast_dst[t * conv_channels + h * 128u + tid] = xi_arr[tid];
+                    }
+                }
+            }
+            for (unsigned tid = 0; tid < 128u; ++tid) {
+                const unsigned i1 = h * 128u + tid;
+                fast_state[i1 * 3u + 0u] = h0[tid];
+                fast_state[i1 * 3u + 1u] = h1[tid];
+                fast_state[i1 * 3u + 2u] = h2[tid];
+            }
+        }
+
+        for (std::size_t i = 0; i < ref_dst.size(); ++i) {
+            if (f2u(ref_dst[i]) != f2u(fast_dst[i])) return false;
+        }
+        for (std::size_t i = 0; i < ref_state.size(); ++i) {
+            if (f2u(ref_state[i]) != f2u(fast_state[i])) return false;
+        }
+    }
+    return true;
+}
+
+static void sim_gpu_argmax_margin_shader(const float * src, std::uint32_t * dst_u, unsigned n_vocab, unsigned n_out) {
+    for (unsigned tok = 0; tok < n_out; ++tok) {
+        const float * row = src + static_cast<std::size_t>(tok) * n_vocab;
+        std::uint32_t * out_row = dst_u + static_cast<std::size_t>(tok) * 1028u;
+        for (unsigned wg = 0; wg < 256u; ++wg) {
+            std::array<float, 256> s_b1{};
+            std::array<float, 256> s_b2{};
+            std::array<int, 256>   s_i1{};
+            std::array<std::uint32_t, 256> s_bad{};
+            for (unsigned tid = 0; tid < 256u; ++tid) {
+                float b1 = -std::numeric_limits<float>::infinity();
+                float b2 = -std::numeric_limits<float>::infinity();
+                int i1 = 2147483647;
+                std::uint32_t bad = 0u;
+                for (unsigned idx = wg * 256u + tid; idx < n_vocab; idx += 65536u) {
+                    const float v = row[idx];
+                    const std::uint32_t vu = f2u(v);
+                    if ((vu & 0x7F800000u) == 0x7F800000u) {
+                        bad = 1u;
+                    } else {
+                        const int j = static_cast<int>(idx);
+                        if (v > b1 || (v == b1 && j < i1)) {
+                            b2 = b1;
+                            b1 = v;
+                            i1 = j;
+                        } else if (v > b2) {
+                            b2 = v;
+                        }
+                    }
+                }
+                s_b1[tid] = b1; s_b2[tid] = b2; s_i1[tid] = i1; s_bad[tid] = bad;
+            }
+            for (unsigned stride = 128u; stride > 0u; stride >>= 1u) {
+                for (unsigned tid = 0; tid < stride; ++tid) {
+                    s_bad[tid] |= s_bad[tid + stride];
+                    const float v1 = s_b1[tid + stride];
+                    const float v2 = s_b2[tid + stride];
+                    const int j1 = s_i1[tid + stride];
+                    if (v1 > s_b1[tid] || (v1 == s_b1[tid] && j1 < s_i1[tid])) {
+                        s_b2[tid] = std::max(s_b1[tid], v2);
+                        s_b1[tid] = v1;
+                        s_i1[tid] = j1;
+                    } else {
+                        s_b2[tid] = std::max(s_b2[tid], v1);
+                    }
+                }
+            }
+            if (wg == 0u) {
+                out_row[0] = 0x5134414Du;
+                out_row[1] = 0x34514D41u;
+                out_row[2] = n_vocab;
+                out_row[3] = 0xA55AA55Au;
+            }
+            std::uint32_t * pkt = out_row + 4u + wg * 4u;
+            pkt[0] = f2u(s_b1[0]);
+            pkt[1] = f2u(s_b2[0]);
+            pkt[2] = static_cast<std::uint32_t>(s_i1[0]);
+            pkt[3] = s_bad[0];
+        }
+    }
+}
+
+static bool host_decode_q4am_packet(const float * logits, int count, int * out_id, float * out_margin, bool * out_bad) {
+    *out_bad = false;
+    std::uint32_t hdr[4]{};
+    std::memcpy(hdr, logits, sizeof(hdr));
+    if (hdr[0] != 0x5134414Du || hdr[1] != 0x34514D41u ||
+        hdr[2] != static_cast<std::uint32_t>(count) || hdr[3] != 0xA55AA55Au) {
+        return false;
+    }
+    float best1 = -std::numeric_limits<float>::infinity();
+    float best2 = -std::numeric_limits<float>::infinity();
+    int best_id = 2147483647;
+    std::uint32_t bad_acc = 0u;
+    for (unsigned wg = 0; wg < 256u; ++wg) {
+        std::uint32_t pkt[4]{};
+        std::memcpy(pkt, logits + 4u + wg * 4u, sizeof(pkt));
+        bad_acc |= pkt[3];
+        const int j1 = static_cast<int>(pkt[2]);
+        if (j1 < 0 || j1 >= count) continue;
+        float v1 = 0.0f, v2 = 0.0f;
+        std::memcpy(&v1, &pkt[0], 4);
+        std::memcpy(&v2, &pkt[1], 4);
+        if (v1 > best1 || (v1 == best1 && j1 < best_id)) {
+            best2 = std::max(best1, v2);
+            best1 = v1;
+            best_id = j1;
+        } else {
+            best2 = std::max(best2, v1);
+        }
+    }
+    if (bad_acc != 0u || !std::isfinite(best1) || best_id < 0 || best_id >= count) {
+        *out_bad = true;
+        return true;
+    }
+    *out_id = best_id;
+    *out_margin = std::isfinite(best2) ? (best1 - best2) : 0.0f;
+    return true;
+}
+
+static bool verify_gpu_argmax_margin_248k_0ulp() {
+    constexpr unsigned n_vocab = 248320u;
+    constexpr unsigned n_out = 3u;
+    std::vector<float> logits(static_cast<std::size_t>(n_vocab) * n_out);
+    for (unsigned t = 0; t < n_out; ++t) {
+        for (unsigned i = 0; i < n_vocab; ++i) {
+            logits[static_cast<std::size_t>(t) * n_vocab + i] =
+                std::sin(static_cast<float>(i * 31u + t * 997u) * 0.0017f) * 14.0f +
+                std::cos(static_cast<float>(i * 7u + t * 13u) * 0.013f) * 3.0f;
+        }
+    }
+    // Token 0: clear winner near high Japanese ID 248040, runner-up at 172001
+    logits[248040] = 29.75f;
+    logits[172001] = 25.50f;
+    // Token 1: exact tie between ID 4123 and ID 199888 (must pick lowest ID 4123 with 0.0f margin!)
+    logits[n_vocab + 4123] = 31.25f;
+    logits[n_vocab + 199888] = 31.25f;
+
+    std::vector<std::uint32_t> pkt_u(1028u * n_out, 0u);
+    sim_gpu_argmax_margin_shader(logits.data(), pkt_u.data(), n_vocab, n_out);
+
+    for (unsigned t = 0; t < n_out; ++t) {
+        const float * row = logits.data() + static_cast<std::size_t>(t) * n_vocab;
+        float ref_b1 = row[0];
+        float ref_b2 = -std::numeric_limits<float>::infinity();
+        int ref_id = 0;
+        for (unsigned i = 1; i < n_vocab; ++i) {
+            const float v = row[i];
+            if (v > ref_b1) { ref_b2 = ref_b1; ref_b1 = v; ref_id = static_cast<int>(i); }
+            else if (v > ref_b2) { ref_b2 = v; }
+        }
+        const float ref_margin = ref_b1 - ref_b2;
+
+        int got_id = -1;
+        float got_margin = -1.0f;
+        bool got_bad = false;
+        const auto * pkt_f = reinterpret_cast<const float *>(pkt_u.data() + static_cast<std::size_t>(t) * 1028u);
+        if (!host_decode_q4am_packet(pkt_f, static_cast<int>(n_vocab), &got_id, &got_margin, &got_bad)) return false;
+        if (got_bad || got_id != ref_id || f2u(got_margin) != f2u(ref_margin)) return false;
+    }
+    if (f2u(0.0f) != [&]() {
+            int id1 = -1; float m1 = -1.0f; bool b = false;
+            host_decode_q4am_packet(reinterpret_cast<const float *>(pkt_u.data() + 1028u), int(n_vocab), &id1, &m1, &b);
+            return (id1 == 4123 && !b) ? f2u(m1) : 1u;
+        }()) {
+        return false;
+    }
+
+    // Verify IEEE-754 NaN/Inf detection sets bad flag
+    logits[248319] = std::numeric_limits<float>::quiet_NaN();
+    sim_gpu_argmax_margin_shader(logits.data(), pkt_u.data(), n_vocab, 1u);
+    int bad_id = -1;
+    float bad_m = 0.0f;
+    bool saw_bad = false;
+    if (!host_decode_q4am_packet(reinterpret_cast<const float *>(pkt_u.data()), int(n_vocab), &bad_id, &bad_m, &saw_bad) || !saw_bad) {
+        return false;
+    }
+    return true;
+}
+
 int main() {
     if (!verify_rms_norm_0ulp()) return 1;
     if (!verify_topk_moe_256_top8_0ulp()) return 2;
     if (!verify_q4_0_mul_mat_id_wave64()) return 3;
     if (!verify_3way_qsa_qkv_join()) return 4;
+    if (!verify_gdn_conv_silu_l2_multitoken_0ulp()) return 5;
+    if (!verify_gpu_argmax_margin_248k_0ulp()) return 6;
     return 0;
 }
 """
@@ -771,11 +1071,11 @@ int main() {
                         f"{spv_path.name} ({spv_path.stat().st_size} B) exceeds 32 KiB RDNA 2 SQC I-cache",
                     )
 
-            # 2. Compile & spirv-val all 5 fused Wave64 GDN pipelines and verify < 32 KiB each.
+            # 2. Compile & spirv-val all 6 fused Wave64 GDN + Argmax pipelines and verify < 32 KiB each.
             gdn_hdr = builder.build_ps5_gdn_fused_spv_header(ws, app_inc, out_dir, env)
             self.assertTrue(gdn_hdr.is_file())
             gdn_spvs = sorted((out_dir / "ps5_gdn_shaders").glob("*.spv"))
-            self.assertEqual(len(gdn_spvs), 5)
+            self.assertEqual(len(gdn_spvs), 6)
             for gspv in gdn_spvs:
                 self.assertLess(gspv.stat().st_size, SQC_ICACHE_LIMIT_BYTES, gspv.name)
 
@@ -808,19 +1108,24 @@ int main() {
             p1_source_view_json = next((p1_model_dir / "graph").glob("source-view*.json"))
 
             post_trunk_out = out_dir / "qwen4_qwen4exp.post-trunk.cpp"
-            transformed_pt = builder.transform_model_graph_skip_zero_output_head(
-                builder.transform_model_graph_wave64_gdn_fusion(
-                    builder.transform_model_graph_zero_copy_decode_views(
-                        builder.transform_model_graph_qsa_and_decode_pairs(
-                            builder.transform_model_graph_ple_fusion(
-                                builder.transform_model_graph_qwen4_geometry_and_hc_norm(
-                                    p1_post_trunk_src.read_text(encoding="utf-8")
+            transformed_pt = builder.transform_model_graph_multitoken_mtp_turbo(
+                builder.transform_model_graph_skip_zero_output_head(
+                    builder.transform_model_graph_wave64_gdn_fusion(
+                        builder.transform_model_graph_zero_copy_decode_views(
+                            builder.transform_model_graph_qsa_and_decode_pairs(
+                                builder.transform_model_graph_ple_fusion(
+                                    builder.transform_model_graph_qwen4_geometry_and_hc_norm(
+                                        p1_post_trunk_src.read_text(encoding="utf-8")
+                                    )
                                 )
                             )
                         )
                     )
                 )
             )
+            self.assertIn('"qwen_argmax_m"', transformed_pt)
+            self.assertIn("cropped_pre_ffn", transformed_pt)
+            self.assertIn("n_seq_tokens >= 1 && n_seq_tokens <= 4", transformed_pt)
             post_trunk_out.write_text(transformed_pt, encoding="utf-8", newline="\n")
             mg_vfs = builder.rewrite_vfs_overlay(
                 json.loads(p1_source_view_json.read_text(encoding="utf-8")),

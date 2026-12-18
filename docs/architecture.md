@@ -13,7 +13,7 @@ flowchart LR
     PC["Windows Host: verify, convert & cross-build"] --> SSD["PS5 NVMe SSD: 40-part Q4EXQ401 bundles + BF16 PLE + Q4PXSSD1"]
     SSD -->|"8-core O_DIRECT preadv scatter-DMA"| MOE["3-Bank Direct-RAM MoE Cache (3,463 trunk + 256 MTP Q4_0 experts, <= 1.902 GiB/bank)"]
     SSD -->|"Bounded owned reads + ImmutableRowCache (256B/4096B)"| PLE["Layer-2 PLE Lookup & Precast Fusion"]
-    PFX["4-Slot Direct-RAM (436 MiB) + 12-Slot Q4PXSSD1 Prefix Cache"] <--> VK["Patched llama.cpp qwen4exp + 35 Wave64 Pipelines (< 32 KiB each)"]
+    PFX["4-Slot Direct-RAM (436 MiB) + 12-Slot Q4PXSSD1 Prefix Cache"] <--> VK["Patched llama.cpp qwen4exp + 36 Wave64 Pipelines (< 32 KiB each)"]
     MOE --> VK
     PLE --> VK
     VK --> RADV["Static PS5 RADV (cumulative-compute-gl2-cache-fastwait, 673 lossless tables)"]

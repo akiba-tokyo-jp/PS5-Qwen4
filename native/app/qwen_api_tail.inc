@@ -222,7 +222,8 @@
                     {"gdn_inplace_dispatches", gdnc[1]},
                     {"rms_norm_gated128_dispatches", gdnc[2]},
                     {"gdn_conv_silu_l2_dec1_dispatches", (qwen_gdn_conv_l2_stats ? ([&](){ std::uint64_t c2[2]{}; qwen_gdn_conv_l2_stats(c2); return c2[0]; })() : 0ull)},
-                    {"gdn_conv_silu_l2_batch_dispatches", (qwen_gdn_conv_l2_stats ? ([&](){ std::uint64_t c2[2]{}; qwen_gdn_conv_l2_stats(c2); return c2[1]; })() : 0ull)}
+                    {"gdn_conv_silu_l2_batch_dispatches", (qwen_gdn_conv_l2_stats ? ([&](){ std::uint64_t c2[2]{}; qwen_gdn_conv_l2_stats(c2); return c2[1]; })() : 0ull)},
+                    {"gpu_argmax_margin_dispatches", (qwen_argmax_margin_dispatch_count ? qwen_argmax_margin_dispatch_count() : 0ull)}
                 };
             }
             ex["vk_prefill_pipeline"] = {

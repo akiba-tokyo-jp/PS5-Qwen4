@@ -640,6 +640,19 @@ def build_qwen4_selfs(
         "    }",
         "qwen4_ctx_mtp_graph_max_nodes",
     )
+    ctx_src_text = base._require_replace(
+        ctx_src_text,
+        "                ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));",
+        "                if (t_logits->ne[0] < n_vocab && t_logits->ne[1] == n_outputs) {\n"
+        "                    const size_t row_bytes = static_cast<size_t>(t_logits->ne[0]) * sizeof(float);\n"
+        "                    ggml_backend_tensor_get_2d_async(\n"
+        "                        backend_res, t_logits, logits_out, 0,\n"
+        "                        row_bytes, static_cast<size_t>(n_outputs), row_bytes, static_cast<size_t>(n_vocab) * sizeof(float));\n"
+        "                } else {\n"
+        "                    ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));\n"
+        "                }",
+        "qwen4_ctx_compact_gpu_argmax_readback",
+    )
     patched_ctx_cpp = vocab_work_dir / "qwen4_llama_context.private.cpp"
     patched_ctx_cpp.write_text(ctx_src_text, encoding="utf-8", newline="\n")
     llama_context_obj = out_dir / "qwen4_api_context.o"
@@ -707,13 +720,15 @@ def build_qwen4_selfs(
     p1_source_view_json = next((p1_model_dir / "graph").glob("source-view*.json"))
     post_trunk_out = out_dir / "qwen4_api_qwen4exp.post-trunk.cpp"
     post_trunk_out.write_text(
-        base.transform_model_graph_skip_zero_output_head(
-            base.transform_model_graph_wave64_gdn_fusion(
-                base.transform_model_graph_zero_copy_decode_views(
-                    base.transform_model_graph_qsa_and_decode_pairs(
-                        base.transform_model_graph_ple_fusion(
-                            base.transform_model_graph_qwen4_geometry_and_hc_norm(
-                                p1_post_trunk_src.read_text(encoding="utf-8")
+        base.transform_model_graph_multitoken_mtp_turbo(
+            base.transform_model_graph_skip_zero_output_head(
+                base.transform_model_graph_wave64_gdn_fusion(
+                    base.transform_model_graph_zero_copy_decode_views(
+                        base.transform_model_graph_qsa_and_decode_pairs(
+                            base.transform_model_graph_ple_fusion(
+                                base.transform_model_graph_qwen4_geometry_and_hc_norm(
+                                    p1_post_trunk_src.read_text(encoding="utf-8")
+                                )
                             )
                         )
                     )
