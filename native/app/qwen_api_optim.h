@@ -51,6 +51,7 @@ extern "C" void qwen_checkpoint_trial_select(unsigned) __attribute__((weak));
 extern "C" void qwen_vk_begin_batched_buffer_copy() noexcept __attribute__((weak));
 extern "C" void qwen_vk_flush_batched_buffer_copy() noexcept __attribute__((weak));
 extern "C" void qwen_reset_vk_serialized_flops_cap() noexcept __attribute__((weak));
+extern "C" std::uint32_t qwen_vk_continuous_window_width() noexcept __attribute__((weak));
 #endif
 extern "C" void qwen_app_protection_commit();
 
@@ -971,10 +972,25 @@ public:
     }
 
     bool should_try_mtp2(float margin_1, float * out_req_m2) noexcept {
-        if (margin_1 < 3.2f) return false;
+        std::uint32_t win_w = 1u;
+#if defined(__ELF__)
+        if (qwen_vk_continuous_window_width) {
+            win_w = qwen_vk_continuous_window_width();
+        }
+#endif
+        float min_m1 = 3.2f;
+        float req_m2 = 3.5f;
+        if (win_w >= 10u && mtp2_ema_ >= 0.86f) {
+            min_m1 = 2.55f;
+            req_m2 = 2.85f;
+        } else if (win_w >= 6u && mtp2_ema_ >= 0.84f) {
+            min_m1 = 2.80f;
+            req_m2 = 3.10f;
+        }
+        if (margin_1 < min_m1) return false;
         ++mtp2_probe_tick_;
         if (mtp2_ema_ >= 0.78f) {
-            if (out_req_m2) *out_req_m2 = 3.5f;
+            if (out_req_m2) *out_req_m2 = req_m2;
             return true;
         }
         if ((mtp2_probe_tick_ & 15u) == 0u && margin_1 >= 4.2f) {

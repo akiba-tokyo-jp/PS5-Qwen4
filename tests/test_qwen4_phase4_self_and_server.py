@@ -427,7 +427,7 @@ int main() {
         if (std::abs(dst_scores[0] - src_scores[0] * 1.20f) > 1e-6f || dst_scores[1] != src_scores[1]) return 9;
 
         qwen_app::ImmutableRowCache rc;
-        static_assert(qwen_app::ImmutableRowCache::payload_bytes == 320ull * 4096ull + 5120ull * 512ull);
+        static_assert(qwen_app::ImmutableRowCache::payload_bytes == 320ull * 65536ull + 5120ull * 4096ull);
         std::array<unsigned char, 256> ple_row{};
         std::array<unsigned char, 4096> emb_row{};
         for (std::size_t i = 0; i < ple_row.size(); ++i) ple_row[i] = static_cast<unsigned char>((i * 7 + 3) & 0xFF);

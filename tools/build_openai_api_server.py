@@ -1776,6 +1776,9 @@ def transform_cache_direct_bundle_io(cache_text: str) -> str:
         if "        } // !fills.empty()\n" in out:
             shadow_kick_cpp = "\n".join([
                 "        } // !fills.empty()",
+                "        if (ids.size() >= 8u && ids.size() <= 32u && il >= 0 && unsigned(il) < 40u) {",
+                "            qwen_shadow_observe_layer_routes(unsigned(il), ids.data(), unsigned(ids.size()));",
+                "        }",
                 "        if (fills.size() >= 2u && ids.size() <= 32u && il >= 0 && unsigned(il) + 1u < 40u &&",
                 "            std::size_t(il + 1) < layers.size() && l.experts.size() == 3 &&",
                 "            l.experts[0]->type == GGML_TYPE_Q4_0 && l.experts[0]->ne[2] == 256) {",
@@ -2515,6 +2518,9 @@ def transform_cache_multigroup_and_continuous_decode(cache_text: str, max_active
             if (g.slru.adaptive) {
                 app_hits.fetch_add(n_hit, std::memory_order_relaxed);
             }
+            if (n_ids >= 8u && n_ids <= 32u && il >= 0 && unsigned(il) < 40u) {
+                qwen_shadow_observe_layer_routes(unsigned(il), ids_ptr, unsigned(n_ids));
+            }
             if (scheduler_slot_maps && scheduler_slot_maps->try_skip_unchanged(backend_arg, unsigned(il), src, dst)) {
                 return true;
             }
@@ -2674,6 +2680,9 @@ def transform_cache_multigroup_and_continuous_decode(cache_text: str, max_active
                 app_hits.fetch_add(n_hit, std::memory_order_relaxed);
                 app_misses.fetch_add(fills.size(), std::memory_order_relaxed);
                 app_upload.fetch_add(bytes, std::memory_order_relaxed);
+            }
+            if (n_ids >= 8u && n_ids <= 32u && il >= 0 && unsigned(il) < 40u) {
+                qwen_shadow_observe_layer_routes(unsigned(il), ids_ptr, unsigned(n_ids));
             }
             if (fills.empty() && scheduler_slot_maps &&
                 scheduler_slot_maps->try_skip_unchanged(backend_arg, unsigned(il), src, dst)) {

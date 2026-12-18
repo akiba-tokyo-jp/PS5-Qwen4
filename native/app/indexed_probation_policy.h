@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include "expert_temporal_probation.h"
+#include <array>
 #include <set>
 #include <tuple>
 
@@ -35,11 +36,33 @@ public:
         empty_.clear();for(std::size_t slot=0;slot<slots;++slot)empty_.insert(std::int32_t(slot));
     }
     void observe(std::int32_t layer,const std::vector<std::int32_t>&ids){
-        ++tick_;for(auto id:ids){const auto key=std::size_t(layer)*experts_+id;const auto slot=locations_.at(key);
+        ++tick_;
+#if defined(QWEN4_NATIVE_TITLE)
+        const bool is_prefill_batch = (ids.size() > 32u);
+        std::array<std::uint64_t, 8> seen_in_batch{};
+        for(auto id:ids){
+            if(is_prefill_batch && id >= 0 && id < 512){
+                const std::uint64_t bit = 1ull << (unsigned(id) & 63u);
+                if(seen_in_batch[unsigned(id) >> 6] & bit) continue;
+                seen_in_batch[unsigned(id) >> 6] |= bit;
+            }
+            const auto key=std::size_t(layer)*experts_+id;const auto slot=locations_.at(key);
+            if(slot>=0)erase(key,slot);
+            if(is_prefill_batch){
+                if(counts_[key]==0u)counts_[key]=1u;
+            }else{
+                if(counts_[key]!=UINT32_MAX)++counts_[key];
+            }
+            recency_[key]=tick_;
+            if(slot>=0)layers_[key/experts_].insert(entry(key,slot));
+        }
+#else
+        for(auto id:ids){const auto key=std::size_t(layer)*experts_+id;const auto slot=locations_.at(key);
             if(slot>=0)erase(key,slot);
             if(counts_[key]!=UINT32_MAX)++counts_[key];recency_[key]=tick_;
             if(slot>=0)layers_[key/experts_].insert(entry(key,slot));
         }
+#endif
 #if defined(QWEN4_NATIVE_TITLE)
         constexpr std::size_t kDecayRoutes = 16384u;
 #else

@@ -1,19 +1,29 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <stdexcept>
 #include <vector>
+
+#if (defined(__PROSPERO__) || defined(__ORBIS__) || __has_include(<ps5platform/kernel.h>)) && (defined(__unix__) || defined(__FreeBSD__))
+#define QWEN_ROW_CACHE_HAS_PS5_FLEX_MMAP 1
+#include <ps5platform/kernel.h>
+#include <sys/mman.h>
+#else
+#define QWEN_ROW_CACHE_HAS_PS5_FLEX_MMAP 0
+#endif
 
 namespace qwen_app {
 // Reader-local lifetime seals the source generation. File identities are still
 // checked by the reader on every access; no scratch pointer is retained here.
 class ImmutableRowCache {
 #if defined(QWEN4_NATIVE_TITLE)
-    template <unsigned Bytes, unsigned Sets, unsigned Ways = 4>
+    template <unsigned Bytes, unsigned PrimarySets, unsigned FallbackSets, unsigned Ways = 4>
     struct SetBank {
-        static_assert(Sets > 0 && (Sets & (Sets - 1)) == 0, "Power-of-two set count required");
+        static_assert(PrimarySets > 0 && (PrimarySets & (PrimarySets - 1)) == 0, "Power-of-two primary set count required");
+        static_assert(FallbackSets > 0 && (FallbackSets & (FallbackSets - 1)) == 0, "Power-of-two fallback set count required");
         static_assert(Ways >= 1 && Ways <= 8, "Bounded set associativity required");
         struct Row {
             std::uint64_t offset = 0;
@@ -25,25 +35,79 @@ class ImmutableRowCache {
         struct Set {
             std::array<Row, Ways> ways{};
         };
-        std::vector<Set> sets;
+
+#if QWEN_ROW_CACHE_HAS_PS5_FLEX_MMAP
+        Set * sets_ptr = nullptr;
+        std::size_t active_sets = 0;
+        std::size_t mapped_bytes = 0;
+        bool heap_fallback = false;
+        std::vector<Set> fallback_vec;
+
+        SetBank() = default;
+        ~SetBank() {
+            if (sets_ptr && mapped_bytes && !heap_fallback) {
+                (void)::munmap(sets_ptr, mapped_bytes);
+            }
+            sets_ptr = nullptr;
+            active_sets = 0;
+            mapped_bytes = 0;
+        }
+        SetBank(const SetBank &) = delete;
+        SetBank & operator=(const SetBank &) = delete;
+
+        void ensure_allocated() {
+            if (sets_ptr) return;
+            constexpr std::size_t kFlexReserveFloor = 312ull << 20; // >= 264 MiB OS reserve + 48 MiB safety margin
+            std::size_t flex_avail = 0;
+            const bool have_flex = (sceKernelAvailableFlexibleMemorySize(&flex_avail) == 0);
+            for (const std::size_t cand_sets : { std::size_t(PrimarySets), std::size_t(FallbackSets) }) {
+                const std::size_t raw_bytes = cand_sets * sizeof(Set);
+                const std::size_t aligned_bytes = (raw_bytes + 16383ull) & ~std::size_t(16383ull);
+                if (have_flex && flex_avail >= aligned_bytes + kFlexReserveFloor) {
+                    void * p = ::mmap(nullptr, aligned_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+                    if (p != MAP_FAILED && p != nullptr) {
+                        std::memset(p, 0, aligned_bytes);
+                        sets_ptr = static_cast<Set *>(p);
+                        active_sets = cand_sets;
+                        mapped_bytes = aligned_bytes;
+                        heap_fallback = false;
+                        return;
+                    }
+                }
+            }
+            fallback_vec.resize(FallbackSets);
+            sets_ptr = fallback_vec.data();
+            active_sets = FallbackSets;
+            mapped_bytes = 0;
+            heap_fallback = true;
+        }
+#else
+        std::vector<Set> sets_vec;
+        Set * sets_ptr = nullptr;
+        std::size_t active_sets = 0;
+
         SetBank() = default;
         void ensure_allocated() {
-            if (sets.empty()) {
-                sets.resize(Sets);
+            if (!sets_ptr) {
+                sets_vec.resize(PrimarySets);
+                sets_ptr = sets_vec.data();
+                active_sets = PrimarySets;
             }
         }
-        static std::size_t index(std::size_t file, std::uint64_t offset) noexcept {
+#endif
+
+        static std::size_t index(std::size_t file, std::uint64_t offset, std::size_t set_count) noexcept {
             std::uint64_t h = (offset >> 8) ^ (static_cast<std::uint64_t>(file) * 0x9E3779B97F4A7C15ULL);
             h ^= h >> 30;
             h *= 0xBF58476D1CE4E5B9ULL;
             h ^= h >> 27;
             h *= 0x94D049BB133111EBULL;
             h ^= h >> 31;
-            return static_cast<std::size_t>(h & (Sets - 1));
+            return static_cast<std::size_t>(h & (set_count - 1u));
         }
         const void * get(std::size_t file, std::uint64_t offset, std::uint64_t tick) noexcept {
-            if (sets.empty()) return nullptr;
-            auto & s = sets[index(file, offset)];
+            if (!sets_ptr || active_sets == 0) return nullptr;
+            auto & s = sets_ptr[index(file, offset, active_sets)];
             for (auto & r : s.ways) {
                 if (r.valid && r.file == file && r.offset == offset) {
                     r.tick = tick;
@@ -54,7 +118,7 @@ class ImmutableRowCache {
         }
         void put(std::size_t file, std::uint64_t offset, std::size_t bytes, const void * data, std::uint64_t tick) {
             ensure_allocated();
-            auto & s = sets[index(file, offset)];
+            auto & s = sets_ptr[index(file, offset, active_sets)];
             Row * victim = &s.ways[0];
             for (auto & r : s.ways) {
                 if (r.valid && r.file == file && r.offset == offset) {
@@ -79,15 +143,16 @@ class ImmutableRowCache {
             victim->valid = true;
         }
         void clear() noexcept {
-            for (auto & s : sets) {
-                for (auto & r : s.ways) {
+            if (!sets_ptr) return;
+            for (std::size_t i = 0; i < active_sets; ++i) {
+                for (auto & r : sets_ptr[i].ways) {
                     r.valid = false;
                 }
             }
         }
     };
-    SetBank<320, 1024, 4> ple_;
-    SetBank<5120, 128, 4> embedding_;
+    SetBank<320, 16384, 1024, 4> ple_;
+    SetBank<5120, 1024, 128, 4> embedding_;
 #else
     template<unsigned Bytes,unsigned Count>struct Bank {
         struct Row {std::uint64_t offset=0,tick=0;std::size_t file=0;bool valid=false;alignas(16)std::array<unsigned char,Bytes> data{};};
@@ -109,8 +174,8 @@ class ImmutableRowCache {
     static constexpr bool is_emb_row(std::size_t bytes) noexcept { return bytes == 4096 || bytes == 5120; }
 public:
 #if defined(QWEN4_NATIVE_TITLE)
-    static constexpr std::size_t ple_capacity = 1024ull * 4ull;
-    static constexpr std::size_t embedding_capacity = 128ull * 4ull;
+    static constexpr std::size_t ple_capacity = 16384ull * 4ull;
+    static constexpr std::size_t embedding_capacity = 1024ull * 4ull;
     static constexpr std::size_t payload_bytes = 320ull * ple_capacity + 5120ull * embedding_capacity;
 #else
     static constexpr std::size_t ple_capacity = 1024ull;
