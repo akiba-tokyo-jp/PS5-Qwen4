@@ -103,8 +103,13 @@
         bool first_request_pending = true;
         qwen_app::PrefixCacheHelper prefix_cache;
         qwen_api_opt::MtpSpeculativeDecoder mtp_decoder;
+#if defined(QWEN4_NATIVE_TITLE)
+        prefix_cache.configure_ssd_store(
+            qwen_p3_ssd_prefix_dir, qwen_p3_ssd_prefix_enabled, n_ctx_live, configured_prefill_tokens, false, qwen4_kv_q8_0);
+#else
         prefix_cache.configure_ssd_store(
             qwen_p3_ssd_prefix_dir, qwen_p3_ssd_prefix_enabled, n_ctx_live, configured_prefill_tokens, false);
+#endif
 
         {
             qwen_app_select_Q2_reader(1);
@@ -158,7 +163,7 @@
                 qwen_vk_prewarm_persistent_descriptors();
             }
 #if defined(QWEN4_NATIVE_TITLE)
-            if (mtp_decoder.init(model, context, configured_n_ctx, configured_prefill_tokens, qwen4_mtp_speculative_enabled)) {
+            if (mtp_decoder.init(model, context, configured_n_ctx, configured_prefill_tokens, qwen4_mtp_speculative_enabled, qwen4_kv_q8_0)) {
                 prefix_cache.bind_mtp(&mtp_decoder);
             }
 #endif
@@ -181,6 +186,7 @@
             };
 #if defined(QWEN4_NATIVE_TITLE)
             ex["title_id"] = "PPSA99194";
+            ex["kv_type"] = qwen4_kv_q8_0 ? "q8_0" : "f16";
             ex["moe_residency_magic"] = "Q4MOER01";
             ex["prefix_ssd_magic"] = "Q4PXSSD1";
             ex["qwen4_bundle_parts_opened"] = qwen4_bundle_fds.opened_count;
@@ -348,7 +354,8 @@
                     {"prewarmed_primary_slots", pw_prim},
                     {"prewarmed_part_preadv_slots", pw_part},
                     {"prewarm_ms", pw_ms},
-                    {"residency_saves", pw_saves}
+                    {"residency_saves", pw_saves},
+                    {"topic_handoff_prewarmed", (qwen_app_moe_topic_handoff_count ? qwen_app_moe_topic_handoff_count() : 0ull)}
                 };
             }
             {
@@ -364,7 +371,10 @@
                     {"has_shared_window", dios.has_shared_window},
                     {"bank_ptrs_verified", dios.bank_ptrs_verified},
                     {"shadow_prefetch_submitted", dios.shadow_prefetch_submitted},
-                    {"shadow_prefetch_hits", dios.shadow_prefetch_hits}
+                    {"shadow_prefetch_hits", dios.shadow_prefetch_hits},
+                    {"prefill_prefetch_submitted", dios.prefill_prefetch_submitted},
+                    {"prefill_prefetch_hits", dios.prefill_prefetch_hits},
+                    {"shadow_ring_flex_backed", dios.shadow_ring_flex_backed}
                 };
             }
             {

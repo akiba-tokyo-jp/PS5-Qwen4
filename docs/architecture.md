@@ -11,9 +11,9 @@ never an inference fallback.
 ```mermaid
 flowchart LR
     PC["Windows Host: verify, convert & cross-build"] --> SSD["PS5 NVMe SSD: 40-part Q4EXQ401 bundles + BF16 PLE + O_DIRECT Q4PXSSD1"]
-    SSD -->|"8-core O_DIRECT preadv scatter-DMA + 2-lane Shadow Prefetch"| MOE["3-Bank Direct-RAM MoE Cache (3,535 @ 4K / 2,391 @ 32K trunk + 256 MTP Q4_0 experts)"]
+    SSD -->|"8-core O_DIRECT preadv scatter-DMA + Flexible-RAM 4-lane Shadow & Prefill Prefetch"| MOE["3-Bank Direct-RAM MoE Cache (3,535 @ 4K / 2,575 @ 32K trunk + 256 MTP Q4_0 experts)"]
     SSD -->|"Bounded owned reads + 42.1 MiB Flexible mmap ImmutableRowCache"| PLE["Layer-2 PLE Lookup & Precast Fusion"]
-    PFX["4-Slot Direct-RAM (436–908 MiB) + O_DIRECT Q4PXSSD1 Prefix Cache"] <--> VK["Patched llama.cpp qwen4exp + FP16 Flash-Attn + 37 Wave64 Pipelines (< 32 KiB each)"]
+    PFX["Direct-RAM (436–696 MiB inline MTP) + O_DIRECT Q4PXSSD1 Prefix Cache"] <--> VK["Patched llama.cpp qwen4exp + Q8_0/FP16 Flash-Attn + ubatch 512 + 37 Wave64 Pipelines (< 32 KiB each)"]
     MOE --> VK
     PLE --> VK
     VK --> RADV["Static PS5 RADV (cumulative-compute-gl2-cache-fastwait, 673 lossless tables)"]
@@ -44,29 +44,33 @@ shards):
      (`256` `Q4_0` experts + `Q8_0` matrices, `481.2 MiB`). Three Direct-RAM
      role banks scale dynamically with `context_tokens` (`256..32,768`):
      **`3,535 / 10,240` unified trunk slots (`3,791` total GPU-resident `Q4_0`
-     experts)** at `n_ctx = 4,096`, or **`2,391 / 10,240` unified trunk slots
-     (`2,647` total GPU-resident `Q4_0` experts)** at `n_ctx = 32,768` (`32K`
-     autonomous-agent mode).
+     experts)** at `n_ctx = 4,096`, or **`2,575 / 10,240` unified trunk slots
+     (`2,831` total GPU-resident `Q4_0` experts)** at `n_ctx = 32,768` (`32K`
+     autonomous-agent mode with `Q8_0` KV + `n_ubatch = 512`).
    - All resident GPU matrices (`2.35 GiB`) use `Q8_0`, preserving `>= 1,024 MiB`
      Direct and `>= 264 MiB` Flexible free OS reserves while persisting hot SLRU
      slots across reboots via `"Q4MOER01"`.
-3. **Gated DeltaNet & `FP16` Flash-Attention QSA State (`4K`–`32K` scaling)**:
+3. **Gated DeltaNet & `Q8_0` / `FP16` Flash-Attention QSA State (`4K`–`32K` scaling)**:
    - GDN uses `16` key/query heads (`dim = 128`) and `32` value heads
      (`dim = 128`, `d_inner = 4096`, `conv_kernel = 4`). Per-sequence F32
      recurrent state across `30` GDN layers is `60.00 MiB` (`~63.5 MiB` total
      fixed base including conv states), remaining strictly $O(1)$ regardless of
      context length.
-   - Both Trunk (`10` QSA layers, `20.0 KiB/token`) and MTP `blk.40`
-     (`2.0 KiB/token`) use lossless **`FP16` KV caches with Vulkan Flash
-     Attention enabled** (`80.0 MiB` trunk + `8.0 MiB` MTP at `4,096` tokens;
-     `640.0 MiB` trunk + `64.0 MiB` MTP at `32,768` tokens, with zero $O(N^2)$
-     KQ score matrix bloat).
+   - Both Trunk (`10` QSA layers) and MTP `blk.40` (`1` QSA layer) support
+     configurable **`Q8_0` KV caches (`"kv_type": "q8_0"`, default, `~10.6 KiB/tok`
+     trunk + `~1.1 KiB/tok` MTP = `~374 MiB` at `32,768` tokens, paired with
+     `LLAMA_ATTN_ROT_DISABLE=1` to skip host Hadamard rotations and preserve
+     3-way QKV `Q8_0` joins)** or `FP16` KV caches (`"f16"`, `704 MiB` at `32K`)
+     with **Vulkan Flash Attention enabled** and `n_ubatch = 512` (`256` on MTP).
    - At `n_ctx <= 4,096`, the 4 Direct-RAM `PrefixSlot` `large_floor`s use
-     `{152, 112, 92, 80} MiB` (`436 MiB` total). At `n_ctx = 32,768`,
-     `slots_[0..3]` scale automatically to `{712, 68, 64, 64} MiB` (`908 MiB`
-     cap) so multi-turn autonomous-agent sessions (`role: "tool"` / `tool_calls`)
-     reuse `24K–31K+` `canonical_32` prefix tokens in `~107 ms`, while
-     `16 KiB`-aligned `O_DIRECT` `"Q4PXSSD1"` SSD persistence consumes `0`
+     `{152, 112, 92, 80} MiB` (`436 MiB` total). At `n_ctx = 32,768` (`Q8_0` KV),
+     `slots_[0..3]` scale automatically to `{572, 124, 0, 0} MiB` (`696 MiB`
+     cap, packing both `ctx_tgt` and `ctx_dft_` MTP states inline inside Direct
+     RAM so Flexible RAM consumption is `0 B` and MTP fallback count is `0`) so
+     multi-turn autonomous-agent sessions (`role: "tool"` / `tool_calls`)
+     advance `slots_[0]` forward up to `32,160` tokens and reuse `31,360`
+     `canonical_32` prefix tokens in **`86.7 ms`**, while `16 KiB`-aligned
+     `O_DIRECT` `"Q4PXSSD1"` SSD persistence (`kv_q8` bit-tagged) consumes `0`
      FreeBSD `vm0` kernel buffer-cache pages.
 4. **Layer-2 PLE (`ple_layer_ids = [2]`)**:
    - `ngram_size = 3`, `heads_per_ngram = 8`, `ple_embed_dim = 2048`,

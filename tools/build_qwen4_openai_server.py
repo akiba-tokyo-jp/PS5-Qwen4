@@ -964,7 +964,8 @@ def build_qwen4_selfs(
             base.transform_cache_direct_bundle_io(
                 base.transform_cache_all_hit_fastpath((cache_prov / "cache.private.cpp").read_text(encoding="utf-8"))
             )
-        )
+        ),
+        max_batch=512,
     )
     orig_cache_path = Path(
         next(v for k, v in remap.items() if "9ff5e9628df23bea-cache.o" in v or "9ff5e9628df23bea-cache.o" in k)

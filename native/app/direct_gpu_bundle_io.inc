@@ -29,9 +29,15 @@
 
 #if defined(__unix__) || defined(__APPLE__)
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/types.h>
 #include <sys/uio.h>
 #include <unistd.h>
+#ifndef MAP_ANON
+#ifdef MAP_ANONYMOUS
+#define MAP_ANON MAP_ANONYMOUS
+#endif
+#endif
 using qwen_io_off_t = off_t;
 #else
 #include <fcntl.h>
@@ -416,13 +422,23 @@ public:
         }
     }
 
-    bool execute_batch(const DirectBundleJob * jobs, unsigned count, std::uint8_t * shared_window) {
-        if (!jobs || count == 0) return false;
+    bool execute_batch_with_parallel_hook(
+        const DirectBundleJob * jobs,
+        unsigned count,
+        std::uint8_t * shared_window,
+        void (*parallel_fn)(void *),
+        void * parallel_ctx)
+    {
+        if (count == 0) {
+            if (parallel_fn) parallel_fn(parallel_ctx);
+            return true;
+        }
+        if (!jobs) return false;
         if (!shared_window) {
             shared_window = qwen_get_or_alloc_direct_bundle_window();
             if (!shared_window) return false;
         }
-        if (count == 1) {
+        if (count == 1 && !parallel_fn) {
             if (!execute_one_job(jobs[0], shared_window)) return false;
             g_direct_bundle_batches.fetch_add(1, std::memory_order_relaxed);
             return true;
@@ -430,7 +446,7 @@ public:
 
         const unsigned max_lanes =
             (g_direct_bundle_preadv_mode.load(std::memory_order_relaxed) == 3) ? 4u : kMaxLanes;
-        const unsigned total_lanes = std::min<unsigned>(count, max_lanes);
+        const unsigned total_lanes = (count == 1 && parallel_fn) ? 2u : std::min<unsigned>(count, max_lanes);
         const unsigned wake_n = total_lanes - 1u;
 
         {
@@ -441,9 +457,16 @@ public:
             active_lanes_ = total_lanes;
             active_workers_ = wake_n;
             window_base_ = shared_window;
-            for (unsigned lane = 0; lane < total_lanes; ++lane) {
-                stripes_[lane].cursor.store((lane * count) / total_lanes, std::memory_order_relaxed);
-                stripes_[lane].end = ((lane + 1u) * count) / total_lanes;
+            if (count == 1 && parallel_fn) {
+                stripes_[0].cursor.store(0u, std::memory_order_relaxed);
+                stripes_[0].end = 0u;
+                stripes_[1].cursor.store(0u, std::memory_order_relaxed);
+                stripes_[1].end = 1u;
+            } else {
+                for (unsigned lane = 0; lane < total_lanes; ++lane) {
+                    stripes_[lane].cursor.store((lane * count) / total_lanes, std::memory_order_relaxed);
+                    stripes_[lane].end = ((lane + 1u) * count) / total_lanes;
+                }
             }
             finished_workers_.store(0u, std::memory_order_relaxed);
             batch_error_.store(false, std::memory_order_relaxed);
@@ -454,6 +477,10 @@ public:
 
         for (unsigned w = 0; w < wake_n; ++w) {
             cv_worker_[w].notify_one();
+        }
+
+        if (parallel_fn) {
+            parallel_fn(parallel_ctx);
         }
 
         run_lane(0u, shared_window, total_lanes);
@@ -472,21 +499,28 @@ public:
         }
         return ok;
     }
+
+    bool execute_batch(const DirectBundleJob * jobs, unsigned count, std::uint8_t * shared_window) {
+        return execute_batch_with_parallel_hook(jobs, count, shared_window, nullptr, nullptr);
+    }
 };
 
 static DirectGpuBundlePool g_direct_bundle_pool;
 
-// === Route ③+: Shadow Router Async O_DIRECT Prefetch Staging Ring ===
+// === Route ③++: Flexible-RAM 16-Slot / 4-Lane O_DIRECT Decode Shadow & Prefill Bulk Prefetch Ring ===
 // Overlaps layer (il + 1) uncached Q4_0 expert NVMe O_DIRECT pread with layer il GPU MUL_MAT_ID + Attention/GDN
-// into an isolated 8-bundle (13.50 MiB) 16 KiB-aligned UMA ring (zero mutation of GPU banks or SLRU while GPU runs).
+// in both Decode (up to 8 router+coact picks across 4 parallel O_DIRECT lanes) and Prefill (up to 16 topic-hot
+// uncached experts across 4 parallel O_DIRECT lanes), backed by PS5 Flexible RAM (+52 MiB Direct RAM saved!).
 class QwenShadowPrefetchRing {
     static constexpr unsigned kMaxLayers   = 40u;
     static constexpr unsigned kNumExperts  = 256u;
     static constexpr unsigned kHiddenDim   = 2048u;
     static constexpr unsigned kMaxRows     = 4u;
-    static constexpr unsigned kRingSlots   = 7u; // 7 * 1,769,472 B = 11.8125 MiB (+ 40 MiB FP16 routers = exact 52.00 MiB 2-MiB aligned, 0 B extra Direct-RAM!)
-    static constexpr unsigned kRowTopM     = 8u; // Exact Top-8 router boundary (ranks 6..7 gated by co-activation)
-    static constexpr unsigned kShadowK     = 4u; // Up to 4 uncached experts prefetched concurrently across 2 O_DIRECT I/O lanes
+    static constexpr unsigned kRingSlots   = 16u; // 16 * 1,769,472 B = 27.00 MiB (+ 40 MiB FP16 routers = ~67 MiB in Flexible RAM!)
+    static constexpr unsigned kRowTopM     = 8u;  // Exact Top-8 router boundary (ranks 6..7 gated by co-activation)
+    static constexpr unsigned kShadowK     = 8u;  // Up to 8 uncached Decode experts prefetched concurrently across 4 O_DIRECT lanes
+    static constexpr unsigned kPrefillK    = 16u; // Up to 16 uncached Prefill experts prefetched concurrently across 4 O_DIRECT lanes
+    static constexpr unsigned kIoHelpers   = 3u;  // 1 main shadow worker + 3 I/O helpers = 4 concurrent O_DIRECT lanes
     static constexpr std::size_t kQ4Stride = 1769472u; // 3 * 589,824 B (108 * 16 KiB)
     static constexpr std::size_t kRingBytesAligned =
         ((std::size_t(kRingSlots) * kQ4Stride) + 65535u) & ~std::size_t(65535u);
@@ -494,13 +528,16 @@ class QwenShadowPrefetchRing {
         ((std::size_t(kMaxLayers) * kNumExperts * kHiddenDim * sizeof(std::uint16_t)) + 65535u) & ~std::size_t(65535u);
     static constexpr std::size_t kTotalDirectBytes =
         ((kRingBytesAligned + kWFp16BytesAligned) + (2u << 20) - 1u) & ~std::size_t((2u << 20) - 1u);
+    static constexpr std::size_t kFlexAllocBytes =
+        ((kRingBytesAligned + kWFp16BytesAligned + 16384u) + 65535u) & ~std::size_t(65535u);
 
-    enum SlotState : std::uint8_t { kEmpty = 0, kInFlight = 1, kReady = 2 };
+    enum SlotState : std::uint8_t { kEmpty = 0, kInFlight = 1, kReady = 2, kPinned = 3 };
 
     struct RingEntry {
         unsigned il = 0xFFFFFFFFu;
         unsigned ex = 0xFFFFFFFFu;
         SlotState state = kEmpty;
+        bool is_prefill = false;
         std::uint64_t stamp = 0;
     };
 
@@ -513,14 +550,17 @@ class QwenShadowPrefetchRing {
     std::array<LayerRouterPtrs, kMaxLayers> routers_{};
     std::array<std::atomic<bool>, kMaxLayers> w_fp16_ready_{};
     std::uint16_t * w_fp16_mem_ = nullptr;
+    std::atomic<bool> flex_backed_{false};
 #if QWEN_BUNDLE_HAS_PS5_DIRECT_MEM
+    void * flex_mmap_base_ = nullptr;
+    std::size_t flex_mmap_cap_ = 0u;
     std::int64_t direct_phys_ = -1;
     std::size_t direct_cap_ = 0u;
 #endif
     std::mutex mtx_;
     std::condition_variable cv_req_;
     std::condition_variable cv_done_;
-    std::condition_variable cv_helper_;
+    std::array<std::condition_variable, kIoHelpers> cv_helpers_{};
     std::uint8_t * ring_mem_ = nullptr;
     std::array<RingEntry, kRingSlots> ring_{};
     unsigned ring_hand_ = 0u;
@@ -531,22 +571,26 @@ class QwenShadowPrefetchRing {
         unsigned slot = 0u;
         unsigned next_il = 0u;
         unsigned ex = 0u;
+        bool is_prefill = false;
     };
 
     bool has_req_ = false;
+    bool req_is_prefill_ = false;
     bool stop_ = false;
     bool thread_started_ = false;
-    bool helper_started_ = false;
-    bool helper_busy_ = false;
-    std::uint64_t helper_epoch_ = 0u;
-    std::array<ReservedShadowJob, kShadowK> helper_jobs_{};
-    unsigned helper_job_count_ = 0u;
+    std::array<bool, kIoHelpers> helper_started_{};
+    std::array<bool, kIoHelpers> helper_busy_{};
+    std::array<std::uint64_t, kIoHelpers> helper_epoch_{};
+    std::array<std::array<ReservedShadowJob, kPrefillK>, kIoHelpers> helper_jobs_{};
+    std::array<unsigned, kIoHelpers> helper_job_count_{};
     unsigned req_cur_il_ = 0u;
     unsigned req_next_il_ = 0u;
     unsigned req_n_rows_ = 1u;
     unsigned req_n_cur_ids_ = 0u;
     std::array<std::int32_t, 32> req_cur_ids_{};
     std::array<std::uint64_t, 4> req_uncached_bits_{};
+    std::array<std::uint32_t, kNumExperts> req_prefill_freq_{};
+    bool req_has_prefill_freq_ = false;
     alignas(32) std::array<float, kMaxRows * kHiddenDim> req_cur_{};
     // Strata-inspired cross-layer co-activation table: packed 2x (uint8 target_ex, uint8 count) in uint32 per (il, ex) (~40 KiB BSS)
     std::array<std::array<std::atomic<std::uint32_t>, kNumExperts>, kMaxLayers> coact_{};
@@ -554,47 +598,70 @@ class QwenShadowPrefetchRing {
     unsigned last_obs_il_ = 0xFFFFFFFFu;
     unsigned last_obs_n_ids_ = 0u;
     std::thread worker_;
-    std::thread io_helper_;
+    std::array<std::thread, kIoHelpers> io_helpers_{};
 
     std::atomic<std::uint64_t> submitted_{0};
     std::atomic<std::uint64_t> hits_{0};
+    std::atomic<std::uint64_t> prefill_submitted_{0};
+    std::atomic<std::uint64_t> prefill_hits_{0};
 
     bool ensure_started_locked() noexcept {
         if (!ring_mem_ || !w_fp16_mem_) {
 #if QWEN_BUNDLE_HAS_PS5_DIRECT_MEM
-            const std::int64_t pool = sceKernelGetDirectMemorySize();
-            if (pool <= 0) return false;
-            std::int64_t avail_start = -1;
-            std::size_t avail = 0;
-            if (sceKernelAvailableDirectMemorySize(0, pool, PS5_KERNEL_DIRECT_ALIGNMENT, &avail_start, &avail) < 0) {
-                return false;
+            // Prefer PS5 Flexible RAM (MAP_ANON) so all 52 MiB of Direct RAM stay available for GPU-resident MoE slots!
+            std::size_t flex_avail = 0;
+            constexpr std::size_t kMinFlexReserve = 272ull << 20; // >= 264 MiB safety floor + 8 MiB cushion
+            if (sceKernelAvailableFlexibleMemorySize(&flex_avail) == 0 &&
+                flex_avail >= kFlexAllocBytes + kMinFlexReserve) {
+                void * p = ::mmap(nullptr, kFlexAllocBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+                if (p != MAP_FAILED && p != nullptr) {
+                    std::memset(p, 0, kFlexAllocBytes);
+                    const std::uintptr_t aligned_addr =
+                        (reinterpret_cast<std::uintptr_t>(p) + 16383u) & ~std::uintptr_t(16383u);
+                    flex_mmap_base_ = p;
+                    flex_mmap_cap_ = kFlexAllocBytes;
+                    ring_mem_ = reinterpret_cast<std::uint8_t *>(aligned_addr);
+                    w_fp16_mem_ = reinterpret_cast<std::uint16_t *>(ring_mem_ + kRingBytesAligned);
+                    flex_backed_.store(true, std::memory_order_relaxed);
+                }
             }
-            constexpr std::size_t kMinDirectReserve = 1024ull << 20;
-            if (avail < kTotalDirectBytes + kMinDirectReserve) {
-                return false;
+            if (!ring_mem_ || !w_fp16_mem_) {
+                const std::int64_t pool = sceKernelGetDirectMemorySize();
+                if (pool <= 0) return false;
+                std::int64_t avail_start = -1;
+                std::size_t avail = 0;
+                if (sceKernelAvailableDirectMemorySize(0, pool, PS5_KERNEL_DIRECT_ALIGNMENT, &avail_start, &avail) < 0) {
+                    return false;
+                }
+                constexpr std::size_t kMinDirectReserve = 1024ull << 20;
+                if (avail < kTotalDirectBytes + kMinDirectReserve) {
+                    return false;
+                }
+                std::int64_t phys = -1;
+                if (sceKernelAllocateDirectMemory(
+                        0, pool, kTotalDirectBytes, PS5_KERNEL_DIRECT_ALIGNMENT,
+                        PS5_KERNEL_DIRECT_TYPE_CPU, &phys) != 0 || phys < 0) {
+                    return false;
+                }
+                void * addr = nullptr;
+                if (sceKernelMapDirectMemory(
+                        &addr, kTotalDirectBytes,
+                        PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE,
+                        0, phys, PS5_KERNEL_DIRECT_ALIGNMENT) != 0 || !addr) {
+                    (void)sceKernelReleaseDirectMemory(phys, kTotalDirectBytes);
+                    return false;
+                }
+                direct_phys_ = phys;
+                direct_cap_ = kTotalDirectBytes;
+                ring_mem_ = static_cast<std::uint8_t *>(addr);
+                w_fp16_mem_ = reinterpret_cast<std::uint16_t *>(ring_mem_ + kRingBytesAligned);
+                flex_backed_.store(false, std::memory_order_relaxed);
             }
-            std::int64_t phys = -1;
-            if (sceKernelAllocateDirectMemory(
-                    0, pool, kTotalDirectBytes, PS5_KERNEL_DIRECT_ALIGNMENT,
-                    PS5_KERNEL_DIRECT_TYPE_CPU, &phys) != 0 || phys < 0) {
-                return false;
-            }
-            void * addr = nullptr;
-            if (sceKernelMapDirectMemory(
-                    &addr, kTotalDirectBytes,
-                    PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE,
-                    0, phys, PS5_KERNEL_DIRECT_ALIGNMENT) != 0 || !addr) {
-                (void)sceKernelReleaseDirectMemory(phys, kTotalDirectBytes);
-                return false;
-            }
-            direct_phys_ = phys;
-            direct_cap_ = kTotalDirectBytes;
-            ring_mem_ = static_cast<std::uint8_t *>(addr);
-            w_fp16_mem_ = reinterpret_cast<std::uint16_t *>(ring_mem_ + kRingBytesAligned);
 #elif defined(_WIN32)
             ring_mem_ = static_cast<std::uint8_t *>(_aligned_malloc(kRingBytesAligned, 16384u));
             w_fp16_mem_ = static_cast<std::uint16_t *>(_aligned_malloc(kWFp16BytesAligned, 64u));
             if (!ring_mem_ || !w_fp16_mem_) return false;
+            flex_backed_.store(true, std::memory_order_relaxed);
 #else
             void * p = nullptr;
             void * wp = nullptr;
@@ -605,14 +672,17 @@ class QwenShadowPrefetchRing {
                 w_fp16_mem_ = static_cast<std::uint16_t *>(wp);
             }
             if (!ring_mem_ || !w_fp16_mem_) return false;
+            flex_backed_.store(true, std::memory_order_relaxed);
 #endif
         }
-        if (!helper_started_) {
-            try {
-                io_helper_ = std::thread([this]() { helper_loop(); });
-                helper_started_ = true;
-            } catch (...) {
-                helper_started_ = false;
+        for (unsigned h = 0u; h < kIoHelpers; ++h) {
+            if (!helper_started_[h]) {
+                try {
+                    io_helpers_[h] = std::thread([this, h]() { helper_loop(h); });
+                    helper_started_[h] = true;
+                } catch (...) {
+                    helper_started_[h] = false;
+                }
             }
         }
         if (!thread_started_) {
@@ -774,6 +844,9 @@ class QwenShadowPrefetchRing {
             if (read_ok) {
                 ring_[job.slot].state = kReady;
                 submitted_.fetch_add(1, std::memory_order_relaxed);
+                if (job.is_prefill) {
+                    prefill_submitted_.fetch_add(1, std::memory_order_relaxed);
+                }
             } else {
                 ring_[job.slot] = {};
             }
@@ -781,27 +854,84 @@ class QwenShadowPrefetchRing {
         cv_done_.notify_all();
     }
 
-    void helper_loop() noexcept {
+    void helper_loop(unsigned h) noexcept {
         std::uint64_t seen_epoch = 0u;
         for (;;) {
-            std::array<ReservedShadowJob, kShadowK> local_jobs{};
+            std::array<ReservedShadowJob, kPrefillK> local_jobs{};
             unsigned count = 0u;
             {
                 std::unique_lock<std::mutex> lk(mtx_);
-                cv_helper_.wait(lk, [&] { return stop_ || helper_epoch_ != seen_epoch; });
+                cv_helpers_[h].wait(lk, [&] { return stop_ || helper_epoch_[h] != seen_epoch; });
                 if (stop_) return;
-                seen_epoch = helper_epoch_;
-                local_jobs = helper_jobs_;
-                count = helper_job_count_;
+                seen_epoch = helper_epoch_[h];
+                local_jobs = helper_jobs_[h];
+                count = helper_job_count_[h];
             }
             for (unsigned i = 0u; i < count; ++i) {
                 execute_reserved_job(local_jobs[i], /*abort_if_superseded=*/(i > 0u));
             }
             {
                 std::lock_guard<std::mutex> lk(mtx_);
-                helper_busy_ = false;
+                helper_busy_[h] = false;
             }
             cv_done_.notify_all();
+        }
+    }
+
+    void dispatch_reserved_jobs_4lane(
+        const ReservedShadowJob * all_jobs,
+        unsigned n_all) noexcept
+    {
+        if (!all_jobs || n_all == 0u) return;
+        std::array<ReservedShadowJob, kPrefillK> main_jobs{};
+        unsigned n_main_jobs = 0u;
+        std::array<bool, kIoHelpers> woke{};
+        bool any_woke = false;
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            unsigned active_lanes = 1u;
+            std::array<unsigned, kIoHelpers> usable_helpers{};
+            unsigned n_usable = 0u;
+            for (unsigned h = 0u; h < kIoHelpers; ++h) {
+                if (helper_started_[h] && !helper_busy_[h]) {
+                    usable_helpers[n_usable++] = h;
+                    helper_job_count_[h] = 0u;
+                }
+            }
+            active_lanes = 1u + std::min<unsigned>(n_usable, (n_all > 1u) ? (n_all - 1u) : 0u);
+            for (unsigned j = 0u; j < n_all; ++j) {
+                const unsigned lane = j % active_lanes;
+                if (lane == 0u) {
+                    main_jobs[n_main_jobs++] = all_jobs[j];
+                } else {
+                    const unsigned h = usable_helpers[lane - 1u];
+                    helper_jobs_[h][helper_job_count_[h]++] = all_jobs[j];
+                }
+            }
+            for (unsigned u = 0u; u + 1u < active_lanes; ++u) {
+                const unsigned h = usable_helpers[u];
+                if (helper_job_count_[h] > 0u) {
+                    helper_busy_[h] = true;
+                    ++helper_epoch_[h];
+                    woke[h] = true;
+                    any_woke = true;
+                }
+            }
+        }
+        for (unsigned h = 0u; h < kIoHelpers; ++h) {
+            if (woke[h]) cv_helpers_[h].notify_one();
+        }
+        for (unsigned j = 0u; j < n_main_jobs; ++j) {
+            execute_reserved_job(main_jobs[j], /*abort_if_superseded=*/(j > 0u));
+        }
+        if (any_woke) {
+            std::unique_lock<std::mutex> lk(mtx_);
+            cv_done_.wait(lk, [&] {
+                for (unsigned h = 0u; h < kIoHelpers; ++h) {
+                    if (woke[h] && helper_busy_[h]) return false;
+                }
+                return true;
+            });
         }
     }
 
@@ -809,33 +939,107 @@ class QwenShadowPrefetchRing {
         alignas(32) std::array<float, kMaxRows * kHiddenDim> local_cur{};
         std::array<std::uint64_t, 4> local_uncached{};
         std::array<std::int32_t, 32> local_cur_ids{};
+        std::array<std::uint32_t, kNumExperts> local_prefill_freq{};
         for (;;) {
             unsigned cur_il = 0u;
             unsigned next_il = 0u;
             unsigned n_rows = 1u;
             unsigned n_cur_ids = 0u;
+            bool is_prefill = false;
+            bool has_pf_freq = false;
             {
                 std::unique_lock<std::mutex> lk(mtx_);
                 cv_req_.wait(lk, [&] { return stop_ || has_req_; });
                 if (stop_) return;
+                is_prefill = req_is_prefill_;
                 cur_il = req_cur_il_;
                 next_il = req_next_il_;
-                n_rows = std::clamp(req_n_rows_, 1u, kMaxRows);
-                n_cur_ids = std::min<unsigned>(req_n_cur_ids_, 32u);
-                local_cur_ids = req_cur_ids_;
                 local_uncached = req_uncached_bits_;
-                std::memcpy(local_cur.data(), req_cur_.data(), std::size_t(n_rows) * kHiddenDim * sizeof(float));
+                if (is_prefill) {
+                    has_pf_freq = req_has_prefill_freq_;
+                    if (has_pf_freq) local_prefill_freq = req_prefill_freq_;
+                } else {
+                    n_rows = std::clamp(req_n_rows_, 1u, kMaxRows);
+                    n_cur_ids = std::min<unsigned>(req_n_cur_ids_, 32u);
+                    local_cur_ids = req_cur_ids_;
+                    std::memcpy(local_cur.data(), req_cur_.data(), std::size_t(n_rows) * kHiddenDim * sizeof(float));
+                }
                 has_req_ = false;
             }
 
             if (next_il >= kMaxLayers) continue;
-            const float * w_next = routers_[next_il].w_gate.load(std::memory_order_relaxed);
-            if (!w_next) continue;
             int pfd = -1;
             std::uint64_t dummy_off = 0;
             if (!qwen_resolve_qwen4_bundle_fd_and_offset(next_il, 0u, kQ4Stride, &pfd, &dummy_off) || pfd < 0) {
                 continue;
             }
+
+            struct Cand { float score; unsigned ex; };
+
+            if (is_prefill) {
+                std::array<Cand, kNumExperts> pf_cands{};
+                unsigned n_pf = 0u;
+                for (unsigned e = 0u; e < kNumExperts; ++e) {
+                    if (((local_uncached[e >> 6] >> (e & 63u)) & 1ull) == 0ull) continue;
+                    float sc = has_pf_freq ? static_cast<float>(local_prefill_freq[e]) : 0.0f;
+                    // Reinforce with learned cross-layer co-activation hub inflow when prompt freq ties on cold chunk 0
+                    if (next_il > 0u) {
+                        const std::uint32_t cv = coact_[next_il - 1u][e].load(std::memory_order_relaxed);
+                        sc += 0.01f * static_cast<float>((cv >> 8) & 0xFFu);
+                    }
+                    pf_cands[n_pf++] = { sc, e };
+                }
+                if (n_pf == 0u) continue;
+                const unsigned take = std::min<unsigned>(n_pf, kPrefillK);
+                if (n_pf > take) {
+                    std::partial_sort(
+                        pf_cands.begin(), pf_cands.begin() + take, pf_cands.begin() + n_pf,
+                        [](const Cand & x, const Cand & y) {
+                            if (x.score != y.score) return x.score > y.score;
+                            return x.ex < y.ex;
+                        });
+                }
+                // Sort chosen top-K experts by ascending expert ID (= ascending NVMe LBA!) before 4-lane striping!
+                std::sort(
+                    pf_cands.begin(), pf_cands.begin() + take,
+                    [](const Cand & x, const Cand & y) { return x.ex < y.ex; });
+
+                std::array<ReservedShadowJob, kPrefillK> all_jobs{};
+                unsigned n_all = 0u;
+                {
+                    std::lock_guard<std::mutex> lk(mtx_);
+                    if (!has_req_ && !stop_) {
+                        for (unsigned p_idx = 0u; p_idx < take && n_all < kPrefillK; ++p_idx) {
+                            const unsigned ex = pf_cands[p_idx].ex;
+                            bool already = false;
+                            for (unsigned s = 0u; s < kRingSlots; ++s) {
+                                if (ring_[s].state != kEmpty && ring_[s].il == next_il && ring_[s].ex == ex) {
+                                    already = true;
+                                    break;
+                                }
+                            }
+                            if (already) continue;
+                            unsigned chosen_slot = kRingSlots;
+                            for (unsigned tries = 0u; tries < kRingSlots; ++tries) {
+                                const unsigned s = (ring_hand_ + tries) % kRingSlots;
+                                if (ring_[s].state != kInFlight && ring_[s].state != kPinned) {
+                                    chosen_slot = s;
+                                    ring_hand_ = (s + 1u) % kRingSlots;
+                                    break;
+                                }
+                            }
+                            if (chosen_slot >= kRingSlots) break;
+                            ring_[chosen_slot] = { next_il, ex, kInFlight, true, ++tick_ };
+                            all_jobs[n_all++] = { pfd, chosen_slot, next_il, ex, true };
+                        }
+                    }
+                }
+                dispatch_reserved_jobs_4lane(all_jobs.data(), n_all);
+                continue;
+            }
+
+            const float * w_next = routers_[next_il].w_gate.load(std::memory_order_relaxed);
+            if (!w_next) continue;
 
 #if defined(__x86_64__) || defined(_M_X64)
             std::uint16_t * w_fp16_layer = w_fp16_mem_ + std::size_t(next_il) * kNumExperts * kHiddenDim;
@@ -844,15 +1048,14 @@ class QwenShadowPrefetchRing {
                 w_fp16_ready_[next_il].store(true, std::memory_order_release);
             }
 #endif
-            // Evaluate all 1..4 active token rows (prioritizing new draft rows r >= 1 first!) + cross-layer co-activation bonus,
-            // collecting ONLY uncached experts that land inside each row's Top-10 (eliminating wasted SSD preads when Top-8 is cached).
-            struct Cand { float score; unsigned ex; };
+            // Evaluate all 1..4 active token rows + cross-layer co-activation bonus,
+            // collecting ONLY uncached experts that land inside each row's Top-8.
             std::array<Cand, kNumExperts> row_cands{};
             std::array<Cand, kMaxRows * kRowTopM> uncached_picks{};
             unsigned n_picks = 0u;
             std::array<std::uint64_t, 4> picked_bits{};
 
-            const unsigned eval_rows = std::min<unsigned>(n_rows, kMaxRows); // Evaluate all 1..4 active target/draft verification rows!
+            const unsigned eval_rows = std::min<unsigned>(n_rows, kMaxRows);
             for (unsigned r = 0; r < eval_rows; ++r) {
                 std::array<float, kNumExperts> coact_bonus{};
                 if (cur_il < kMaxLayers && n_cur_ids >= (r + 1u) * 8u) {
@@ -897,8 +1100,8 @@ class QwenShadowPrefetchRing {
                 const float row_top6_floor = row_cands[5].score;
                 for (unsigned rank = 0; rank < kRowTopM; ++rank) {
                     const unsigned ex = row_cands[rank].ex;
-                    // Ranks 0..5 always eligible; boundary ranks 6..7 when reinforced by cross-layer co-activation!
-                    if (rank >= 6u && coact_bonus[ex] < 0.12f) continue;
+                    // Ranks 0..5 always eligible; boundary ranks 6..7 when reinforced by cross-layer co-activation or cold 32K miss cluster!
+                    if (rank >= 6u && coact_bonus[ex] < 0.08f) continue;
                     if (((local_uncached[ex >> 6] >> (ex & 63u)) & 1ull) == 0ull) continue;
                     const std::uint64_t bit = 1ull << (ex & 63u);
                     if (picked_bits[ex >> 6] & bit) continue;
@@ -914,14 +1117,11 @@ class QwenShadowPrefetchRing {
                     [](const Cand & x, const Cand & y) { return x.score > y.score; });
             }
 
-            std::array<ReservedShadowJob, kShadowK> main_jobs{};
-            unsigned n_main_jobs = 0u;
-            bool dispatched_helper = false;
+            std::array<ReservedShadowJob, kPrefillK> all_jobs{};
+            unsigned n_all = 0u;
             {
                 std::lock_guard<std::mutex> lk(mtx_);
                 if (!has_req_ && !stop_) {
-                    std::array<ReservedShadowJob, kShadowK> all_jobs{};
-                    unsigned n_all = 0u;
                     for (unsigned p_idx = 0; p_idx < n_picks && n_all < kShadowK; ++p_idx) {
                         const unsigned ex = uncached_picks[p_idx].ex;
                         bool already = false;
@@ -935,45 +1135,19 @@ class QwenShadowPrefetchRing {
                         unsigned chosen_slot = kRingSlots;
                         for (unsigned tries = 0; tries < kRingSlots; ++tries) {
                             const unsigned s = (ring_hand_ + tries) % kRingSlots;
-                            if (ring_[s].state != kInFlight) {
+                            if (ring_[s].state != kInFlight && ring_[s].state != kPinned) {
                                 chosen_slot = s;
                                 ring_hand_ = (s + 1u) % kRingSlots;
                                 break;
                             }
                         }
                         if (chosen_slot >= kRingSlots) break;
-                        ring_[chosen_slot] = { next_il, ex, kInFlight, ++tick_ };
-                        all_jobs[n_all++] = { pfd, chosen_slot, next_il, ex };
-                    }
-                    if (helper_started_ && !helper_busy_ && n_all >= 2u) {
-                        helper_job_count_ = 0u;
-                        for (unsigned j = 0u; j < n_all; ++j) {
-                            if ((j & 1u) == 0u) {
-                                main_jobs[n_main_jobs++] = all_jobs[j];
-                            } else {
-                                helper_jobs_[helper_job_count_++] = all_jobs[j];
-                            }
-                        }
-                        helper_busy_ = true;
-                        ++helper_epoch_;
-                        dispatched_helper = true;
-                    } else {
-                        for (unsigned j = 0u; j < n_all; ++j) {
-                            main_jobs[n_main_jobs++] = all_jobs[j];
-                        }
+                        ring_[chosen_slot] = { next_il, ex, kInFlight, false, ++tick_ };
+                        all_jobs[n_all++] = { pfd, chosen_slot, next_il, ex, false };
                     }
                 }
             }
-            if (dispatched_helper) {
-                cv_helper_.notify_one();
-            }
-            for (unsigned j = 0u; j < n_main_jobs; ++j) {
-                execute_reserved_job(main_jobs[j], /*abort_if_superseded=*/(j > 0u));
-            }
-            if (dispatched_helper) {
-                std::unique_lock<std::mutex> lk(mtx_);
-                cv_done_.wait(lk, [&] { return !helper_busy_; });
-            }
+            dispatch_reserved_jobs_4lane(all_jobs.data(), n_all);
         }
     }
 
@@ -985,15 +1159,23 @@ public:
             stop_ = true;
         }
         cv_req_.notify_all();
-        cv_helper_.notify_all();
+        for (auto & cv : cv_helpers_) cv.notify_all();
         if (worker_.joinable()) worker_.join();
-        if (io_helper_.joinable()) io_helper_.join();
-#if QWEN_BUNDLE_HAS_PS5_DIRECT_MEM
-        if (ring_mem_ && direct_cap_) {
-            (void)sceKernelMunmap(ring_mem_, direct_cap_);
+        for (auto & t : io_helpers_) {
+            if (t.joinable()) t.join();
         }
-        if (direct_phys_ >= 0 && direct_cap_) {
-            (void)sceKernelReleaseDirectMemory(direct_phys_, direct_cap_);
+#if QWEN_BUNDLE_HAS_PS5_DIRECT_MEM
+        if (flex_mmap_base_ && flex_mmap_cap_) {
+            (void)::munmap(flex_mmap_base_, flex_mmap_cap_);
+            flex_mmap_base_ = nullptr;
+            flex_mmap_cap_ = 0u;
+        } else {
+            if (ring_mem_ && direct_cap_) {
+                (void)sceKernelMunmap(ring_mem_, direct_cap_);
+            }
+            if (direct_phys_ >= 0 && direct_cap_) {
+                (void)sceKernelReleaseDirectMemory(direct_phys_, direct_cap_);
+            }
         }
         ring_mem_ = nullptr;
         w_fp16_mem_ = nullptr;
@@ -1088,6 +1270,7 @@ public:
         {
             std::lock_guard<std::mutex> lk(mtx_);
             if (!ensure_started_locked()) return;
+            req_is_prefill_ = false;
             req_cur_il_ = cur_il;
             req_next_il_ = next_il;
             req_n_rows_ = n_rows;
@@ -1110,20 +1293,59 @@ public:
         cv_req_.notify_one();
     }
 
-    bool try_consume(
+    void kick_prefill_next_layer(
+        unsigned next_il,
+        std::size_t bundle_stride,
+        const std::int32_t * next_slot_map,
+        unsigned n_expert,
+        const std::uint32_t * next_freq_hint) noexcept
+    {
+        if (next_il >= kMaxLayers || bundle_stride != kQ4Stride || !next_slot_map || n_expert != kNumExperts) {
+            return;
+        }
+        if (g_direct_bundle_part_fd_plus1[next_il].load(std::memory_order_relaxed) <= 0) return;
+
+        std::array<std::uint64_t, 4> uncached{};
+        for (unsigned e = 0; e < kNumExperts; ++e) {
+            if (next_slot_map[e] < 0) {
+                uncached[e >> 6] |= (1ull << (e & 63u));
+            }
+        }
+        if ((uncached[0] | uncached[1] | uncached[2] | uncached[3]) == 0ull) {
+            return;
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            if (!ensure_started_locked()) return;
+            req_is_prefill_ = true;
+            req_cur_il_ = (next_il > 0u) ? (next_il - 1u) : 0u;
+            req_next_il_ = next_il;
+            req_uncached_bits_ = uncached;
+            req_has_prefill_freq_ = (next_freq_hint != nullptr);
+            if (next_freq_hint != nullptr) {
+                std::memcpy(req_prefill_freq_.data(), next_freq_hint, kNumExperts * sizeof(std::uint32_t));
+            }
+            has_req_ = true;
+        }
+        cv_req_.notify_one();
+    }
+
+    bool pin_prefetched(
         unsigned il,
         unsigned ex,
         std::size_t role_bytes,
-        std::uint8_t * dst0,
-        std::uint8_t * dst1,
-        std::uint8_t * dst2) noexcept
+        const std::uint8_t ** out_src,
+        unsigned * out_ring_slot,
+        bool * out_was_prefill = nullptr) noexcept
     {
         if (il >= kMaxLayers || ex >= kNumExperts || role_bytes * 3u != kQ4Stride ||
-            !dst0 || !dst1 || !dst2 || !thread_started_) {
+            !out_src || !out_ring_slot || !thread_started_) {
             return false;
         }
         const std::uint8_t * src = nullptr;
         unsigned hit_slot = kRingSlots;
+        bool was_pf = false;
         {
             std::unique_lock<std::mutex> lk(mtx_);
             for (;;) {
@@ -1132,9 +1354,9 @@ public:
                     if (ring_[s].il == il && ring_[s].ex == ex) {
                         if (ring_[s].state == kReady) {
                             hit_slot = s;
+                            was_pf = ring_[s].is_prefill;
                             src = ring_mem_ + std::size_t(s) * kQ4Stride;
-                            // Pin temporarily as kInFlight during unlocked memcpy so worker cannot overwrite slot!
-                            ring_[s].state = kInFlight;
+                            ring_[s].state = kPinned;
                             break;
                         }
                         if (ring_[s].state == kInFlight) {
@@ -1147,22 +1369,56 @@ public:
             }
         }
         if (!src) return false;
+        *out_src = src;
+        *out_ring_slot = hit_slot;
+        if (out_was_prefill) *out_was_prefill = was_pf;
+        return true;
+    }
+
+    void release_pinned(unsigned ring_slot, bool count_prefill_override = false) noexcept {
+        if (ring_slot >= kRingSlots) return;
+        bool was_pf = false;
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            was_pf = ring_[ring_slot].is_prefill || count_prefill_override;
+            ring_[ring_slot] = {};
+        }
+        cv_done_.notify_all();
+        hits_.fetch_add(1, std::memory_order_relaxed);
+        if (was_pf) {
+            prefill_hits_.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+
+    bool try_consume(
+        unsigned il,
+        unsigned ex,
+        std::size_t role_bytes,
+        std::uint8_t * dst0,
+        std::uint8_t * dst1,
+        std::uint8_t * dst2) noexcept
+    {
+        if (!dst0 || !dst1 || !dst2) return false;
+        const std::uint8_t * src = nullptr;
+        unsigned hit_slot = kRingSlots;
+        bool was_pf = false;
+        if (!pin_prefetched(il, ex, role_bytes, &src, &hit_slot, &was_pf)) {
+            return false;
+        }
 
         std::memcpy(dst0, src,                   role_bytes);
         std::memcpy(dst1, src + role_bytes,      role_bytes);
         std::memcpy(dst2, src + 2u * role_bytes, role_bytes);
 
-        {
-            std::lock_guard<std::mutex> lk(mtx_);
-            ring_[hit_slot] = {}; // Consume & free ring slot
-        }
-        cv_done_.notify_all();
-        hits_.fetch_add(1, std::memory_order_relaxed);
+        release_pinned(hit_slot, was_pf);
         return true;
     }
 
     std::uint64_t submitted() const noexcept { return submitted_.load(std::memory_order_relaxed); }
     std::uint64_t hits() const noexcept { return hits_.load(std::memory_order_relaxed); }
+    std::uint64_t prefill_submitted() const noexcept { return prefill_submitted_.load(std::memory_order_relaxed); }
+    std::uint64_t prefill_hits() const noexcept { return prefill_hits_.load(std::memory_order_relaxed); }
+    bool flex_backed() const noexcept { return flex_backed_.load(std::memory_order_relaxed); }
 };
 
 static QwenShadowPrefetchRing g_shadow_prefetch_ring;
@@ -1227,6 +1483,9 @@ extern "C" void qwen_direct_bundle_io_stats(QwenDirectBundleIoStats * out) {
     out->bank_ptrs_verified = g_direct_bundle_bank_ptrs_verified.load(std::memory_order_relaxed);
     out->shadow_prefetch_submitted = g_shadow_prefetch_ring.submitted();
     out->shadow_prefetch_hits = g_shadow_prefetch_ring.hits();
+    out->prefill_prefetch_submitted = g_shadow_prefetch_ring.prefill_submitted();
+    out->prefill_prefetch_hits = g_shadow_prefetch_ring.prefill_hits();
+    out->shadow_ring_flex_backed = g_shadow_prefetch_ring.flex_backed();
 }
 
 extern "C" __attribute__((visibility("default"))) void qwen_shadow_register_layer_router(
@@ -1248,9 +1507,30 @@ extern "C" __attribute__((visibility("default"))) void qwen_shadow_kick_next_lay
     g_shadow_prefetch_ring.kick_next_layer(cur_il, next_il, bundle_stride, next_slot_map, n_expert, cur_layer_misses);
 }
 
+extern "C" __attribute__((visibility("default"))) void qwen_shadow_kick_prefill_next_layer(
+    unsigned next_il, std::size_t bundle_stride,
+    const std::int32_t * next_slot_map, unsigned n_expert,
+    const std::uint32_t * next_freq_hint) noexcept
+{
+    g_shadow_prefetch_ring.kick_prefill_next_layer(next_il, bundle_stride, next_slot_map, n_expert, next_freq_hint);
+}
+
 extern "C" __attribute__((visibility("default"))) bool qwen_shadow_try_consume_prefetched(
     unsigned il, unsigned ex, std::size_t role_bytes,
     std::uint8_t * dst0, std::uint8_t * dst1, std::uint8_t * dst2) noexcept
 {
     return g_shadow_prefetch_ring.try_consume(il, ex, role_bytes, dst0, dst1, dst2);
+}
+
+extern "C" __attribute__((visibility("default"))) bool qwen_shadow_pin_prefetched(
+    unsigned il, unsigned ex, std::size_t role_bytes,
+    const std::uint8_t ** out_src, unsigned * out_ring_slot) noexcept
+{
+    return g_shadow_prefetch_ring.pin_prefetched(il, ex, role_bytes, out_src, out_ring_slot);
+}
+
+extern "C" __attribute__((visibility("default"))) void qwen_shadow_release_pinned(
+    unsigned ring_slot, bool is_prefill) noexcept
+{
+    g_shadow_prefetch_ring.release_pinned(ring_slot, is_prefill);
 }

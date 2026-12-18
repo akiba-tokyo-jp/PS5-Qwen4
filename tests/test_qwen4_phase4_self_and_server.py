@@ -188,7 +188,10 @@ class Qwen4Phase4SelfAndServerTests(unittest.TestCase):
         self.assertIn("struct Qwen4DirectBundleFdOwner", out_a)
         self.assertIn("qwen_app_route_begin(5u);", out_a)
         self.assertIn("v >= 256 && v <= 32768", out_a)
-        self.assertIn("ctx_params.type_k = GGML_TYPE_F16;", out_a)
+        self.assertIn("pv >= 1 && pv <= 512", out_a)
+        self.assertIn("configured_prefill_tokens = 512u;", out_a)
+        self.assertIn("ctx_params.type_k = qwen4_kv_q8_0 ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;", out_a)
+        self.assertIn('setenv("LLAMA_ATTN_ROT_DISABLE", "1", 1)', out_a)
         self.assertIn("ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;", out_a)
         self.assertNotIn("Expert_Q2_paths.size()!=76", out_a)
 

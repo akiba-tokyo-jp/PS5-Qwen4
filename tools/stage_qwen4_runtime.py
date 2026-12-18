@@ -359,7 +359,8 @@ def stage_qwen4_runtime_tree(
     stage_dir: Path,
     profile_name: str = "profile_a_q4_0",
     context_tokens: int = 4096,
-    prefill_tokens: int = 256,
+    prefill_tokens: int = 512,
+    kv_type: str = "q8_0",
     packed_profile_dir: Path | None = None,
     shader_storage_path: Path | None = None,
     libc_prx_path: Path | None = None,
@@ -371,8 +372,10 @@ def stage_qwen4_runtime_tree(
         raise ValueError(f"Unknown Qwen4 profile: {profile_name}")
     if context_tokens < 256 or context_tokens > 32768:
         raise ValueError(f"context_tokens must be in [256, 32768], got {context_tokens}")
-    if prefill_tokens < 1 or prefill_tokens > 256:
-        raise ValueError(f"prefill_tokens must be in [1, 256], got {prefill_tokens}")
+    if prefill_tokens < 1 or prefill_tokens > 512:
+        raise ValueError(f"prefill_tokens must be in [1, 512], got {prefill_tokens}")
+    if kv_type not in ("q8_0", "f16"):
+        raise ValueError(f"kv_type must be 'q8_0' or 'f16', got {kv_type!r}")
 
     app_cfg, _, lock_cfg = q4_builder.validate_qwen4_repo_isolation_contracts()
     eboot = eboot_path.resolve()
@@ -451,6 +454,7 @@ def stage_qwen4_runtime_tree(
         "arm": prof["arm"],
         "context_tokens": context_tokens,
         "prefill_tokens": prefill_tokens,
+        "kv_type": kv_type,
         "expert_cache_slots": int(prof["max_active_slots"]),
         "expert_bundles_dir": "/app0/qwen4-runtime/model/expert-bundles",
         "prefix_cache_ssd_enabled": True,
@@ -567,8 +571,9 @@ def main() -> None:
         default="profile_a_q4_0",
         help="Qwen4 runtime profile (default: profile_a_q4_0)",
     )
-    parser.add_argument("--context-tokens", type=int, default=4096, help="Context window [256, 4096]")
-    parser.add_argument("--prefill-tokens", type=int, default=256, help="Layer-major ubatch width [1, 256]")
+    parser.add_argument("--context-tokens", type=int, default=4096, help="Context window [256, 32768]")
+    parser.add_argument("--prefill-tokens", type=int, default=512, help="Layer-major ubatch width [1, 512]")
+    parser.add_argument("--kv-type", choices=("q8_0", "f16"), default="q8_0", help="KV cache precision (default: q8_0)")
     parser.add_argument("--packed-profile", type=Path, default=None, help="Optional packed GGUF/bundle directory")
     parser.add_argument("--shader-storage", type=Path, default=None, help="Optional external shader-storage-*.bin")
     parser.add_argument("--libc-prx", type=Path, default=None, help="Optional sce_module/libc.prx")
@@ -586,6 +591,7 @@ def main() -> None:
         profile_name=args.profile,
         context_tokens=args.context_tokens,
         prefill_tokens=args.prefill_tokens,
+        kv_type=args.kv_type,
         packed_profile_dir=args.packed_profile,
         shader_storage_path=args.shader_storage,
         libc_prx_path=args.libc_prx,

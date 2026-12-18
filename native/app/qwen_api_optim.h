@@ -58,6 +58,8 @@ extern "C" std::uint32_t qwen_vk_update_mtp_dynamic_vocab_ids(const std::uint32_
 extern "C" bool qwen_vk_append_mtp_dynamic_vocab_id(std::uint32_t) noexcept __attribute__((weak));
 extern "C" bool qwen_vk_mtp_shortlist_ready() noexcept __attribute__((weak));
 extern "C" void qwen_vk_set_ext_recurrent_ckpt_active(bool) noexcept __attribute__((weak));
+extern "C" void qwen_app_moe_begin_prefill_topic() noexcept __attribute__((weak));
+extern "C" std::uint32_t qwen_app_moe_handoff_prefill_topic() noexcept __attribute__((weak));
 #endif
 extern "C" void qwen_app_protection_commit();
 
@@ -180,7 +182,7 @@ public:
     }
 
     bool ensure(std::size_t needed, std::size_t min_direct_reserve = (1024u << 20)) noexcept {
-        if (needed == 0) return false;
+        if (needed == 0 || large_floor_ == 0) return false;
         if (needed > (64u << 20) && needed > large_floor_) return false;
         const std::size_t target = (needed > (64u << 20)) ? std::max<std::size_t>(needed, large_floor_) : needed;
         const std::size_t gran = (needed > (64u << 20)) ? large_gran_ : (2u << 20);
@@ -264,11 +266,18 @@ struct PrefixSlot {
     DirectBuffer logits_buf;
     std::size_t logits_offset = 0;
     std::size_t logits_count = 0;
+    std::size_t mtp_offset = 0;
+    std::size_t mtp_size = 0;
 
     bool has_inline_logits() const noexcept {
         return has_logits && logits_count > 0 && state_size > 0 && logits_offset >= state_size &&
                state_buf.data() != nullptr &&
                (logits_offset + logits_count * sizeof(float) <= state_buf.capacity());
+    }
+    bool has_inline_mtp() const noexcept {
+        return mtp_size > 0 && state_size > 0 && mtp_offset >= state_size &&
+               state_buf.data() != nullptr &&
+               (mtp_offset + mtp_size <= state_buf.capacity());
     }
     std::uint8_t * logits_data() noexcept {
         return has_inline_logits() ? (state_buf.data() + logits_offset) : logits_buf.data();
@@ -276,9 +285,20 @@ struct PrefixSlot {
     const std::uint8_t * logits_data() const noexcept {
         return has_inline_logits() ? (state_buf.data() + logits_offset) : logits_buf.data();
     }
+    const std::uint8_t * mtp_data() const noexcept {
+        if (has_inline_mtp()) return state_buf.data() + mtp_offset;
+        return mtp_state.empty() ? nullptr : mtp_state.data();
+    }
+    std::size_t mtp_bytes() const noexcept {
+        return has_inline_mtp() ? mtp_size : mtp_state.size();
+    }
     std::size_t total_used_bytes() const noexcept {
         if (!valid || state_size == 0) return 0u;
-        return has_inline_logits() ? (logits_offset + logits_count * sizeof(float)) : state_size;
+        std::size_t used = has_inline_logits() ? (logits_offset + logits_count * sizeof(float)) : state_size;
+        if (has_inline_mtp() && mtp_offset + mtp_size > used) {
+            used = mtp_offset + mtp_size;
+        }
+        return used;
     }
     llama_pos min_pos = -1;
     llama_pos max_pos = -1;
@@ -296,6 +316,8 @@ struct PrefixSlot {
         state_size = 0;
         logits_offset = 0;
         logits_count = 0;
+        mtp_offset = 0;
+        mtp_size = 0;
         min_pos = -1;
         max_pos = -1;
         if (mtp_state.capacity() > (16u << 20)) {
@@ -350,14 +372,19 @@ struct BatchedDeviceCopyGuard {
 };
 
 class NgramModDrafter {
-    template <std::size_t N, std::size_t Pow2>
+    template <std::size_t N, std::size_t Sets>
     class TaggedTable {
-        static_assert((Pow2 & (Pow2 - 1u)) == 0u, "Pow2 must be a power of two");
-        struct Entry {
+        static_assert((Sets & (Sets - 1u)) == 0u, "Sets must be a power of two");
+        struct Way {
             std::uint32_t tag = 0u;
             llama_token next = -1;
+            std::uint16_t score = 0u;
+            std::uint16_t pad = 0u;
         };
-        std::vector<Entry> entries_;
+        struct Bucket {
+            Way w[2]{};
+        };
+        std::vector<Bucket> sets_;
 
         static inline std::uint64_t hash_prefix(const llama_token * p) noexcept {
             std::uint64_t h = 14695981039346656037ULL;
@@ -372,41 +399,74 @@ class NgramModDrafter {
         }
     public:
         void reset() {
-            if (entries_.size() != Pow2) {
-                entries_.assign(Pow2, Entry{});
+            if (sets_.size() != Sets) {
+                sets_.assign(Sets, Bucket{});
             } else {
-                std::fill(entries_.begin(), entries_.end(), Entry{});
+                std::fill(sets_.begin(), sets_.end(), Bucket{});
             }
         }
-        void add(const llama_token * seq_n_plus_1) noexcept {
-            if (entries_.size() != Pow2) return;
+        void add(const llama_token * seq_n_plus_1, std::uint16_t weight = 1u) noexcept {
+            if (sets_.size() != Sets || weight == 0u) return;
             const std::uint64_t h = hash_prefix(seq_n_plus_1);
-            const std::size_t slot = static_cast<std::size_t>(h & (Pow2 - 1u));
+            const std::size_t idx = static_cast<std::size_t>(h & (Sets - 1u));
             const std::uint32_t tag = static_cast<std::uint32_t>(h >> 32) | 1u;
             const llama_token nxt = seq_n_plus_1[N];
-            Entry & cur = entries_[slot];
-            if (cur.tag == tag) {
-                if (cur.next != nxt) {
-                    cur.next = -2; // Conflict-poison ambiguous prefix that had >1 distinct continuation
+            Bucket & b = sets_[idx];
+            for (int k = 0; k < 2; ++k) {
+                if (b.w[k].tag == tag) {
+                    Way & cur = b.w[k];
+                    if (cur.next == nxt) {
+                        const std::uint32_t ns = std::uint32_t(cur.score) + std::uint32_t(weight);
+                        cur.score = static_cast<std::uint16_t>(ns > 65535u ? 65535u : ns);
+                    } else if (cur.score > weight) {
+                        cur.score = static_cast<std::uint16_t>(cur.score - weight);
+                    } else if (cur.score == weight) {
+                        // Exact 1:1 tie suppresses ambiguous continuation until recent context breaks tie
+                        cur.score = 0u;
+                    } else {
+                        // Recent or repeated continuation breaks tie and recovers without permanent poison!
+                        cur.next = nxt;
+                        cur.score = static_cast<std::uint16_t>(weight - cur.score);
+                    }
+                    if (k == 1) {
+                        std::swap(b.w[0], b.w[1]);
+                    }
+                    return;
                 }
-                return;
             }
-            cur = { tag, nxt };
+            if (b.w[0].tag == 0u) {
+                b.w[0] = { tag, nxt, weight, 0u };
+            } else if (b.w[1].tag == 0u) {
+                b.w[1] = b.w[0];
+                b.w[0] = { tag, nxt, weight, 0u };
+            } else {
+                // Evict older/lower-confidence way while keeping high-frequency anchor in w[1]
+                if (b.w[1].score > b.w[0].score + 2u) {
+                    b.w[0] = { tag, nxt, weight, 0u };
+                } else {
+                    b.w[1] = b.w[0];
+                    b.w[0] = { tag, nxt, weight, 0u };
+                }
+            }
         }
         llama_token get(const llama_token * prefix_n) const noexcept {
-            if (entries_.size() != Pow2) return -1;
+            if (sets_.size() != Sets) return -1;
             const std::uint64_t h = hash_prefix(prefix_n);
-            const std::size_t slot = static_cast<std::size_t>(h & (Pow2 - 1u));
+            const std::size_t idx = static_cast<std::size_t>(h & (Sets - 1u));
             const std::uint32_t tag = static_cast<std::uint32_t>(h >> 32) | 1u;
-            const Entry & e = entries_[slot];
-            return (e.tag == tag && e.next >= 0) ? e.next : -1;
+            const Bucket & b = sets_[idx];
+            if (b.w[0].tag == tag) return (b.w[0].score > 0u && b.w[0].next >= 0) ? b.w[0].next : -1;
+            if (b.w[1].tag == tag) return (b.w[1].score > 0u && b.w[1].next >= 0) ? b.w[1].next : -1;
+            return -1;
         }
     };
 
-    TaggedTable<12u, 32768u> tab12_{};
-    TaggedTable<8u, 32768u> tab8_{};
-    TaggedTable<4u, 32768u> tab4_{};
-    TaggedTable<3u, 32768u> tab3_{};
+    // 2-way associative x 65,536 sets = 131,072 entries per table (5 tables = 8.0 MiB total CPU memory for 32K context!)
+    TaggedTable<16u, 65536u> tab16_{};
+    TaggedTable<12u, 65536u> tab12_{};
+    TaggedTable<8u,  65536u> tab8_{};
+    TaggedTable<4u,  65536u> tab4_{};
+    TaggedTable<3u,  65536u> tab3_{};
     std::vector<llama_token> hist_;
     llama_token think_open_ = -1;
     llama_token think_close_ = -1;
@@ -419,6 +479,7 @@ public:
     }
 
     void seed(const llama_token * prompt, std::size_t len, std::size_t reserve_extra = 256u) {
+        tab16_.reset();
         tab12_.reset();
         tab8_.reset();
         tab4_.reset();
@@ -432,17 +493,24 @@ public:
             if (think_open_ >= 0 && prompt[i] == think_open_) in_think_ = true;
             else if (think_close_ >= 0 && prompt[i] == think_close_) in_think_ = false;
         }
+        // On long (>8K) autonomous-agent contexts, prioritize the recent 4,096-token working window (weight=2)
+        // so edited functions, latest tool outputs, and current file spans override stale earlier turns!
+        const bool long_ctx = (len > 8192u);
+        const std::size_t recent_cut = long_ctx ? (len - 4096u) : len;
         for (std::size_t i = 0; i + 3u < len; ++i) {
-            tab3_.add(prompt + i);
+            tab3_.add(prompt + i, (long_ctx && i >= recent_cut) ? 2u : 1u);
         }
         for (std::size_t i = 0; i + 4u < len; ++i) {
-            tab4_.add(prompt + i);
+            tab4_.add(prompt + i, (long_ctx && i >= recent_cut) ? 2u : 1u);
         }
         for (std::size_t i = 0; i + 8u < len; ++i) {
-            tab8_.add(prompt + i);
+            tab8_.add(prompt + i, (long_ctx && i >= recent_cut) ? 2u : 1u);
         }
         for (std::size_t i = 0; i + 12u < len; ++i) {
-            tab12_.add(prompt + i);
+            tab12_.add(prompt + i, (long_ctx && i >= recent_cut) ? 2u : 1u);
+        }
+        for (std::size_t i = 0; i + 16u < len; ++i) {
+            tab16_.add(prompt + i, (long_ctx && i >= recent_cut) ? 2u : 1u);
         }
     }
 
@@ -451,10 +519,12 @@ public:
         else if (think_close_ >= 0 && tok == think_close_) in_think_ = false;
         hist_.push_back(tok);
         const std::size_t sz = hist_.size();
-        if (sz >= 4u)  tab3_.add(hist_.data() + (sz - 4u));
-        if (sz >= 5u)  tab4_.add(hist_.data() + (sz - 5u));
-        if (sz >= 9u)  tab8_.add(hist_.data() + (sz - 9u));
-        if (sz >= 13u) tab12_.add(hist_.data() + (sz - 13u));
+        const std::uint16_t w = (sz > 8192u) ? 2u : 1u;
+        if (sz >= 4u)  tab3_.add(hist_.data() + (sz - 4u), w);
+        if (sz >= 5u)  tab4_.add(hist_.data() + (sz - 5u), w);
+        if (sz >= 9u)  tab8_.add(hist_.data() + (sz - 9u), w);
+        if (sz >= 13u) tab12_.add(hist_.data() + (sz - 13u), w);
+        if (sz >= 17u) tab16_.add(hist_.data() + (sz - 17u), w);
     }
 
     std::uint32_t draft_extensions(
@@ -465,21 +535,26 @@ public:
     {
         if (in_think_ || max_extra == 0u || !out_ext || hist_.size() < 3u) return 0u;
         const std::size_t hsz = hist_.size();
+        const llama_token p16_d1 = (hsz >= 16u) ? tab16_.get(hist_.data() + (hsz - 16u)) : -1;
         const llama_token p12_d1 = (hsz >= 12u) ? tab12_.get(hist_.data() + (hsz - 12u)) : -1;
         const llama_token p8_d1  = (hsz >= 8u)  ? tab8_.get(hist_.data()  + (hsz - 8u))  : -1;
         const llama_token p4_d1  = (hsz >= 4u)  ? tab4_.get(hist_.data()  + (hsz - 4u))  : -1;
         const llama_token p3_d1  = tab3_.get(hist_.data() + (hsz - 3u));
-        const bool strong_d1     = (p12_d1 == d_1) || (p8_d1 == d_1 && margin_1 >= 2.2f) || (p4_d1 == d_1 && margin_1 >= 2.2f);
+        const bool strong_d1     = (p16_d1 == d_1) || (p12_d1 == d_1) ||
+                                   (p8_d1 == d_1 && margin_1 >= 2.1f) || (p4_d1 == d_1 && margin_1 >= 2.2f);
         const bool consensus_d1  = strong_d1 || (p3_d1 == d_1 && margin_1 >= 2.6f);
         if (!consensus_d1) return 0u;
 
-        const std::size_t base_keep = std::min<std::size_t>(12u, hsz);
-        llama_token tail[15]{};
+        const std::size_t base_keep = std::min<std::size_t>(16u, hsz);
+        llama_token tail[19]{};
         std::memcpy(tail, hist_.data() + (hsz - base_keep), base_keep * sizeof(llama_token));
         std::size_t tlen = base_keep;
         tail[tlen++] = d_1; // tlen >= 4 guaranteed because hsz >= 3
 
-        llama_token d_2 = (tlen >= 12u) ? tab12_.get(tail + (tlen - 12u)) : -1;
+        llama_token d_2 = (tlen >= 16u) ? tab16_.get(tail + (tlen - 16u)) : -1;
+        if (d_2 < 0 && tlen >= 12u) {
+            d_2 = tab12_.get(tail + (tlen - 12u));
+        }
         if (d_2 < 0 && tlen >= 8u) {
             d_2 = tab8_.get(tail + (tlen - 8u));
         }
@@ -491,7 +566,10 @@ public:
         if (max_extra < 2u || (!strong_d1 && margin_1 < 3.2f)) return 1u;
 
         tail[tlen++] = d_2;
-        llama_token d_3 = (tlen >= 12u) ? tab12_.get(tail + (tlen - 12u)) : -1;
+        llama_token d_3 = (tlen >= 16u) ? tab16_.get(tail + (tlen - 16u)) : -1;
+        if (d_3 < 0 && tlen >= 12u) {
+            d_3 = tab12_.get(tail + (tlen - 12u));
+        }
         if (d_3 < 0 && tlen >= 8u) {
             d_3 = tab8_.get(tail + (tlen - 8u));
         }
@@ -509,21 +587,25 @@ public:
         float margin_2,
         float req_m2) const noexcept
     {
-        if (in_think_ || hist_.size() < 7u || margin_2 < req_m2 + 0.5f) return -1;
+        if (in_think_ || hist_.size() < 7u || margin_2 < req_m2 + 0.4f) return -1;
         const std::size_t hsz = hist_.size();
-        const std::size_t base_keep = std::min<std::size_t>(11u, hsz);
-        llama_token tail[14]{};
+        const std::size_t base_keep = std::min<std::size_t>(15u, hsz);
+        llama_token tail[18]{};
         std::memcpy(tail, hist_.data() + (hsz - base_keep), base_keep * sizeof(llama_token));
         std::size_t tlen = base_keep;
         tail[tlen++] = d_1; // tlen >= 8 guaranteed because hsz >= 7
 
         // Require neural-ngram consensus on d_2 (MTP2 and N-gram table both confirm verbatim span) before extending d_3!
+        const llama_token p16_d2 = (tlen >= 16u) ? tab16_.get(tail + (tlen - 16u)) : -1;
         const llama_token p12_d2 = (tlen >= 12u) ? tab12_.get(tail + (tlen - 12u)) : -1;
         const llama_token p8_d2  = (tlen >= 8u)  ? tab8_.get(tail + (tlen - 8u))  : -1;
-        if (p12_d2 != d_2 && p8_d2 != d_2) return -1;
+        if (p16_d2 != d_2 && p12_d2 != d_2 && p8_d2 != d_2) return -1;
 
         tail[tlen++] = d_2;
-        llama_token d_3 = (tlen >= 12u) ? tab12_.get(tail + (tlen - 12u)) : -1;
+        llama_token d_3 = (tlen >= 16u) ? tab16_.get(tail + (tlen - 16u)) : -1;
+        if (d_3 < 0 && tlen >= 12u) {
+            d_3 = tab12_.get(tail + (tlen - 12u));
+        }
         if (d_3 < 0 && tlen >= 8u) {
             d_3 = tab8_.get(tail + (tlen - 8u));
         }
@@ -583,6 +665,11 @@ public:
     std::vector<float> h_dft_scratch_;
     std::vector<std::uint8_t> recr_meta_;
     std::size_t recr_meta_size_ = 0;
+    std::uint32_t dft_ubatch_ = 256u;
+    static constexpr std::size_t kMaxDeferredPrefillTokens = 2048u;
+    std::vector<llama_token> deferred_tokens_;
+    std::vector<float> deferred_h_;
+    llama_pos deferred_start_pos_ = -1;
     llama_pos synced_pos_ = -1;
     float mtp2_ema_ = 0.76f;
     float ngram_ema_ = 0.80f;
@@ -610,6 +697,9 @@ public:
         model_ = nullptr;
         vocab_ = nullptr;
         synced_pos_ = -1;
+        deferred_start_pos_ = -1;
+        deferred_tokens_.clear();
+        deferred_h_.clear();
         shortlist_base_uploaded_ = false;
         shortlist_canary_checked_ = false;
         shortlist_canary_ok_ = false;
@@ -618,7 +708,8 @@ public:
     }
 
     bool init(llama_model * model, llama_context * ctx_tgt,
-              std::uint32_t n_ctx, std::uint32_t prefill_tokens, bool enable_cfg) noexcept {
+              std::uint32_t n_ctx, std::uint32_t prefill_tokens, bool enable_cfg,
+              bool kv_q8 = false) noexcept {
         stats_.configured = enable_cfg;
         if (!enable_cfg || !model || !ctx_tgt) return false;
 #if __has_include("llama-ext.h")
@@ -628,11 +719,12 @@ public:
         const int nv = vocab ? llama_vocab_n_tokens(vocab) : 0;
         if (embd_out <= 0 || nv <= 0) return false;
         try {
+            const std::uint32_t dft_ub = std::clamp<std::uint32_t>(prefill_tokens, 1u, 256u);
             auto dft_params = llama_context_default_params();
             dft_params.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
             dft_params.n_ctx = n_ctx;
-            dft_params.n_batch = std::max<std::uint32_t>(prefill_tokens, 256u);
-            dft_params.n_ubatch = prefill_tokens;
+            dft_params.n_batch = 256u;
+            dft_params.n_ubatch = dft_ub;
             dft_params.n_seq_max = 1;
             dft_params.n_rs_seq = 0;
             dft_params.n_outputs_max = 2u;
@@ -642,7 +734,7 @@ public:
             dft_params.op_offload = true;
             dft_params.moe_cache_size = 0;
             dft_params.no_perf = false;
-            dft_params.type_k = dft_params.type_v = GGML_TYPE_F16;
+            dft_params.type_k = dft_params.type_v = kv_q8 ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;
             dft_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
 
             ctx_dft_ = llama_init_from_model(model, dft_params);
@@ -661,11 +753,15 @@ public:
             vocab_ = vocab;
             n_embd_out_ = static_cast<std::size_t>(embd_out);
             n_vocab_ = nv;
+            dft_ubatch_ = dft_ub;
             pending_h_.assign(n_embd_out_, 0.0f);
             for (auto & hs : h_scratch_) {
                 hs.assign(n_embd_out_, 0.0f);
             }
             h_dft_scratch_.assign(n_embd_out_, 0.0f);
+            deferred_tokens_.clear();
+            deferred_h_.clear();
+            deferred_start_pos_ = -1;
             recr_meta_.reserve(8192u);
             synced_pos_ = -1;
             mtp2_ema_ = 0.76f;
@@ -690,63 +786,158 @@ public:
 #else
         (void)n_ctx;
         (void)prefill_tokens;
+        (void)kv_q8;
         return false;
 #endif
     }
 
     bool active() const noexcept { return stats_.active && ctx_dft_ != nullptr; }
-    bool is_synced_at(llama_pos pos) const noexcept { return active() && synced_pos_ == pos; }
-    void mark_unsynced() noexcept { synced_pos_ = -1; }
+    bool is_synced_at(llama_pos pos) const noexcept {
+        return active() && deferred_tokens_.empty() && synced_pos_ == pos;
+    }
+    void mark_unsynced() noexcept {
+        synced_pos_ = -1;
+        deferred_start_pos_ = -1;
+        deferred_tokens_.clear();
+        deferred_h_.clear();
+    }
 
     void reset_for_fresh_prompt() noexcept {
         if (!active()) return;
+        deferred_start_pos_ = -1;
+        deferred_tokens_.clear();
+        deferred_h_.clear();
         llama_memory_clear(llama_get_memory(ctx_dft_), true);
         std::fill(pending_h_.begin(), pending_h_.end(), 0.0f);
         synced_pos_ = 0;
     }
 
-    bool on_target_prefill_chunk(const llama_token * tokens, std::uint32_t count, llama_pos pos) noexcept {
+    bool flush_deferred_prefill() noexcept {
 #if __has_include("llama-ext.h")
-        if (!active() || !tokens || count == 0 || synced_pos_ != pos) {
-            synced_pos_ = -1;
+        if (!active()) return false;
+        if (deferred_tokens_.empty()) return synced_pos_ >= 0;
+        const std::size_t total = deferred_tokens_.size();
+        if (deferred_start_pos_ < 0 || deferred_h_.size() != total * n_embd_out_) {
+            mark_unsynced();
+            return false;
+        }
+        const std::size_t step_cap = std::max<std::size_t>(1u, std::min<std::size_t>(dft_ubatch_, 256u));
+        for (std::size_t off = 0u; off < total; off += step_cap) {
+            const std::uint32_t sub_n = static_cast<std::uint32_t>(std::min<std::size_t>(step_cap, total - off));
+            llama_batch_ext_clear(batch_dft_);
+            for (std::uint32_t k = 0u; k < sub_n; ++k) {
+                const int32_t idx = llama_batch_ext_add_token(batch_dft_, 0, deferred_tokens_[off + k]);
+                const llama_pos p = deferred_start_pos_ + llama_pos(off + k);
+                const float * h_row = deferred_h_.data() + (off + k) * n_embd_out_;
+                const llama_embd embd_st{ h_row, 1u, n_embd_out_ };
+                if (idx < 0 ||
+                    !llama_batch_ext_set_pos(batch_dft_, idx, &p) ||
+                    !llama_batch_ext_set_output_logits(batch_dft_, idx, false) ||
+                    !llama_batch_ext_set_embd_state(batch_dft_, idx, embd_st)) {
+                    mark_unsynced();
+                    return false;
+                }
+            }
+            if (llama_process(ctx_dft_, LLAMA_PROCESS_TYPE_DECODE, batch_dft_) != 0) {
+                mark_unsynced();
+                return false;
+            }
+        }
+        llama_synchronize(ctx_dft_);
+        synced_pos_ = deferred_start_pos_ + llama_pos(total);
+        deferred_start_pos_ = -1;
+        deferred_tokens_.clear();
+        deferred_h_.clear();
+        return true;
+#else
+        return false;
+#endif
+    }
+
+    bool queue_target_prefill_chunk(const llama_token * tokens, std::uint32_t count, llama_pos pos) noexcept {
+#if __has_include("llama-ext.h")
+        const llama_pos expected = deferred_tokens_.empty()
+            ? synced_pos_
+            : (deferred_start_pos_ + llama_pos(deferred_tokens_.size()));
+        if (!active() || !tokens || count == 0 || expected < 0 || expected != pos) {
+            mark_unsynced();
             return false;
         }
         const float * h_tgt = llama_get_embeddings_nextn(ctx_tgt_);
         if (!h_tgt) {
-            synced_pos_ = -1;
+            mark_unsynced();
             return false;
         }
-        llama_batch_ext_clear(batch_dft_);
-        for (std::uint32_t k = 0; k < count; ++k) {
-            const int32_t idx = llama_batch_ext_add_token(batch_dft_, 0, tokens[k]);
-            const llama_pos p = pos + llama_pos(k);
-            const float * h_row = (k == 0) ? pending_h_.data() : (h_tgt + std::size_t(k - 1) * n_embd_out_);
-            const llama_embd embd_st{ h_row, 1u, n_embd_out_ };
-            if (idx < 0 ||
-                !llama_batch_ext_set_pos(batch_dft_, idx, &p) ||
-                !llama_batch_ext_set_output_logits(batch_dft_, idx, false) ||
-                !llama_batch_ext_set_embd_state(batch_dft_, idx, embd_st)) {
-                synced_pos_ = -1;
-                return false;
+        try {
+            if (deferred_tokens_.empty()) {
+                deferred_start_pos_ = pos;
+                deferred_tokens_.reserve(std::min<std::size_t>(kMaxDeferredPrefillTokens, std::size_t(count) * 4u));
+                deferred_h_.reserve(std::min<std::size_t>(kMaxDeferredPrefillTokens, std::size_t(count) * 4u) * n_embd_out_);
             }
-        }
-        if (llama_process(ctx_dft_, LLAMA_PROCESS_TYPE_DECODE, batch_dft_) != 0) {
-            synced_pos_ = -1;
+            const std::size_t old_n = deferred_tokens_.size();
+            deferred_tokens_.insert(deferred_tokens_.end(), tokens, tokens + count);
+            deferred_h_.resize((old_n + count) * n_embd_out_);
+            std::memcpy(deferred_h_.data() + old_n * n_embd_out_, pending_h_.data(), n_embd_out_ * sizeof(float));
+            if (count > 1u) {
+                std::memcpy(
+                    deferred_h_.data() + (old_n + 1u) * n_embd_out_,
+                    h_tgt,
+                    std::size_t(count - 1u) * n_embd_out_ * sizeof(float));
+            }
+            std::memcpy(pending_h_.data(), h_tgt + std::size_t(count - 1u) * n_embd_out_, n_embd_out_ * sizeof(float));
+            if (deferred_tokens_.size() >= kMaxDeferredPrefillTokens) {
+                return flush_deferred_prefill();
+            }
+            return true;
+        } catch (...) {
+            mark_unsynced();
             return false;
         }
-        llama_synchronize(ctx_dft_);
-        std::memcpy(pending_h_.data(), h_tgt + std::size_t(count - 1) * n_embd_out_, n_embd_out_ * sizeof(float));
-        synced_pos_ = pos + llama_pos(count);
-        return true;
 #else
         (void)tokens; (void)count; (void)pos;
         return false;
 #endif
     }
 
+    bool on_target_prefill_chunk(const llama_token * tokens, std::uint32_t count, llama_pos pos) noexcept {
+        return queue_target_prefill_chunk(tokens, count, pos) && flush_deferred_prefill();
+    }
+
+    std::size_t pending_state_size(llama_pos expected_pos) noexcept {
+        (void)flush_deferred_prefill();
+        if (!is_synced_at(expected_pos) || expected_pos <= 0) return 0u;
+        try {
+            return llama_state_seq_get_size_ext(ctx_dft_, 0, LLAMA_STATE_SEQ_FLAGS_NONE);
+        } catch (...) {
+            return 0u;
+        }
+    }
+
+    bool capture_slot_inline(std::uint8_t * dst_buf, std::size_t dst_cap, std::size_t * out_got,
+                             std::vector<float> & out_h, llama_pos expected_pos) noexcept {
+        if (out_got) *out_got = 0u;
+        out_h.clear();
+        (void)flush_deferred_prefill();
+        if (!dst_buf || dst_cap == 0u || !is_synced_at(expected_pos) || expected_pos <= 0) return false;
+        try {
+            const std::size_t sz = llama_state_seq_get_size_ext(ctx_dft_, 0, LLAMA_STATE_SEQ_FLAGS_NONE);
+            if (sz == 0u || sz > dst_cap) return false;
+            const std::size_t got = llama_state_seq_get_data_ext(ctx_dft_, dst_buf, sz, 0, LLAMA_STATE_SEQ_FLAGS_NONE);
+            llama_synchronize(ctx_dft_);
+            if (got != sz) return false;
+            out_h = pending_h_;
+            if (out_got) *out_got = got;
+            return true;
+        } catch (...) {
+            out_h.clear();
+            return false;
+        }
+    }
+
     void capture_slot(std::vector<std::uint8_t> & out_state, std::vector<float> & out_h, llama_pos expected_pos) noexcept {
         out_state.clear();
         out_h.clear();
+        (void)flush_deferred_prefill();
         if (!is_synced_at(expected_pos) || expected_pos <= 0) return;
         try {
             const std::size_t sz = llama_state_seq_get_size_ext(ctx_dft_, 0, LLAMA_STATE_SEQ_FLAGS_NONE);
@@ -756,7 +947,7 @@ public:
             const std::uint64_t flex_avail = query_available_flexible_bytes();
             const std::size_t old_cap = out_state.capacity();
             if (sz > old_cap &&
-                (direct_avail < (sz - old_cap) + (1056ull << 20) || flex_avail < (272ull << 20))) {
+                (direct_avail < (1024ull << 20) || flex_avail < (sz - old_cap) + (266ull << 20))) {
                 std::vector<std::uint8_t>().swap(out_state);
                 return;
             }
@@ -775,18 +966,22 @@ public:
         }
     }
 
-    bool restore_slot(const std::vector<std::uint8_t> & in_state, const std::vector<float> & in_h, llama_pos restored_pos) noexcept {
+    bool restore_slot_bytes(const std::uint8_t * in_ptr, std::size_t in_sz,
+                            const std::vector<float> & in_h, llama_pos restored_pos) noexcept {
         if (!active()) return false;
-        if (in_state.empty() || in_h.size() != n_embd_out_ || restored_pos <= 0) {
+        deferred_start_pos_ = -1;
+        deferred_tokens_.clear();
+        deferred_h_.clear();
+        if (!in_ptr || in_sz == 0u || in_h.size() != n_embd_out_ || restored_pos <= 0) {
             mark_unsynced();
             return false;
         }
         try {
             const auto mem = llama_get_memory(ctx_dft_);
             llama_memory_clear(mem, true);
-            const std::size_t got = llama_state_seq_set_data_ext(ctx_dft_, in_state.data(), in_state.size(), 0, LLAMA_STATE_SEQ_FLAGS_NONE);
+            const std::size_t got = llama_state_seq_set_data_ext(ctx_dft_, in_ptr, in_sz, 0, LLAMA_STATE_SEQ_FLAGS_NONE);
             llama_synchronize(ctx_dft_);
-            if (got != in_state.size() || llama_memory_seq_pos_max(mem, 0) != restored_pos - 1) {
+            if (got != in_sz || llama_memory_seq_pos_max(mem, 0) != restored_pos - 1) {
                 llama_memory_clear(mem, true);
                 mark_unsynced();
                 return false;
@@ -798,6 +993,10 @@ public:
             mark_unsynced();
             return false;
         }
+    }
+
+    bool restore_slot(const std::vector<std::uint8_t> & in_state, const std::vector<float> & in_h, llama_pos restored_pos) noexcept {
+        return restore_slot_bytes(in_state.empty() ? nullptr : in_state.data(), in_state.size(), in_h, restored_pos);
     }
 
     bool snapshot_target_recurrent() noexcept {
@@ -1294,26 +1493,34 @@ struct PrefixCacheHelper {
     };
 
     std::array<qwen_api_opt::PrefixSlot, kMaxSlots> slots_{};
-    void configure_context_sizing(std::uint32_t n_ctx) noexcept {
+    bool kv_q8_ = false;
+    void configure_context_sizing(std::uint32_t n_ctx, bool kv_q8 = false) noexcept {
+        kv_q8_ = kv_q8;
         if (n_ctx <= 4096u) {
             slots_[0].state_buf.set_large_sizing(152u << 20, 2u << 20);
             slots_[1].state_buf.set_large_sizing(112u << 20, 2u << 20);
             slots_[2].state_buf.set_large_sizing(92u << 20, 2u << 20);
             slots_[3].state_buf.set_large_sizing(80u << 20, 2u << 20);
         } else {
-            const std::size_t trunk_kv_mib = (std::size_t(n_ctx) * 20ull + 1023ull) / 1024ull;
-            const std::size_t slot0_mib = (71ull + trunk_kv_mib + 1ull) & ~std::size_t(1ull);
+            const std::size_t trunk_kv_mib =
+                (std::size_t(n_ctx) * (kv_q8 ? 11ull : 20ull) + 1023ull) / 1024ull;
+            const std::size_t qsa_idx_mib =
+                (std::size_t(n_ctx) * 3ull + 1023ull) / 1024ull;
+            const std::size_t mtp_slot_mib =
+                (std::size_t(n_ctx) * (kv_q8 ? 3ull : 5ull) + 2047ull) / 2048ull;
+            const std::size_t slot0_mib =
+                (76ull + trunk_kv_mib + qsa_idx_mib + mtp_slot_mib + 1ull) & ~std::size_t(1ull);
             slots_[0].state_buf.set_large_sizing(slot0_mib << 20, 2u << 20);
-            slots_[1].state_buf.set_large_sizing(68u << 20, 2u << 20);
-            slots_[2].state_buf.set_large_sizing(64u << 20, 2u << 20);
-            slots_[3].state_buf.set_large_sizing(64u << 20, 2u << 20);
+            slots_[1].state_buf.set_large_sizing(124u << 20, 2u << 20);
+            slots_[2].state_buf.set_large_sizing(0u, 2u << 20);
+            slots_[3].state_buf.set_large_sizing(0u, 2u << 20);
         }
     }
     PrefixCacheHelper() noexcept {
-        configure_context_sizing(4096u);
+        configure_context_sizing(4096u, false);
     }
     static bool relocate_slot_contents(qwen_api_opt::PrefixSlot & src, qwen_api_opt::PrefixSlot & dst) noexcept {
-        if (!src.valid || src.state_size == 0 || !src.state_buf.data()) return false;
+        if (!src.valid || src.state_size == 0 || !src.state_buf.data() || dst.state_buf.large_floor() == 0) return false;
         const std::size_t bytes = src.total_used_bytes();
         if (bytes == 0 || (bytes > (64u << 20) && bytes > dst.state_buf.large_floor())) return false;
         if (!dst.state_buf.ensure(bytes, kMinDirectReserveBytes)) return false;
@@ -1328,6 +1535,8 @@ struct PrefixCacheHelper {
         dst.state_size = src.state_size;
         dst.logits_offset = src.logits_offset;
         dst.logits_count = src.logits_count;
+        dst.mtp_offset = src.mtp_offset;
+        dst.mtp_size = src.mtp_size;
         dst.has_logits = src.has_logits;
         dst.canonical_32 = src.canonical_32;
         dst.ssd_persisted = src.ssd_persisted;
@@ -1388,6 +1597,7 @@ struct PrefixCacheHelper {
 
     bool ssd_enabled_ = false;
     bool ssd_spill_on_evict_ = false;
+    bool ssd_kv_q8_ = false;
     std::string ssd_dir_;
     std::uint32_t ssd_n_ctx_ = 0;
     std::uint32_t ssd_canon_chunk_ = 128;
@@ -1649,10 +1859,12 @@ struct PrefixCacheHelper {
     }
 
     void configure_ssd_store(const std::string & dir, bool enabled, std::uint32_t n_ctx,
-                             std::uint32_t canon_chunk = 128u, bool spill_on_evict = false) noexcept {
-        configure_context_sizing(n_ctx);
+                             std::uint32_t canon_chunk = 128u, bool spill_on_evict = false,
+                             bool kv_q8 = false) noexcept {
+        configure_context_sizing(n_ctx, kv_q8);
         ssd_enabled_ = enabled && !dir.empty();
         ssd_spill_on_evict_ = spill_on_evict;
+        ssd_kv_q8_ = kv_q8;
         ssd_dir_ = dir;
         ssd_n_ctx_ = n_ctx;
         ssd_canon_chunk_ = canon_chunk;
@@ -1674,6 +1886,7 @@ struct PrefixCacheHelper {
             if (!rs.read(&hdr, sizeof(hdr)) ||
                 std::memcmp(hdr.magic, kSsdPrefixMagic, 8) != 0 ||
                 hdr.version != 1u ||
+                (((hdr.reserved0 & 2u) != 0u) != ssd_kv_q8_) ||
                 hdr.n_ctx != ssd_n_ctx_ ||
                 hdr.canon_chunk != ssd_canon_chunk_ ||
                 hdr.token_count == 0u || hdr.token_count > ssd_n_ctx_ ||
@@ -1720,7 +1933,7 @@ struct PrefixCacheHelper {
         std::size_t target_idx = kMaxSsdSlots;
         for (std::size_t i = 0; i < kMaxSsdSlots; ++i) {
             if (ssd_index_[i].valid && ssd_index_[i].tokens == slot.tokens) {
-                const bool slot_has_mtp = (!slot.mtp_state.empty() && !slot.mtp_pending_h.empty());
+                const bool slot_has_mtp = (slot.mtp_bytes() > 0u && !slot.mtp_pending_h.empty());
                 if ((ssd_index_[i].has_logits || !slot.has_logits) &&
                     (ssd_index_[i].canonical_32 || !slot.canonical_32) &&
                     (ssd_index_[i].has_mtp || !slot_has_mtp)) {
@@ -1750,10 +1963,12 @@ struct PrefixCacheHelper {
 
         const std::size_t lg_bytes = slot.has_logits ? (slot.logits_count * sizeof(float)) : 0u;
         const std::uint8_t * lg_ptr = (lg_bytes > 0 && slot.logits_data()) ? slot.logits_data() : nullptr;
-        const bool write_mtp = (!slot.mtp_state.empty() && !slot.mtp_pending_h.empty() &&
-                                slot.mtp_state.size() <= (96ull << 20) && slot.mtp_pending_h.size() <= 65536u);
+        const std::uint8_t * mtp_ptr = slot.mtp_data();
+        const std::size_t mtp_len = slot.mtp_bytes();
+        const bool write_mtp = (mtp_ptr != nullptr && mtp_len > 0u && !slot.mtp_pending_h.empty() &&
+                                mtp_len <= (96ull << 20) && slot.mtp_pending_h.size() <= 65536u);
         const std::uint64_t mtp_trl[2] = {
-            write_mtp ? static_cast<std::uint64_t>(slot.mtp_state.size()) : 0ull,
+            write_mtp ? static_cast<std::uint64_t>(mtp_len) : 0ull,
             write_mtp ? static_cast<std::uint64_t>(slot.mtp_pending_h.size()) : 0ull,
         };
 
@@ -1763,7 +1978,7 @@ struct PrefixCacheHelper {
         hdr.kind = slot.kind;
         hdr.has_logits = (lg_ptr != nullptr) ? 1u : 0u;
         hdr.canonical_32 = slot.canonical_32 ? 1u : 0u;
-        hdr.reserved0 = write_mtp ? 1u : 0u;
+        hdr.reserved0 = static_cast<std::uint8_t>((write_mtp ? 1u : 0u) | (ssd_kv_q8_ ? 2u : 0u));
         hdr.n_ctx = ssd_n_ctx_;
         hdr.canon_chunk = ssd_canon_chunk_;
         hdr.min_pos = slot.min_pos;
@@ -1789,7 +2004,7 @@ struct PrefixCacheHelper {
             (lg_ptr == nullptr || ws.write(lg_ptr, lg_bytes)) &&
             (!write_mtp || (
                 ws.write(mtp_trl, sizeof(mtp_trl)) &&
-                ws.write(slot.mtp_state.data(), slot.mtp_state.size()) &&
+                ws.write(mtp_ptr, mtp_len) &&
                 ws.write(slot.mtp_pending_h.data(), slot.mtp_pending_h.size() * sizeof(float)))) &&
             ws.finish_and_close();
         if (!ok) {
@@ -1844,6 +2059,7 @@ struct PrefixCacheHelper {
             int best_unalloc = -1;
             for (std::size_t i = 0; i < kMaxSlots; ++i) {
                 if (!slots_[i].valid && slots_[i].state_buf.capacity() == 0 &&
+                    slots_[i].state_buf.large_floor() > 0 &&
                     (total_need <= (64u << 20) || slots_[i].state_buf.large_floor() >= total_need)) {
                     if (best_unalloc < 0 ||
                         slots_[i].state_buf.large_floor() < slots_[std::size_t(best_unalloc)].state_buf.large_floor()) {
@@ -2034,6 +2250,8 @@ struct PrefixCacheHelper {
         slot.ssd_persisted = false;
         slot.logits_offset = 0;
         slot.logits_count = 0;
+        slot.mtp_offset = 0;
+        slot.mtp_size = 0;
         int vocab_i = 0;
         std::size_t lg_bytes = 0;
         const std::size_t lg_off = (sz + 63u) & ~std::size_t(63u);
@@ -2045,11 +2263,20 @@ struct PrefixCacheHelper {
             }
             lg_bytes = std::size_t(vocab_i) * sizeof(float);
         }
-        const std::size_t total_need = save_logits ? (lg_off + lg_bytes) : sz;
-        if ((total_need > (64u << 20) && total_need > slot.state_buf.large_floor()) ||
-            !slot.state_buf.ensure(total_need, kMinDirectReserveBytes)) {
-            slot.invalidate();
-            return false;
+        const std::size_t base_need = save_logits ? (lg_off + lg_bytes) : sz;
+        const std::size_t mtp_sz = mtp_ ? mtp_->pending_state_size(llama_pos(pos_len)) : 0u;
+        const std::size_t mtp_off = (base_need + 63u) & ~std::size_t(63u);
+        const std::size_t with_mtp_need = (mtp_sz > 0u) ? (mtp_off + mtp_sz) : base_need;
+        const bool fit_inline_mtp =
+            (mtp_sz > 0u) &&
+            (with_mtp_need <= (64u << 20) || with_mtp_need <= slot.state_buf.large_floor()) &&
+            slot.state_buf.ensure(with_mtp_need, kMinDirectReserveBytes);
+        if (!fit_inline_mtp) {
+            if ((base_need > (64u << 20) && base_need > slot.state_buf.large_floor()) ||
+                !slot.state_buf.ensure(base_need, kMinDirectReserveBytes)) {
+                slot.invalidate();
+                return false;
+            }
         }
         if (save_logits) {
             const float * lg = engine.effective_logits();
@@ -2057,10 +2284,13 @@ struct PrefixCacheHelper {
                 slot.invalidate();
                 return false;
             }
-            for (int i = 0; i < vocab_i; ++i) {
-                if (!std::isfinite(lg[i])) {
-                    slot.invalidate();
-                    return false;
+            llama_token pkt_tok = 0;
+            if (!qwen_api_opt::MtpSpeculativeDecoder::try_decode_gpu_argmax_packet(lg, vocab_i, &pkt_tok, nullptr)) {
+                for (int i = 0; i < vocab_i; ++i) {
+                    if (!std::isfinite(lg[i])) {
+                        slot.invalidate();
+                        return false;
+                    }
                 }
             }
             std::memcpy(slot.state_buf.data() + lg_off, lg, lg_bytes);
@@ -2092,7 +2322,17 @@ struct PrefixCacheHelper {
         slot.kind = kind;
         slot.last_used = ++lru_tick_;
         if (mtp_) {
-            mtp_->capture_slot(slot.mtp_state, slot.mtp_pending_h, llama_pos(pos_len));
+            if (fit_inline_mtp) {
+                std::vector<std::uint8_t>().swap(slot.mtp_state);
+                std::size_t got_mtp = 0u;
+                if (mtp_->capture_slot_inline(slot.state_buf.data() + mtp_off, mtp_sz, &got_mtp, slot.mtp_pending_h, llama_pos(pos_len)) &&
+                    got_mtp == mtp_sz) {
+                    slot.mtp_offset = mtp_off;
+                    slot.mtp_size = got_mtp;
+                }
+            } else {
+                mtp_->capture_slot(slot.mtp_state, slot.mtp_pending_h, llama_pos(pos_len));
+            }
         }
         slot.valid = true;
         ++stats.captures;
@@ -2108,7 +2348,9 @@ struct PrefixCacheHelper {
 
         const std::size_t raw_sz = llama_state_seq_get_size_ext(engine.context_, 0, LLAMA_STATE_SEQ_FLAGS_NONE);
         const std::size_t est_lg = save_logits ? (std::size_t(std::max(0, llama_vocab_n_tokens(engine.vocabulary_))) * sizeof(float)) : 0u;
-        const std::size_t need_cap = save_logits ? (((raw_sz + 63u) & ~std::size_t(63u)) + est_lg) : raw_sz;
+        const std::size_t base_cap = save_logits ? (((raw_sz + 63u) & ~std::size_t(63u)) + est_lg) : raw_sz;
+        const std::size_t est_mtp = mtp_ ? mtp_->pending_state_size(llama_pos(pos_len)) : 0u;
+        const std::size_t need_cap = (est_mtp > 0u) ? (((base_cap + 63u) & ~std::size_t(63u)) + est_mtp) : base_cap;
 
         for (std::size_t i = 0; i < kMaxSlots; ++i) {
             auto & s = slots_[i];
@@ -2145,6 +2387,7 @@ struct PrefixCacheHelper {
         int best_unalloc = -1;
         for (std::size_t i = 0; i < kMaxSlots; ++i) {
             if (!slots_[i].valid && slots_[i].state_buf.capacity() == 0 &&
+                slots_[i].state_buf.large_floor() > 0 &&
                 (need_cap <= (64u << 20) || slots_[i].state_buf.large_floor() >= need_cap)) {
                 if (best_unalloc < 0 ||
                     slots_[i].state_buf.large_floor() < slots_[std::size_t(best_unalloc)].state_buf.large_floor()) {
@@ -2289,7 +2532,7 @@ struct PrefixCacheHelper {
         }
         slot.last_used = ++lru_tick_;
         if (mtp_) {
-            (void)mtp_->restore_slot(slot.mtp_state, slot.mtp_pending_h, llama_pos(slot.tokens.size()));
+            (void)mtp_->restore_slot_bytes(slot.mtp_data(), slot.mtp_bytes(), slot.mtp_pending_h, llama_pos(slot.tokens.size()));
         }
         stats.last_restore_ms = double(profile_elapsed_ns(t0)) / 1e6;
         return true;
@@ -2490,6 +2733,23 @@ struct PrefixCacheHelper {
                     }
                 }
             }
+            // In >4K (32K) mode, only slots_[0] holds states larger than slots_[1] (116 MiB).
+            // When both snap_pos and tail_canon_pos exceed slots_[1], skip the redundant intermediate
+            // snap_pos capture so we save a multi-hundred-MiB state serialize and advance slots_[0] directly to tail_canon_pos!
+            if (context_tokens > 4096u && want_prefix_capture && want_tail_capture) {
+                const std::size_t est_snap_mib =
+                    71ull + (snap_pos * (kv_q8_ ? 16ull : 26ull) + 1023ull) / 1024ull;
+                if ((est_snap_mib << 20) > slots_[1].state_buf.large_floor()) {
+                    want_prefix_capture = false;
+                }
+            }
+
+            const bool track_prefill_topic = (prompt_len > cur_pos + 64u);
+#if defined(__ELF__)
+            if (track_prefill_topic && qwen_app_moe_begin_prefill_topic) {
+                qwen_app_moe_begin_prefill_topic();
+            }
+#endif
 
             engine.inside_prefill_ = true;
             for (std::size_t i = std::size_t(engine.position_); i < prompt_len;) {
@@ -2511,22 +2771,38 @@ struct PrefixCacheHelper {
                     engine.process_batch(engine.prompt_.data() + i, count, engine.position_);
                 }
                 if (mtp_) {
-                    (void)mtp_->on_target_prefill_chunk(engine.prompt_.data() + i, count, engine.position_);
+                    (void)mtp_->queue_target_prefill_chunk(engine.prompt_.data() + i, count, engine.position_);
                 }
                 engine.position_ += count;
                 i += count;
                 if (want_prefix_capture && std::size_t(engine.position_) == snap_pos) {
+                    if (mtp_) (void)mtp_->flush_deferred_prefill();
                     snap_slot_idx = upsert_slot(engine, engine.prompt_.data(), snap_pos, false, 1, true, restored_slot_idx, tail_slot_idx);
                     want_prefix_capture = false;
                     engine.stage("inference_common_prefix_capture_completed");
                 }
                 if (want_tail_capture && std::size_t(engine.position_) == tail_canon_pos) {
-                    tail_slot_idx = upsert_slot(engine, engine.prompt_.data(), tail_canon_pos, false, 1, true, restored_slot_idx, snap_slot_idx);
+                    if (mtp_) (void)mtp_->flush_deferred_prefill();
+                    int avoid_snap = snap_slot_idx;
+                    if (context_tokens > 4096u && avoid_snap == 0 && slots_[0].valid &&
+                        slots_[0].tokens.size() < tail_canon_pos &&
+                        std::equal(slots_[0].tokens.begin(), slots_[0].tokens.end(), engine.prompt_.begin())) {
+                        avoid_snap = -1;
+                    }
+                    tail_slot_idx = upsert_slot(engine, engine.prompt_.data(), tail_canon_pos, false, 1, true, restored_slot_idx, avoid_snap);
                     want_tail_capture = false;
                     engine.stage("inference_common_prefix_capture_completed");
                 }
             }
+            if (mtp_) {
+                (void)mtp_->flush_deferred_prefill();
+            }
             engine.inside_prefill_ = false;
+#if defined(__ELF__)
+            if (track_prefill_topic && qwen_app_moe_handoff_prefill_topic) {
+                (void)qwen_app_moe_handoff_prefill_topic();
+            }
+#endif
 
             const bool full_canon_32 = cur_canonical_32 && ((prompt_len % chunk) == 0) && is_kpool_aligned(prompt_len);
             active_full_idx_ = upsert_slot(

@@ -927,7 +927,7 @@ void __wrap__Z15ggml_vk_mul_matP23ggml_backend_vk_contextRNSt3__110shared_ptrI17
     ggml_tensor * src0 = dst ? dst->src[0] : nullptr;
     ggml_tensor * src1 = dst ? dst->src[1] : nullptr;
     if (ctx && ctx->num_additional_fused_ops == 0 && dst && src0 && src1 &&
-        dst->ne[1] > 32 && (dst->ne[1] % 32) == 0 && dst->ne[1] <= 256 &&
+        dst->ne[1] > 32 && (dst->ne[1] % 32) == 0 && dst->ne[1] <= 512 &&
         dst->ne[2] == 1 && dst->ne[3] == 1 &&
         src0->ne[2] == 1 && src0->ne[3] == 1 &&
         src1->ne[1] == dst->ne[1] && src1->ne[2] == 1 && src1->ne[3] == 1)
@@ -970,7 +970,7 @@ void __wrap__Z18ggml_vk_mul_mat_idP23ggml_backend_vk_contextRNSt3__110shared_ptr
     ggml_tensor * src1 = dst ? dst->src[1] : nullptr;
     ggml_tensor * src2 = dst ? dst->src[2] : nullptr;
     if (ctx && ctx->num_additional_fused_ops == 0 && dst && src0 && src1 && src2 &&
-        dst->ne[2] > 32 && (dst->ne[2] % 32) == 0 && dst->ne[2] <= 256 && dst->ne[3] == 1 &&
+        dst->ne[2] > 32 && (dst->ne[2] % 32) == 0 && dst->ne[2] <= 512 && dst->ne[3] == 1 &&
         src1->ne[2] == dst->ne[2] && src1->ne[3] == 1 &&
         src2->ne[1] == dst->ne[2] && src2->ne[2] == 1 && src2->ne[3] == 1)
     {
@@ -1016,7 +1016,7 @@ void __wrap__Z18ggml_vk_flash_attnP23ggml_backend_vk_contextRNSt3__110shared_ptr
     const ggml_tensor * mask, const ggml_tensor * sinks, ggml_tensor * dst)
 {
     if (ctx && q && k && v && mask && dst &&
-        q->ne[1] > 32 && (q->ne[1] % 32) == 0 && q->ne[1] <= 256 && q->ne[3] == 1 &&
+        q->ne[1] > 32 && (q->ne[1] % 32) == 0 && q->ne[1] <= 512 && q->ne[3] == 1 &&
         mask->ne[1] == q->ne[1] && mask->ne[2] == 1 && mask->ne[3] == 1 &&
         dst->ne[2] == q->ne[1] && dst->ne[3] == 1)
     {

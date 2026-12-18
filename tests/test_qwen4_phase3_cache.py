@@ -804,6 +804,26 @@ int main(int argc, char ** argv) {
         ng.on_emitted(42);
         for (llama_token t : {8, 9, 10, 11, 12, 13, 14, 15}) ng.on_emitted(t);
         if (ng.draft_extensions(16, 3.0f, 2u, ext) != 0u) return 102;
+        // 2-way majority recovery: when [9..16]->42 repeats, d_2=42 recovers (1u) while [10..16,42] (8 vs 43 tie) stays guarded;
+        // a second confirmation of ->43 recovers full Width-4 (2u: [42, 43])!
+        ng.on_emitted(16);
+        ng.on_emitted(42);
+        ng.on_emitted(43);
+        for (llama_token t : {8, 9, 10, 11, 12, 13, 14, 15}) ng.on_emitted(t);
+        if (ng.draft_extensions(16, 3.0f, 2u, ext) != 1u || ext[0] != 42) return 103;
+        ng.on_emitted(16);
+        ng.on_emitted(42);
+        ng.on_emitted(43);
+        for (llama_token t : {8, 9, 10, 11, 12, 13, 14, 15}) ng.on_emitted(t);
+        if (ng.draft_extensions(16, 3.0f, 2u, ext) != 2u || ext[0] != 42 || ext[1] != 43) return 111;
+
+        // 7d. 32K Q8_0 KV PrefixSlot sizing ({572, 124, 0, 0} MiB including inline Direct-RAM MTP state) & Q4PXSSD1 kv_q8 tag isolation.
+        qwen_app::PrefixCacheHelper c32_q8;
+        c32_q8.configure_context_sizing(32768u, /*kv_q8=*/true);
+        if (c32_q8.slots_[0].state_buf.large_floor() != (572ull << 20)) return 104;
+        if (c32_q8.slots_[1].state_buf.large_floor() != (124ull << 20)) return 105;
+        if (c32_q8.slots_[2].state_buf.large_floor() != 0u || c32_q8.slots_[3].state_buf.large_floor() != 0u) return 106;
+        if (c32_q8.slots_[2].state_buf.ensure(4096u, 0)) return 107;
 
         // 7c. QwenShadowPrefetchRing: background FP16 router scoring + O_DIRECT pread + zero-wait consume.
         const auto p1_q4 = scratch / "qwen4-expert-bundles/part-001.bin";
@@ -861,6 +881,30 @@ int main(int argc, char ** argv) {
         if (st_sh.shadow_prefetch_submitted < 2u || st_sh.shadow_prefetch_hits != 2u) return 100;
         // Cached expert 2 must NOT have been prefetched.
         if (qwen_shadow_try_consume_prefetched(1u, 2u, kQ4Role, d0.data(), d1.data(), d2.data())) return 101;
+
+        // Prefill bulk prefetch kick + pin_prefetched / release_pinned verification.
+        std::array<std::uint32_t, 256> pf_freq{};
+        pf_freq[8] = 90u;
+        pf_freq[5] = 45u;
+        qwen_shadow_kick_prefill_next_layer(1u, kQ4Stride, slot_map1.data(), 256u, pf_freq.data());
+        const std::uint8_t * pin_src = nullptr;
+        unsigned pin_slot = 0u;
+        bool pinned8 = false;
+        for (int spin = 0; spin < 200 && !pinned8; ++spin) {
+            pinned8 = qwen_shadow_pin_prefetched(1u, 8u, kQ4Role, &pin_src, &pin_slot);
+            if (!pinned8) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        if (!pinned8 || !pin_src || pin_src[0] != pattern_byte(1u, 8u, 0u, 0u)) return 108;
+        qwen_shadow_release_pinned(pin_slot, true);
+        bool got5_pf = false;
+        for (int spin = 0; spin < 200 && !got5_pf; ++spin) {
+            got5_pf = qwen_shadow_try_consume_prefetched(1u, 5u, kQ4Role, d0.data(), d1.data(), d2.data());
+            if (!got5_pf) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        if (!got5_pf) return 109;
+        QwenDirectBundleIoStats st_pf{};
+        qwen_direct_bundle_io_stats(&st_pf);
+        if (st_pf.prefill_prefetch_submitted < 2u || st_pf.prefill_prefetch_hits < 2u) return 110;
         __wrap_close(fd1);
     }
 
@@ -1053,6 +1097,7 @@ int main(int argc, char ** argv) {
                 "qwen_api_optim.h",
                 "llama_engine.h",
                 "model_identity_namespace.h",
+                "indexed_probation_policy.h",
                 "scheduler_slot_maps.h",
                 "uma_stream_read.h",
                 "vk_prefill_pipeline.h",
@@ -1100,7 +1145,8 @@ int main(int argc, char ** argv) {
                     builder.transform_cache_direct_bundle_io(
                         builder.transform_cache_all_hit_fastpath(raw_cache_cpp)
                     )
-                )
+                ),
+                max_batch=512,
             )
             orig_cache_path = Path(
                 next(v for k, v in remap.items() if "9ff5e9628df23bea-cache.o" in v or "9ff5e9628df23bea-cache.o" in k)
@@ -1146,7 +1192,13 @@ int main(int argc, char ** argv) {
                     "qwen_app_moe_refill_and_publish_layer",
                     "qwen_shadow_register_layer_router",
                     "qwen_shadow_kick_next_layer",
+                    "qwen_shadow_kick_prefill_next_layer",
                     "qwen_shadow_try_consume_prefetched",
+                    "qwen_shadow_pin_prefetched",
+                    "qwen_shadow_release_pinned",
+                    "qwen_app_moe_begin_prefill_topic",
+                    "qwen_app_moe_handoff_prefill_topic",
+                    "qwen_app_moe_topic_handoff_count",
                 ):
                     self.assertIn(expected_export, new_syms, f"{label} missing export {expected_export}")
 

@@ -114,6 +114,7 @@ def transform_candidate_entry(
         'extern "C" __attribute__((weak)) void qwen_checkpoint_trial_stats(std::uint64_t *);',
         'extern "C" __attribute__((weak)) void qwen_vk_begin_batched_buffer_copy() noexcept;',
         'extern "C" __attribute__((weak)) void qwen_vk_flush_batched_buffer_copy() noexcept;',
+        'extern "C" __attribute__((weak)) std::uint64_t qwen_app_moe_topic_handoff_count() noexcept;',
         "int main(int argc, char ** argv) {",
         "    const auto qwen_d2_t_main_entry = std::chrono::steady_clock::now();",
         "    bool qwen_d2_shader_cache_enabled = true;",
@@ -421,15 +422,32 @@ def transform_qwen4_candidate_entry(
     )
     out = _require_replace(
         out,
+        "        std::uint32_t configured_prefill_tokens = 256u;",
+        "        std::uint32_t configured_prefill_tokens = 512u;\n        bool qwen4_kv_q8_0 = true;",
+        "qwen4_default_prefill_512_and_kv_q8_0",
+    )
+    out = _require_replace(
+        out,
         "                    if (v >= 256 && v <= 4096) configured_n_ctx = v;",
         "                    if (v >= 256 && v <= 32768) configured_n_ctx = v;",
         "qwen4_configurable_context_tokens_32k",
     )
     out = _require_replace(
         out,
+        "                    if (pv >= 1 && pv <= 256) configured_prefill_tokens = pv;",
+        "                    if (pv >= 1 && pv <= 512) configured_prefill_tokens = pv;",
+        "qwen4_configurable_prefill_tokens_512",
+    )
+    out = _require_replace(
+        out,
         "                    if (sv >= 3072u && sv <= 3968u) target_moe_slots = sv;",
-        "                    if (sv >= 2048u && sv <= 6144u) { target_moe_slots = sv; qwen4_explicit_moe_slots = true; }",
-        "qwen4_configurable_moe_slots_range",
+        "                    if (sv >= 2048u && sv <= 6144u) { target_moe_slots = sv; qwen4_explicit_moe_slots = true; }\n"
+        "                }\n"
+        '                if (cfg_j.contains("kv_type") && cfg_j.at("kv_type").is_string()) {\n'
+        '                    const auto kvs = cfg_j.at("kv_type").get<std::string>();\n'
+        '                    if (kvs == "f16" || kvs == "fp16" || kvs == "F16" || kvs == "FP16") qwen4_kv_q8_0 = false;\n'
+        '                    else if (kvs == "q8_0" || kvs == "q8" || kvs == "Q8_0" || kvs == "Q8") qwen4_kv_q8_0 = true;',
+        "qwen4_configurable_moe_slots_and_kv_type",
     )
     out = _require_replace(
         out,
@@ -442,23 +460,40 @@ def transform_qwen4_candidate_entry(
         "        }",
         "\n".join([
             "        const bool qwen4_model_has_mtp = (model && llama_model_n_layer_nextn(model) > 0);",
-            "        const std::size_t qwen4_trunk_kv_mib = (std::size_t(configured_n_ctx) * 20ull + 1023ull) / 1024ull;",
-            "        const std::size_t qwen4_mtp_kv_mib = qwen4_model_has_mtp ? ((std::size_t(configured_n_ctx) * 2ull + 1023ull) / 1024ull) : 0ull;",
+            "        const std::size_t qwen4_trunk_kv_mib =",
+            "            (std::size_t(configured_n_ctx) * (qwen4_kv_q8_0 ? 11ull : 20ull) + 1023ull) / 1024ull;",
+            "        const std::size_t qwen4_mtp_kv_mib =",
+            "            qwen4_model_has_mtp",
+            "                ? ((std::size_t(configured_n_ctx) * (qwen4_kv_q8_0 ? 11ull : 20ull) + 10239ull) / 10240ull)",
+            "                : 0ull;",
+            "        const std::size_t qwen4_ubatch_extra_mib =",
+            "            (configured_prefill_tokens > 256u)",
+            "                ? (((std::size_t(configured_prefill_tokens - 256u) * 192ull) + 1023ull) / 1024ull)",
+            "                : 0ull;",
             "        const std::size_t qwen4_graph_extra_mib =",
             "            (configured_n_ctx > 4096u)",
-            "                ? (((std::size_t(configured_n_ctx - 4096u) * 26ull) + 1023ull) / 1024ull + 112ull)",
+            "                ? (((std::size_t(configured_n_ctx - 4096u) * 26ull) + 1023ull) / 1024ull + 224ull)",
+            "                : 0ull;",
+            "        const std::size_t qwen4_qsa_idx_mib =",
+            "            (configured_n_ctx > 4096u)",
+            "                ? ((std::size_t(configured_n_ctx) * 3ull + 1023ull) / 1024ull)",
+            "                : 0ull;",
+            "        const std::size_t qwen4_mtp_slot_mib =",
+            "            (configured_n_ctx > 4096u && qwen4_model_has_mtp)",
+            "                ? ((std::size_t(configured_n_ctx) * (qwen4_kv_q8_0 ? 3ull : 5ull) + 2047ull) / 2048ull)",
             "                : 0ull;",
             "        const std::size_t qwen4_slot0_mib =",
             "            (configured_n_ctx <= 4096u)",
             "                ? 152ull",
-            "                : ((71ull + qwen4_trunk_kv_mib + 1ull) & ~std::size_t(1ull));",
+            "                : ((76ull + qwen4_trunk_kv_mib + qwen4_qsa_idx_mib + qwen4_mtp_slot_mib + 1ull) & ~std::size_t(1ull));",
             "        const std::size_t qwen4_prefix_pool_mib =",
             "            (configured_n_ctx <= 4096u)",
             "                ? 436ull",
-            "                : (qwen4_slot0_mib + 68ull + 64ull + 64ull);",
-            "        const std::size_t qwen4_fixed_base_mib = qwen4_model_has_mtp ? 2150ull : 1646ull;",
+            "                : (qwen4_slot0_mib + 124ull);",
+            "        const std::size_t qwen4_fixed_base_mib = qwen4_model_has_mtp ? 2212ull : 1708ull;",
             "        const std::size_t qwen4_post_moe_direct_reserve =",
-            "            (qwen4_fixed_base_mib + qwen4_trunk_kv_mib + qwen4_mtp_kv_mib + qwen4_graph_extra_mib + qwen4_prefix_pool_mib) << 20;",
+            "            (qwen4_fixed_base_mib + qwen4_trunk_kv_mib + qwen4_mtp_kv_mib +",
+            "             qwen4_ubatch_extra_mib + qwen4_graph_extra_mib + qwen4_prefix_pool_mib) << 20;",
             "        const std::size_t qwen4_avail_for_moe =",
             "            (driver_free > qwen4_post_moe_direct_reserve)",
             "                ? (driver_free - qwen4_post_moe_direct_reserve)",
@@ -482,10 +517,15 @@ def transform_qwen4_candidate_entry(
     out = _require_replace(
         out,
         "        ctx_params.n_ubatch = configured_prefill_tokens;",
+        "        if (qwen4_kv_q8_0) {\n"
+        '            (void)setenv("LLAMA_ATTN_ROT_DISABLE", "1", 1);\n'
+        "        } else {\n"
+        '            (void)unsetenv("LLAMA_ATTN_ROT_DISABLE");\n'
+        "        }\n"
         "        ctx_params.n_ubatch = configured_prefill_tokens;\n"
         "        ctx_params.n_outputs_max = 4u;\n"
-        "        ctx_params.type_k = GGML_TYPE_F16;\n"
-        "        ctx_params.type_v = GGML_TYPE_F16;\n"
+        "        ctx_params.type_k = qwen4_kv_q8_0 ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;\n"
+        "        ctx_params.type_v = qwen4_kv_q8_0 ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;\n"
         "        ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;",
         "qwen4_cap_n_outputs_max",
     )
@@ -786,6 +826,7 @@ def rewrite_vfs_overlay(
             "direct_gpu_bundle_io.inc",
             "first_generation_policy.h",
             "immutable_row_cache.h",
+            "indexed_probation_policy.h",
             "model_cpu_budget.h",
             "model_receipt.h",
             "moe_residency_codec.h",
@@ -1744,6 +1785,17 @@ def transform_cache_direct_bundle_io(cache_text: str) -> str:
             }
             auto * shared_win = qwen_get_or_alloc_direct_bundle_window();
             if (banks_direct_ok && shared_win != nullptr && !fills.empty()) {
+                struct PinnedPrefetchHit {
+                    const std::uint8_t * src = nullptr;
+                    std::uint8_t * d0 = nullptr;
+                    std::uint8_t * d1 = nullptr;
+                    std::uint8_t * d2 = nullptr;
+                    unsigned ring_slot = 0u;
+                    std::size_t fi = 0u;
+                };
+                std::array<PinnedPrefetchHit, 32> pinned_hits{};
+                unsigned n_pinned = 0u;
+                const bool is_prefill_refill = (ids.size() > 32u);
                 std::array<DirectBundleJob, 320> q4_jobs{};
                 std::array<std::size_t, 320> q4_fill_idx{};
                 unsigned q4_count = 0;
@@ -1760,13 +1812,28 @@ def transform_cache_direct_bundle_io(cache_text: str) -> str:
                         off0 + role_bytes[0] <= bank_avails[0] &&
                         off1 + role_bytes[1] <= bank_avails[1] &&
                         off2 + role_bytes[2] <= bank_avails[2]) {
-                        if (role_bytes[0] == role_bytes[1] && role_bytes[1] == role_bytes[2] &&
-                            qwen_shadow_try_consume_prefetched(
-                                unsigned(il), ex, role_bytes[0],
-                                bank_bases[0] + off0, bank_bases[1] + off1, bank_bases[2] + off2)) {
-                            delivered[fi] = true;
-                            bytes += bundle_stride;
-                            continue;
+                        if (role_bytes[0] == role_bytes[1] && role_bytes[1] == role_bytes[2]) {
+                            const std::uint8_t * pf_src = nullptr;
+                            unsigned pf_slot = 0u;
+                            if (n_pinned < pinned_hits.size() &&
+                                qwen_shadow_pin_prefetched(unsigned(il), ex, role_bytes[0], &pf_src, &pf_slot)) {
+                                pinned_hits[n_pinned++] = {
+                                    pf_src,
+                                    bank_bases[0] + off0,
+                                    bank_bases[1] + off1,
+                                    bank_bases[2] + off2,
+                                    pf_slot,
+                                    fi,
+                                };
+                                continue;
+                            }
+                            if (qwen_shadow_try_consume_prefetched(
+                                    unsigned(il), ex, role_bytes[0],
+                                    bank_bases[0] + off0, bank_bases[1] + off1, bank_bases[2] + off2)) {
+                                delivered[fi] = true;
+                                bytes += bundle_stride;
+                                continue;
+                            }
                         }
                         q4_jobs[q4_count] = {
                             pfd,
@@ -1784,6 +1851,23 @@ def transform_cache_direct_bundle_io(cache_text: str) -> str:
                         ++q4_count;
                     }
                 }
+                struct PinnedCopyCtx {
+                    PinnedPrefetchHit * hits;
+                    unsigned count;
+                    std::size_t rbytes;
+                    bool is_pf;
+                } pctx{ pinned_hits.data(), n_pinned, role_bytes[0], is_prefill_refill };
+                auto copy_pinned_cb = +[](void * opaque) noexcept {
+                    auto & c = *static_cast<PinnedCopyCtx *>(opaque);
+                    for (unsigned k = 0u; k < c.count; ++k) {
+                        const auto & h = c.hits[k];
+                        std::memcpy(h.d0, h.src,                c.rbytes);
+                        std::memcpy(h.d1, h.src + c.rbytes,     c.rbytes);
+                        std::memcpy(h.d2, h.src + 2u * c.rbytes, c.rbytes);
+                        qwen_shadow_release_pinned(h.ring_slot, c.is_pf);
+                    }
+                    c.count = 0u;
+                };
                 if (q4_count > 0) {
                     // Sort ascending by file_offset while pairing fill indices for contiguous NVMe LBA scatter-DMA.
                     std::array<unsigned, 320> order{};
@@ -1793,12 +1877,22 @@ def transform_cache_direct_bundle_io(cache_text: str) -> str:
                     });
                     std::array<DirectBundleJob, 320> sorted_jobs{};
                     for (unsigned j = 0; j < q4_count; ++j) sorted_jobs[j] = q4_jobs[order[j]];
-                    if (g_direct_bundle_pool.execute_batch(sorted_jobs.data(), q4_count, shared_win)) {
+                    if (g_direct_bundle_pool.execute_batch_with_parallel_hook(
+                            sorted_jobs.data(), q4_count, shared_win,
+                            n_pinned > 0u ? copy_pinned_cb : nullptr,
+                            n_pinned > 0u ? &pctx : nullptr)) {
                         for (unsigned j = 0; j < q4_count; ++j) {
                             delivered[q4_fill_idx[order[j]]] = true;
                             bytes += bundle_stride;
                         }
                     }
+                }
+                if (pctx.count > 0u) {
+                    copy_pinned_cb(&pctx);
+                }
+                for (unsigned k = 0u; k < n_pinned; ++k) {
+                    delivered[pinned_hits[k].fi] = true;
+                    bytes += bundle_stride;
                 }
             }
         } else if(bundle_refill){"""
@@ -1823,6 +1917,20 @@ def transform_cache_direct_bundle_io(cache_text: str) -> str:
                 "                        unsigned(fills.size()));",
                 "                }",
                 "            }",
+                "        } else if (ids.size() >= 128u && il >= 0 && unsigned(il) + 1u < 40u &&",
+                "                   std::size_t(il + 1) < layers.size() && l.experts.size() == 3 &&",
+                "                   l.experts[0]->type == GGML_TYPE_Q4_0 && l.experts[0]->ne[2] == 256) {",
+                "            const int32_t next_ig = layers[std::size_t(il + 1)].ig;",
+                "            if (next_ig >= 0 && std::size_t(next_ig) < groups.size()) {",
+                "                const auto & g_next = groups[std::size_t(next_ig)];",
+                "                if (std::size_t(il + 1) < g_next.slru.slot_map.size() &&",
+                "                    g_next.slru.slot_map[std::size_t(il + 1)] != nullptr) {",
+                "                    qwen_shadow_kick_prefill_next_layer(",
+                "                        unsigned(il) + 1u, l.experts[0]->nb[2] * 3u,",
+                "                        g_next.slru.slot_map[std::size_t(il + 1)], unsigned(g_next.slru.n_expert),",
+                "                        qwen_prefill_topic_freq_ptr(unsigned(il) + 1u));",
+                "                }",
+                "            }",
                 "        }",
             ])
             out = _require_replace(out, "        } // !fills.empty()", shadow_kick_cpp, "cache_qwen4_shadow_kick_next_layer")
@@ -1838,6 +1946,15 @@ def transform_cache_zero_submit_moe_sync(cache_text: str) -> str:
             '#include "direct_gpu_bundle_io.inc"',
             'extern "C" bool qwen_completed_routes_is_active() noexcept;',
             'extern "C" void qwen_reset_vk_serialized_flops_cap() noexcept;',
+            "namespace {",
+            "static std::atomic<bool> g_qwen_prefill_topic_active{false};",
+            "static std::array<std::array<std::uint32_t, 256>, 40> g_qwen_prefill_topic_freq{};",
+            "static std::atomic<std::uint64_t> g_qwen_topic_handoff_total{0};",
+            "static inline const std::uint32_t * qwen_prefill_topic_freq_ptr(unsigned il) noexcept {",
+            "    return (il < 40u && g_qwen_prefill_topic_active.load(std::memory_order_relaxed))",
+            "        ? g_qwen_prefill_topic_freq[il].data() : nullptr;",
+            "}",
+            "} // namespace",
         ]),
         "cache_zero_submit_moe_sync_decls",
     )
@@ -1860,12 +1977,14 @@ def transform_cache_zero_submit_moe_sync(cache_text: str) -> str:
     return _require_replace(out, old_sel_get, new_sel_get, "cache_zero_submit_sel_get")
 
 
-def transform_cache_wide_batch_and_hot_prewarm(cache_text: str) -> str:
-    """Widen MoE cache batch capacity (max_batch 32->256, miss arrays 320->512) and add QWMOER01 hot-expert save/prewarm."""
+def transform_cache_wide_batch_and_hot_prewarm(cache_text: str, max_batch: int = 256) -> str:
+    """Widen MoE cache batch capacity (max_batch 32->256/512, miss arrays 320->512) and add QWMOER01 hot-expert save/prewarm."""
+    if max_batch < 32 or max_batch > 512:
+        raise ValueError(f"Unsupported MoE cache max_batch: {max_batch}")
     out = _require_replace(
         cache_text,
         "    static constexpr int64_t max_batch = 32;",
-        "    static constexpr int64_t max_batch = 256;",
+        f"    static constexpr int64_t max_batch = {max_batch};",
         "cache_max_batch_256",
     )
     for old_arr, new_arr, lbl in (
@@ -3033,14 +3152,265 @@ def transform_cache_multigroup_and_continuous_decode(
         }
     }
 
+    std::uint32_t handoff_prefill_topic_experts() noexcept {
+        try {
+            const bool was_active = g_qwen_prefill_topic_active.exchange(false, std::memory_order_acq_rel);
+            if (!was_active || groups.empty()) return 0u;
+            unsigned total_layers = 0;
+            const unsigned n_exp = static_cast<unsigned>(groups[0].slru.n_expert);
+            for (const auto & g : groups) {
+                if (g.n_slots <= 0 || g.banks.size() != 3 || unsigned(g.slru.n_expert) != n_exp) return 0u;
+                total_layers += static_cast<unsigned>(g.layers.size());
+            }
+            if (total_layers != 40u || n_exp != 256u || layers.size() < 40u) return 0u;
+            auto * shared_win = qwen_get_or_alloc_direct_bundle_window();
+            if (!shared_win) return 0u;
+
+            std::uint32_t total_restored = 0u;
+            bool any_changed = false;
+
+            for (std::size_t ig = 0; ig < groups.size(); ++ig) {
+                auto & g = groups[ig];
+                if (g.layers.empty()) continue;
+                std::uint64_t group_picks = 0ull;
+                for (int32_t il : g.layers) {
+                    if (il >= 0 && il < 40) {
+                        for (std::uint32_t c : g_qwen_prefill_topic_freq[std::size_t(il)]) {
+                            group_picks += c;
+                        }
+                    }
+                }
+                const std::uint64_t n_tok_est = group_picks / std::max<std::uint64_t>(1ull, std::uint64_t(g.layers.size()) * 8ull);
+                if (n_tok_est < 64ull) continue;
+
+                const auto & l_ref = layers[std::size_t(g.layers[0])];
+                if (l_ref.experts.size() != 3) continue;
+                std::array<ggml_tensor *, 3> role_banks{};
+                std::array<std::size_t, 3> role_bytes{};
+                std::array<std::size_t, 3> residues{};
+                std::array<bool, 3> role_seen{};
+                bool layout_ok = true;
+                for (unsigned ip = 0; ip < 3; ++ip) {
+                    const auto * w = l_ref.experts[ip];
+                    unsigned role = 3;
+                    if (std::strstr(w->name, "ffn_gate_exps.weight")) role = 0;
+                    else if (std::strstr(w->name, "ffn_up_exps.weight")) role = 1;
+                    else if (std::strstr(w->name, "ffn_down_exps.weight")) role = 2;
+                    if (role > 2 || role_seen[role] || g.banks[ip]->nb[2] != w->nb[2]) { layout_ok = false; break; }
+                    role_seen[role] = true;
+                    role_banks[role] = g.banks[ip];
+                    role_bytes[role] = g.banks[ip]->nb[2];
+                    residues[role] = bindings.at(w).cached->view_offs;
+                }
+                if (!layout_ok) continue;
+                const std::size_t bundle_stride = role_bytes[0] + role_bytes[1] + role_bytes[2];
+                std::array<std::uint8_t *, 3> bank_bases{};
+                std::array<std::size_t, 3> bank_avails{};
+                bool banks_ok = true;
+                for (unsigned r = 0; r < 3; ++r) {
+                    bank_bases[r] = resolve_vk_direct_bank_base(role_banks[r], &bank_avails[r]);
+                    if (!bank_bases[r]) banks_ok = false;
+                }
+                if (!banks_ok) continue;
+
+                // Select top-frequency prompt-core experts (>= 10% of prompt tokens) that were evicted during prefill churn
+                const std::uint32_t min_core_hits = static_cast<std::uint32_t>(std::max<std::uint64_t>(7ull, (n_tok_est + 9ull) / 10ull));
+                const unsigned max_per_layer = static_cast<unsigned>(
+                    std::clamp<int32_t>(g.n_slots / std::max<int32_t>(1, int32_t(g.layers.size()) * 4), 4, 16));
+                const unsigned max_group_restore = static_cast<unsigned>(
+                    std::clamp<int32_t>(g.n_slots / 5, 32, 240));
+
+                struct MissingTopicCand {
+                    std::uint32_t freq;
+                    unsigned il;
+                    unsigned ex;
+                    int pfd;
+                    std::uint64_t foff;
+                };
+                std::vector<MissingTopicCand> group_missing;
+                group_missing.reserve(max_group_restore);
+
+                for (int32_t il_i : g.layers) {
+                    if (il_i < 0 || il_i >= 40) continue;
+                    const unsigned il = unsigned(il_i);
+                    int32_t * smap = g.slru.slot_map[il];
+                    if (!smap) continue;
+                    const auto & tf = g_qwen_prefill_topic_freq[il];
+                    std::array<std::pair<std::uint32_t, unsigned>, 256> layer_cands{};
+                    unsigned n_lc = 0u;
+                    for (unsigned ex = 0u; ex < 256u; ++ex) {
+                        if (tf[ex] < min_core_hits) continue;
+                        if (smap[ex] >= 0) {
+                            // Already resident: ensure it stays Protected across the Decode transition!
+                            g.slru.touch(smap[ex]);
+                            continue;
+                        }
+                        layer_cands[n_lc++] = { tf[ex], ex };
+                    }
+                    if (n_lc == 0u) continue;
+                    const unsigned take_l = std::min<unsigned>(n_lc, max_per_layer);
+                    if (n_lc > take_l) {
+                        std::partial_sort(
+                            layer_cands.begin(), layer_cands.begin() + take_l, layer_cands.begin() + n_lc,
+                            [](const auto & a, const auto & b) { return a.first > b.first; });
+                    }
+                    for (unsigned k = 0u; k < take_l; ++k) {
+                        int pfd = -1;
+                        std::uint64_t foff = 0;
+                        if (qwen_resolve_qwen4_bundle_fd_and_offset(il, layer_cands[k].second, bundle_stride, &pfd, &foff)) {
+                            group_missing.push_back({ layer_cands[k].first, il, layer_cands[k].second, pfd, foff });
+                        }
+                    }
+                }
+                if (group_missing.empty()) continue;
+                if (group_missing.size() > max_group_restore) {
+                    std::partial_sort(
+                        group_missing.begin(), group_missing.begin() + max_group_restore, group_missing.end(),
+                        [](const MissingTopicCand & a, const MissingTopicCand & b) { return a.freq > b.freq; });
+                    group_missing.resize(max_group_restore);
+                }
+
+                // Collect strictly unprotected Probation (count <= 1) victim slots without touching Protected experts!
+                std::vector<int32_t> free_prob_slots;
+                free_prob_slots.reserve(group_missing.size());
+                for (int32_t s = g.slru.head[0]; s >= 0 && free_prob_slots.size() < group_missing.size(); s = g.slru.next[std::size_t(s)]) {
+                    const int32_t old_k = g.slru.key_of[std::size_t(s)];
+                    if (old_k >= 0 && g.slru.adaptive && g.slru.policy.count(std::size_t(old_k)) >= 2u) {
+                        continue;
+                    }
+                    const std::size_t off0 = std::size_t(s) * role_bytes[0] + residues[0];
+                    const std::size_t off1 = std::size_t(s) * role_bytes[1] + residues[1];
+                    const std::size_t off2 = std::size_t(s) * role_bytes[2] + residues[2];
+                    if (off0 + role_bytes[0] <= bank_avails[0] &&
+                        off1 + role_bytes[1] <= bank_avails[1] &&
+                        off2 + role_bytes[2] <= bank_avails[2]) {
+                        free_prob_slots.push_back(s);
+                    }
+                }
+                const std::size_t n_assign = std::min(group_missing.size(), free_prob_slots.size());
+                if (n_assign == 0u) continue;
+
+                // Sort selected topic restores by (il, file_offset) for maximum NVMe sequential scatter throughput!
+                std::sort(
+                    group_missing.begin(), group_missing.begin() + n_assign,
+                    [](const MissingTopicCand & a, const MissingTopicCand & b) {
+                        if (a.il != b.il) return a.il < b.il;
+                        return a.foff < b.foff;
+                    });
+                std::sort(free_prob_slots.begin(), free_prob_slots.begin() + n_assign);
+
+                std::vector<DirectBundleJob> jobs;
+                jobs.reserve(n_assign);
+                for (std::size_t j = 0u; j < n_assign; ++j) {
+                    const int s = free_prob_slots[j];
+                    const auto & mc = group_missing[j];
+                    jobs.push_back({
+                        mc.pfd, s, mc.foff,
+                        bank_bases[0] + std::size_t(s) * role_bytes[0] + residues[0],
+                        bank_bases[1] + std::size_t(s) * role_bytes[1] + residues[1],
+                        bank_bases[2] + std::size_t(s) * role_bytes[2] + residues[2],
+                        role_bytes[0], role_bytes[1], role_bytes[2], bundle_stride,
+                    });
+                }
+                bool io_ok = true;
+                for (std::size_t cur = 0u; cur < jobs.size(); cur += 512u) {
+                    const unsigned bn = static_cast<unsigned>(std::min<std::size_t>(512u, jobs.size() - cur));
+                    if (!g_direct_bundle_pool.execute_batch(jobs.data() + cur, bn, shared_win)) {
+                        io_ok = false;
+                        break;
+                    }
+                }
+                if (!io_ok) continue;
+
+                std::array<std::vector<std::int32_t>, 40> promoted_by_layer{};
+                for (std::size_t j = 0u; j < n_assign; ++j) {
+                    const int s = free_prob_slots[j];
+                    const auto & mc = group_missing[j];
+                    const int old_k = g.slru.key_of[std::size_t(s)];
+                    if (old_k >= 0) {
+                        qwen_app_route_resident(unsigned(old_k) / n_exp, unsigned(old_k) % n_exp, false);
+                        g.slru.slot_map[std::size_t(old_k / int32_t(n_exp))][old_k % int32_t(n_exp)] = -1;
+                    }
+                    const int new_k = int(mc.il * n_exp + mc.ex);
+                    qwen_app_route_resident(mc.il, mc.ex, true);
+                    if (g.slru.adaptive) {
+                        g.slru.policy.replaced(s, old_k, new_k);
+                    }
+                    g.slru.key_of[std::size_t(s)] = new_k;
+                    g.slru.slot_map[mc.il][mc.ex] = s;
+                    g.slru.touch(s);
+                    promoted_by_layer[mc.il].push_back(int32_t(mc.ex));
+                }
+                if (g.slru.adaptive) {
+                    for (unsigned il = 0u; il < 40u; ++il) {
+                        if (!promoted_by_layer[il].empty()) {
+                            g.slru.policy.observe(int32_t(il), promoted_by_layer[il]);
+                        }
+                    }
+                }
+                total_restored += static_cast<std::uint32_t>(n_assign);
+                any_changed = true;
+            }
+            if (any_changed) {
+                _mm_sfence();
+                if (scheduler_slot_maps) {
+                    scheduler_slot_maps->prime_from_sources();
+                }
+                g_qwen_topic_handoff_total.fetch_add(total_restored, std::memory_order_relaxed);
+            }
+            return total_restored;
+        } catch (...) {
+            return 0u;
+        }
+    }
+
 '''
     out = out[:idx_s] + multigroup_methods + out[idx_e:]
+
+    old_slru_plan_obs = "\n".join([
+        "        if (adaptive) policy.observe(il, uniq);",
+        "        speed_history.observe(il,uniq,qwen_app_route_is_decode());",
+        "        int32_t * slots = slot_map[il];",
+        "",
+        "        // promote hits before choosing victims for misses",
+        "        for (int32_t e : uniq) {",
+        "            if (slots[e] >= 0) {",
+        "                touch(slots[e]);",
+        "                n_hit++;",
+        "            }",
+        "        }",
+    ])
+    if old_slru_plan_obs in out:
+        new_slru_plan_obs = "\n".join([
+            "        if (adaptive) policy.observe_raw(il, ids, n_ids);",
+            "        if (n_ids > 32u && il >= 0 && il < 40 && g_qwen_prefill_topic_active.load(std::memory_order_relaxed)) {",
+            "            auto & tf = g_qwen_prefill_topic_freq[std::size_t(il)];",
+            "            for (size_t ti = 0; ti < n_ids; ++ti) {",
+            "                const int32_t te = ids[ti];",
+            "                if (te >= 0 && te < 256) ++tf[std::size_t(te)];",
+            "            }",
+            "        }",
+            "        speed_history.observe(il,uniq,qwen_app_route_is_decode());",
+            "        int32_t * slots = slot_map[il];",
+            "",
+            "        // promote hits before choosing victims for misses (during prefill, only promote topic-hot experts to Protected!)",
+            "        for (int32_t e : uniq) {",
+            "            if (slots[e] >= 0) {",
+            "                if (n_ids <= 32u || !adaptive || policy.count(std::size_t(il) * std::size_t(n_expert) + std::size_t(e)) >= 2u) {",
+            "                    touch(slots[e]);",
+            "                }",
+            "                n_hit++;",
+            "            }",
+            "        }",
+        ])
+        out = _require_replace(out, old_slru_plan_obs, new_slru_plan_obs, "cache_slru_plan_topic_aware_prefill")
 
     out = _require_replace(
         out,
         "            g_qwen_moe_prewarm_fn=[](void *v, const char *p) noexcept -> std::uint32_t { return static_cast<impl *>(v)->prewarm_residency_from_file(p); };",
         "\n".join([
             "            g_qwen_moe_prewarm_fn=[](void *v, const char *p) noexcept -> std::uint32_t { return static_cast<impl *>(v)->prewarm_residency_from_file(p); };",
+            "            g_qwen_moe_handoff_topic_fn=[](void *v) noexcept -> std::uint32_t { return static_cast<impl *>(v)->handoff_prefill_topic_experts(); };",
             "            g_qwen_moe_slot_layer_fn=[](void *v, const ggml_tensor *s) noexcept -> int32_t { return static_cast<impl *>(v)->slot_map_layer_index(s); };",
             "            g_qwen_moe_check_hit_fn=[](void *v, int32_t il, const int32_t *ids_p, size_t n) noexcept -> bool { return static_cast<impl *>(v)->check_all_hit_readonly(il, ids_p, n); };",
             "            g_qwen_moe_commit_hit_fn=[](void *v, ggml_backend_t b, int32_t il, const ggml_tensor *s, ggml_tensor *d, const int32_t *ids_p, size_t n) noexcept -> bool { return static_cast<impl *>(v)->commit_all_hit_layer(b, il, s, d, ids_p, n); };",
@@ -3053,6 +3423,7 @@ def transform_cache_multigroup_and_continuous_decode(
         "static std::uint32_t (*g_qwen_moe_prewarm_fn)(void *, const char *) noexcept = nullptr;",
         "\n".join([
             "static std::uint32_t (*g_qwen_moe_prewarm_fn)(void *, const char *) noexcept = nullptr;",
+            "static std::uint32_t (*g_qwen_moe_handoff_topic_fn)(void *) noexcept = nullptr;",
             "static int32_t (*g_qwen_moe_slot_layer_fn)(void *, const ggml_tensor *) noexcept = nullptr;",
             "static bool (*g_qwen_moe_check_hit_fn)(void *, int32_t, const int32_t *, size_t) noexcept = nullptr;",
             "static bool (*g_qwen_moe_commit_hit_fn)(void *, ggml_backend_t, int32_t, const ggml_tensor *, ggml_tensor *, const int32_t *, size_t) noexcept = nullptr;",
@@ -3071,6 +3442,26 @@ extern "C" __attribute__((visibility("default"))) bool qwen_app_moe_refill_and_p
     ggml_backend_t backend_arg, int32_t il, const ggml_tensor * src, ggml_tensor * dst,
     const int32_t * ids_ptr, size_t n_ids) noexcept;
 extern "C" __attribute__((visibility("default"))) uint64_t qwen_app_moe_total_misses() noexcept;
+extern "C" __attribute__((visibility("default"))) void qwen_app_moe_begin_prefill_topic() noexcept;
+extern "C" __attribute__((visibility("default"))) std::uint32_t qwen_app_moe_handoff_prefill_topic() noexcept;
+extern "C" __attribute__((visibility("default"))) std::uint64_t qwen_app_moe_topic_handoff_count() noexcept;
+
+extern "C" __attribute__((visibility("default"))) void qwen_app_moe_begin_prefill_topic() noexcept {
+    for (auto & row : g_qwen_prefill_topic_freq) row.fill(0u);
+    g_qwen_prefill_topic_active.store(true, std::memory_order_release);
+}
+
+extern "C" __attribute__((visibility("default"))) std::uint32_t qwen_app_moe_handoff_prefill_topic() noexcept {
+    if (!resident_reuse_owner || !g_qwen_moe_handoff_topic_fn) {
+        g_qwen_prefill_topic_active.store(false, std::memory_order_release);
+        return 0u;
+    }
+    return g_qwen_moe_handoff_topic_fn(resident_reuse_owner);
+}
+
+extern "C" __attribute__((visibility("default"))) std::uint64_t qwen_app_moe_topic_handoff_count() noexcept {
+    return g_qwen_topic_handoff_total.load(std::memory_order_relaxed);
+}
 
 extern "C" __attribute__((visibility("default"))) uint64_t qwen_app_moe_total_misses() noexcept {
     return app_misses.load(std::memory_order_relaxed);
