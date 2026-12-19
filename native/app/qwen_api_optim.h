@@ -679,6 +679,7 @@ public:
     bool shortlist_canary_checked_ = false;
     bool shortlist_canary_ok_ = false;
     std::vector<std::uint32_t> shortlist_dyn_ids_;
+    std::array<std::uint32_t, kQwen4MtpVocabMaskWords> shortlist_dyn_mask_{};
     NgramModDrafter ngram_{};
     MtpSpeculativeStats stats_{};
 
@@ -704,6 +705,7 @@ public:
         shortlist_canary_checked_ = false;
         shortlist_canary_ok_ = false;
         shortlist_dyn_ids_.clear();
+        shortlist_dyn_mask_.fill(0u);
         stats_.active = false;
     }
 
@@ -1373,16 +1375,29 @@ public:
     void prepare_shortlist_for_prompt(const llama_token * prompt, std::size_t len) noexcept {
 #if defined(__ELF__)
         if (!ensure_shortlist_base_uploaded() || !qwen_vk_update_mtp_dynamic_vocab_ids) return;
+        for (std::uint32_t old_u : shortlist_dyn_ids_) {
+            if (old_u < kQwen4MtpVocabTotal) {
+                shortlist_dyn_mask_[old_u >> 5u] = 0u;
+            }
+        }
         shortlist_dyn_ids_.clear();
         if (prompt && len > 0u) {
-            for (std::size_t i = 0u; i < len && shortlist_dyn_ids_.size() < kQwen4MtpMaxDynamicExtra; ++i) {
-                const llama_token tok = prompt[i];
+            // Scan backwards from the recent context tail first so latest 32K tool/code identifiers
+            // always take priority within kQwen4MtpMaxDynamicExtra (4,096) in O(len) time!
+            for (std::size_t rev = len; rev > 0u && shortlist_dyn_ids_.size() < kQwen4MtpMaxDynamicExtra; --rev) {
+                const llama_token tok = prompt[rev - 1u];
                 if (tok < 0 || static_cast<std::uint32_t>(tok) >= kQwen4MtpVocabTotal) continue;
                 if (is_in_mtp_base_vocab_mask(tok)) continue;
                 const std::uint32_t u = static_cast<std::uint32_t>(tok);
-                if (std::find(shortlist_dyn_ids_.begin(), shortlist_dyn_ids_.end(), u) == shortlist_dyn_ids_.end()) {
+                const std::uint32_t bit = 1u << (u & 31u);
+                if ((shortlist_dyn_mask_[u >> 5u] & bit) == 0u) {
+                    shortlist_dyn_mask_[u >> 5u] |= bit;
                     shortlist_dyn_ids_.push_back(u);
                 }
+            }
+            if (shortlist_dyn_ids_.size() > 1u) {
+                // Sort ascending so GPU warps stream sequentially across Q8_0 model.output rows!
+                std::sort(shortlist_dyn_ids_.begin(), shortlist_dyn_ids_.end());
             }
         }
         (void)qwen_vk_update_mtp_dynamic_vocab_ids(
@@ -1400,8 +1415,10 @@ public:
         if (tok < 0 || static_cast<std::uint32_t>(tok) >= kQwen4MtpVocabTotal) return;
         if (is_in_mtp_base_vocab_mask(tok) || shortlist_dyn_ids_.size() >= kQwen4MtpMaxDynamicExtra) return;
         const std::uint32_t u = static_cast<std::uint32_t>(tok);
-        if (std::find(shortlist_dyn_ids_.begin(), shortlist_dyn_ids_.end(), u) == shortlist_dyn_ids_.end()) {
+        const std::uint32_t bit = 1u << (u & 31u);
+        if ((shortlist_dyn_mask_[u >> 5u] & bit) == 0u) {
             if (qwen_vk_append_mtp_dynamic_vocab_id(u)) {
+                shortlist_dyn_mask_[u >> 5u] |= bit;
                 try { shortlist_dyn_ids_.push_back(u); } catch (...) {}
             }
         }
@@ -2538,7 +2555,7 @@ struct PrefixCacheHelper {
         return true;
     }
 
-    void prefill_cached(LlamaEngine & engine, std::uint32_t context_tokens, const std::string & rendered_prefix) {
+    void prefill_cached(LlamaEngine & engine, std::uint32_t context_tokens, const std::string & rendered_prefix, std::uint32_t max_out = 2u) {
         engine.require_healthy();
         if (engine.speculative_stats_.enabled && (engine.ready_ || engine.speculative_bonus_ready_)) {
             throw std::invalid_argument("A speculative request cannot prefill again before cleanup");
@@ -2744,7 +2761,7 @@ struct PrefixCacheHelper {
                 }
             }
 
-            const bool track_prefill_topic = (prompt_len > cur_pos + 64u);
+            const bool track_prefill_topic = (max_out > 1u) && (prompt_len > cur_pos + 64u);
 #if defined(__ELF__)
             if (track_prefill_topic && qwen_app_moe_begin_prefill_topic) {
                 qwen_app_moe_begin_prefill_topic();
@@ -3501,6 +3518,8 @@ extern "C" QWEN_API_WEAK_SYM void qwen_app_moe_prewarm_stats(
     std::uint64_t * out_saves) noexcept;
 extern "C" QWEN_API_WEAK_SYM bool qwen_app_moe_save_residency(const char * path) noexcept;
 extern "C" QWEN_API_WEAK_SYM std::uint32_t qwen_app_moe_prewarm_residency(const char * path) noexcept;
+extern "C" QWEN_API_WEAK_SYM bool qwen_shadow_save_coact(const char * path) noexcept;
+extern "C" QWEN_API_WEAK_SYM bool qwen_shadow_load_coact(const char * path) noexcept;
 
 #if defined(__ELF__) && !defined(QWEN_API_OPTIM_NO_WRAP)
 // Admit up to 3,968 Direct-RAM MoE expert slots (+384 MiB across the 3 banks, each <= 1.987 GiB < 2.00 GiB)

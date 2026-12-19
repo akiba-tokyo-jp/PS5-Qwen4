@@ -472,7 +472,7 @@ def transform_qwen4_candidate_entry(
             "                : 0ull;",
             "        const std::size_t qwen4_graph_extra_mib =",
             "            (configured_n_ctx > 4096u)",
-            "                ? (((std::size_t(configured_n_ctx - 4096u) * 26ull) + 1023ull) / 1024ull + 224ull)",
+            "                ? (((std::size_t(configured_n_ctx - 4096u) * 26ull) + 1023ull) / 1024ull + 204ull)",
             "                : 0ull;",
             "        const std::size_t qwen4_qsa_idx_mib =",
             "            (configured_n_ctx > 4096u)",
@@ -1913,8 +1913,8 @@ def transform_cache_direct_bundle_io(cache_text: str) -> str:
                 "                    g_next.slru.slot_map[std::size_t(il + 1)] != nullptr) {",
                 "                    qwen_shadow_kick_next_layer(",
                 "                        unsigned(il), unsigned(il) + 1u, l.experts[0]->nb[2] * 3u,",
-                "                        g_next.slru.slot_map[std::size_t(il + 1)], unsigned(g_next.slru.n_expert),",
-                "                        unsigned(fills.size()));",
+                "                        g_next.slru.slot_map[std::size_t(il + 1)],",
+                "                        unsigned(g_next.slru.n_expert), unsigned(fills.size()));",
                 "                }",
                 "            }",
                 "        } else if (ids.size() >= 128u && il >= 0 && unsigned(il) + 1u < 40u &&",
@@ -1949,6 +1949,10 @@ def transform_cache_zero_submit_moe_sync(cache_text: str) -> str:
             "namespace {",
             "static std::atomic<bool> g_qwen_prefill_topic_active{false};",
             "static std::array<std::array<std::uint32_t, 256>, 40> g_qwen_prefill_topic_freq{};",
+            "static std::array<std::array<std::uint32_t, 256>, 40> g_qwen_prefill_last_chunk_freq{};",
+            "static std::array<std::uint32_t, 40> g_qwen_prefill_last_chunk_toks{};",
+            "static std::array<std::array<std::uint64_t, 4>, 40> g_qwen_live_decode_hot_bits{};",
+            "static std::array<std::array<std::uint64_t, 4>, 40> g_qwen_saved_decode_hot_bits{};",
             "static std::atomic<std::uint64_t> g_qwen_topic_handoff_total{0};",
             "static inline const std::uint32_t * qwen_prefill_topic_freq_ptr(unsigned il) noexcept {",
             "    return (il < 40u && g_qwen_prefill_topic_active.load(std::memory_order_relaxed))",
@@ -2766,6 +2770,17 @@ def transform_cache_multigroup_and_continuous_decode(
                         }
                         auto * shared_win = qwen_get_or_alloc_direct_bundle_window();
                         if (banks_direct_ok && shared_win != nullptr) {
+                            struct PinnedPrefetchHit {
+                                const std::uint8_t * src = nullptr;
+                                std::uint8_t * d0 = nullptr;
+                                std::uint8_t * d1 = nullptr;
+                                std::uint8_t * d2 = nullptr;
+                                unsigned ring_slot = 0u;
+                                std::size_t fi = 0u;
+                            };
+                            std::array<PinnedPrefetchHit, 32> pinned_hits{};
+                            unsigned n_pinned = 0u;
+                            const bool is_prefill_refill = (n_ids > 32u);
                             std::array<DirectBundleJob, 512> q4_jobs{};
                             std::array<std::size_t, 512> q4_fill_idx{};
                             unsigned q4_count = 0;
@@ -2782,13 +2797,28 @@ def transform_cache_multigroup_and_continuous_decode(
                                     off0 + role_bytes[0] <= bank_avails[0] &&
                                     off1 + role_bytes[1] <= bank_avails[1] &&
                                     off2 + role_bytes[2] <= bank_avails[2]) {
-                                    if (role_bytes[0] == role_bytes[1] && role_bytes[1] == role_bytes[2] &&
-                                        qwen_shadow_try_consume_prefetched(
-                                            unsigned(il), ex, role_bytes[0],
-                                            bank_bases[0] + off0, bank_bases[1] + off1, bank_bases[2] + off2)) {
-                                        delivered[fi] = true;
-                                        bytes += bundle_stride;
-                                        continue;
+                                    if (role_bytes[0] == role_bytes[1] && role_bytes[1] == role_bytes[2]) {
+                                        const std::uint8_t * pf_src = nullptr;
+                                        unsigned pf_slot = 0u;
+                                        if (n_pinned < pinned_hits.size() &&
+                                            qwen_shadow_pin_prefetched(unsigned(il), ex, role_bytes[0], &pf_src, &pf_slot)) {
+                                            pinned_hits[n_pinned++] = {
+                                                pf_src,
+                                                bank_bases[0] + off0,
+                                                bank_bases[1] + off1,
+                                                bank_bases[2] + off2,
+                                                pf_slot,
+                                                fi,
+                                            };
+                                            continue;
+                                        }
+                                        if (qwen_shadow_try_consume_prefetched(
+                                                unsigned(il), ex, role_bytes[0],
+                                                bank_bases[0] + off0, bank_bases[1] + off1, bank_bases[2] + off2)) {
+                                            delivered[fi] = true;
+                                            bytes += bundle_stride;
+                                            continue;
+                                        }
                                     }
                                     q4_jobs[q4_count] = {
                                         pfd, slot, foff,
@@ -2799,6 +2829,23 @@ def transform_cache_multigroup_and_continuous_decode(
                                     ++q4_count;
                                 }
                             }
+                            struct PinnedCopyCtx {
+                                PinnedPrefetchHit * hits;
+                                unsigned count;
+                                std::size_t rbytes;
+                                bool is_pf;
+                            } pctx{ pinned_hits.data(), n_pinned, role_bytes[0], is_prefill_refill };
+                            auto copy_pinned_cb = +[](void * opaque) noexcept {
+                                auto & c = *static_cast<PinnedCopyCtx *>(opaque);
+                                for (unsigned k = 0u; k < c.count; ++k) {
+                                    const auto & h = c.hits[k];
+                                    std::memcpy(h.d0, h.src,                 c.rbytes);
+                                    std::memcpy(h.d1, h.src + c.rbytes,      c.rbytes);
+                                    std::memcpy(h.d2, h.src + 2u * c.rbytes, c.rbytes);
+                                    qwen_shadow_release_pinned(h.ring_slot, c.is_pf);
+                                }
+                                c.count = 0u;
+                            };
                             if (q4_count > 0) {
                                 std::array<unsigned, 512> order{};
                                 for (unsigned j = 0; j < q4_count; ++j) order[j] = j;
@@ -2807,12 +2854,22 @@ def transform_cache_multigroup_and_continuous_decode(
                                 });
                                 std::array<DirectBundleJob, 512> sorted_jobs{};
                                 for (unsigned j = 0; j < q4_count; ++j) sorted_jobs[j] = q4_jobs[order[j]];
-                                if (g_direct_bundle_pool.execute_batch(sorted_jobs.data(), q4_count, shared_win)) {
+                                if (g_direct_bundle_pool.execute_batch_with_parallel_hook(
+                                        sorted_jobs.data(), q4_count, shared_win,
+                                        n_pinned > 0u ? copy_pinned_cb : nullptr,
+                                        n_pinned > 0u ? &pctx : nullptr)) {
                                     for (unsigned j = 0; j < q4_count; ++j) {
                                         delivered[q4_fill_idx[order[j]]] = true;
                                         bytes += bundle_stride;
                                     }
                                 }
+                            }
+                            if (pctx.count > 0u) {
+                                copy_pinned_cb(&pctx);
+                            }
+                            for (unsigned k = 0u; k < n_pinned; ++k) {
+                                delivered[pinned_hits[k].fi] = true;
+                                bytes += bundle_stride;
                             }
                         }
                     }
@@ -2850,6 +2907,21 @@ def transform_cache_multigroup_and_continuous_decode(
             }
             if (n_ids >= 8u && n_ids <= 32u && il >= 0 && unsigned(il) < 40u) {
                 qwen_shadow_observe_layer_routes(unsigned(il), ids_ptr, unsigned(n_ids));
+                if (fills.size() >= 2u && unsigned(il) + 1u < 40u &&
+                    std::size_t(il + 1) < layers.size() && l.experts.size() == 3 &&
+                    l.experts[0]->type == GGML_TYPE_Q4_0 && l.experts[0]->ne[2] == 256) {
+                    const int32_t next_ig = layers[std::size_t(il + 1)].ig;
+                    if (next_ig >= 0 && std::size_t(next_ig) < groups.size()) {
+                        const auto & g_next = groups[std::size_t(next_ig)];
+                        if (std::size_t(il + 1) < g_next.slru.slot_map.size() &&
+                            g_next.slru.slot_map[std::size_t(il + 1)] != nullptr) {
+                            qwen_shadow_kick_next_layer(
+                                unsigned(il), unsigned(il) + 1u, l.experts[0]->nb[2] * 3u,
+                                g_next.slru.slot_map[std::size_t(il + 1)],
+                                unsigned(g_next.slru.n_expert), unsigned(fills.size()));
+                        }
+                    }
+                }
             }
             if (fills.empty() && scheduler_slot_maps &&
                 scheduler_slot_maps->try_skip_unchanged(backend_arg, unsigned(il), src, dst)) {
@@ -3213,15 +3285,15 @@ def transform_cache_multigroup_and_continuous_decode(
                 }
                 if (!banks_ok) continue;
 
-                // Select top-frequency prompt-core experts (>= 10% of prompt tokens) that were evicted during prefill churn
+                // Select evicted Decode-hot (prior turn), final-chunk core, and prompt-core (>= 10%) experts!
                 const std::uint32_t min_core_hits = static_cast<std::uint32_t>(std::max<std::uint64_t>(7ull, (n_tok_est + 9ull) / 10ull));
                 const unsigned max_per_layer = static_cast<unsigned>(
-                    std::clamp<int32_t>(g.n_slots / std::max<int32_t>(1, int32_t(g.layers.size()) * 4), 4, 16));
+                    std::clamp<int32_t>(g.n_slots / std::max<int32_t>(1, int32_t(g.layers.size()) * 8), 4, 8));
                 const unsigned max_group_restore = static_cast<unsigned>(
-                    std::clamp<int32_t>(g.n_slots / 5, 32, 240));
+                    std::clamp<int32_t>(g.n_slots / 12, 32, 160));
 
                 struct MissingTopicCand {
-                    std::uint32_t freq;
+                    std::uint32_t score;
                     unsigned il;
                     unsigned ex;
                     int pfd;
@@ -3236,16 +3308,43 @@ def transform_cache_multigroup_and_continuous_decode(
                     int32_t * smap = g.slru.slot_map[il];
                     if (!smap) continue;
                     const auto & tf = g_qwen_prefill_topic_freq[il];
+                    const auto & lcf = g_qwen_prefill_last_chunk_freq[il];
+                    const std::uint32_t lc_toks = g_qwen_prefill_last_chunk_toks[il];
+                    const std::uint32_t min_lc_hits = std::max<std::uint32_t>(4u, (lc_toks + 11u) / 12u);
+                    const std::array<std::uint64_t, 4> dec_bits{
+                        g_qwen_saved_decode_hot_bits[il][0] | g_qwen_live_decode_hot_bits[il][0],
+                        g_qwen_saved_decode_hot_bits[il][1] | g_qwen_live_decode_hot_bits[il][1],
+                        g_qwen_saved_decode_hot_bits[il][2] | g_qwen_live_decode_hot_bits[il][2],
+                        g_qwen_saved_decode_hot_bits[il][3] | g_qwen_live_decode_hot_bits[il][3],
+                    };
                     std::array<std::pair<std::uint32_t, unsigned>, 256> layer_cands{};
                     unsigned n_lc = 0u;
                     for (unsigned ex = 0u; ex < 256u; ++ex) {
-                        if (tf[ex] < min_core_hits) continue;
+                        const bool raw_dec_hot = ((dec_bits[ex >> 6] >> (ex & 63u)) & 1ull) != 0ull;
+                        const bool is_lc_core = (lc_toks >= 16u && lcf[ex] >= min_lc_hits);
+                        const bool is_prompt_core = (tf[ex] >= min_core_hits);
+                        const bool is_multi_dec_hot =
+                            raw_dec_hot &&
+                            (tf[ex] >= 2u || lcf[ex] >= 1u ||
+                             !g.slru.adaptive ||
+                             g.slru.policy.count(std::size_t(il) * n_exp + ex) >= 2u);
+                        if (!is_multi_dec_hot && !is_lc_core && !is_prompt_core) continue;
                         if (smap[ex] >= 0) {
-                            // Already resident: ensure it stays Protected across the Decode transition!
+                            // Already resident: promote/refresh into Protected before Decode begins!
                             g.slru.touch(smap[ex]);
                             continue;
                         }
-                        layer_cands[n_lc++] = { tf[ex], ex };
+                        std::uint32_t sc = std::min<std::uint32_t>(tf[ex], 32767u);
+                        if (raw_dec_hot && (tf[ex] >= 2u || lcf[ex] >= 1u)) {
+                            sc += 262144u + std::min<std::uint32_t>(lcf[ex], 512u) * 64u;
+                        } else if (is_lc_core) {
+                            sc += 196608u + std::min<std::uint32_t>(lcf[ex], 512u) * 64u;
+                        } else if (is_prompt_core) {
+                            sc += 131072u + std::min<std::uint32_t>(lcf[ex], 512u) * 32u;
+                        } else {
+                            sc += 65536u;
+                        }
+                        layer_cands[n_lc++] = { sc, ex };
                     }
                     if (n_lc == 0u) continue;
                     const unsigned take_l = std::min<unsigned>(n_lc, max_per_layer);
@@ -3266,26 +3365,54 @@ def transform_cache_multigroup_and_continuous_decode(
                 if (group_missing.size() > max_group_restore) {
                     std::partial_sort(
                         group_missing.begin(), group_missing.begin() + max_group_restore, group_missing.end(),
-                        [](const MissingTopicCand & a, const MissingTopicCand & b) { return a.freq > b.freq; });
+                        [](const MissingTopicCand & a, const MissingTopicCand & b) { return a.score > b.score; });
                     group_missing.resize(max_group_restore);
                 }
 
-                // Collect strictly unprotected Probation (count <= 1) victim slots without touching Protected experts!
+                // Two-tier Probation (seg 0 LRU head -> next) victim collection, never touching Protected (seg 1)!
                 std::vector<int32_t> free_prob_slots;
                 free_prob_slots.reserve(group_missing.size());
-                for (int32_t s = g.slru.head[0]; s >= 0 && free_prob_slots.size() < group_missing.size(); s = g.slru.next[std::size_t(s)]) {
-                    const int32_t old_k = g.slru.key_of[std::size_t(s)];
-                    if (old_k >= 0 && g.slru.adaptive && g.slru.policy.count(std::size_t(old_k)) >= 2u) {
-                        continue;
-                    }
+                std::vector<std::uint8_t> slot_picked(std::size_t(g.n_slots), 0u);
+                auto slot_bounds_ok = [&](int32_t s) noexcept -> bool {
+                    if (s < 0 || s >= g.n_slots) return false;
                     const std::size_t off0 = std::size_t(s) * role_bytes[0] + residues[0];
                     const std::size_t off1 = std::size_t(s) * role_bytes[1] + residues[1];
                     const std::size_t off2 = std::size_t(s) * role_bytes[2] + residues[2];
-                    if (off0 + role_bytes[0] <= bank_avails[0] &&
-                        off1 + role_bytes[1] <= bank_avails[1] &&
-                        off2 + role_bytes[2] <= bank_avails[2]) {
-                        free_prob_slots.push_back(s);
+                    return off0 + role_bytes[0] <= bank_avails[0] &&
+                           off1 + role_bytes[1] <= bank_avails[1] &&
+                           off2 + role_bytes[2] <= bank_avails[2];
+                };
+                auto is_protected_topic_key = [&](int32_t old_k) noexcept -> bool {
+                    if (old_k < 0) return false;
+                    const unsigned old_il = unsigned(old_k) / n_exp;
+                    const unsigned old_ex = unsigned(old_k) % n_exp;
+                    if (old_il >= 40u) return false;
+                    const std::uint64_t dbit =
+                        g_qwen_saved_decode_hot_bits[old_il][old_ex >> 6] |
+                        g_qwen_live_decode_hot_bits[old_il][old_ex >> 6];
+                    if (((dbit >> (old_ex & 63u)) & 1ull) != 0ull) return true;
+                    if (g_qwen_prefill_last_chunk_freq[old_il][old_ex] >= 2u) return true;
+                    if (g_qwen_prefill_topic_freq[old_il][old_ex] >= min_core_hits) return true;
+                    return false;
+                };
+                // Pass 1: Strictly single-hit / empty Probation slots (count <= 1) that are not active topic/decode experts.
+                for (int32_t s = g.slru.head[0]; s >= 0 && free_prob_slots.size() < group_missing.size(); s = g.slru.next[std::size_t(s)]) {
+                    if (!slot_bounds_ok(s)) continue;
+                    const int32_t old_k = g.slru.key_of[std::size_t(s)];
+                    if (old_k >= 0) {
+                        if (is_protected_topic_key(old_k)) continue;
+                        if (g.slru.adaptive && g.slru.policy.count(std::size_t(old_k)) >= 2u) continue;
                     }
+                    slot_picked[std::size_t(s)] = 1u;
+                    free_prob_slots.push_back(s);
+                }
+                // Pass 2: Oldest LRU Probation slots from earlier chunks whose resident key is neither Decode-hot, final-chunk active, nor prompt-core.
+                for (int32_t s = g.slru.head[0]; s >= 0 && free_prob_slots.size() < group_missing.size(); s = g.slru.next[std::size_t(s)]) {
+                    if (slot_picked[std::size_t(s)] || !slot_bounds_ok(s)) continue;
+                    const int32_t old_k = g.slru.key_of[std::size_t(s)];
+                    if (is_protected_topic_key(old_k)) continue;
+                    slot_picked[std::size_t(s)] = 1u;
+                    free_prob_slots.push_back(s);
                 }
                 const std::size_t n_assign = std::min(group_missing.size(), free_prob_slots.size());
                 if (n_assign == 0u) continue;
@@ -3338,15 +3465,19 @@ def transform_cache_multigroup_and_continuous_decode(
                     }
                     g.slru.key_of[std::size_t(s)] = new_k;
                     g.slru.slot_map[mc.il][mc.ex] = s;
-                    g.slru.touch(s);
+                    g.slru.move(s, false);
                     promoted_by_layer[mc.il].push_back(int32_t(mc.ex));
                 }
                 if (g.slru.adaptive) {
                     for (unsigned il = 0u; il < 40u; ++il) {
                         if (!promoted_by_layer[il].empty()) {
                             g.slru.policy.observe(int32_t(il), promoted_by_layer[il]);
+                            g.slru.policy.observe(int32_t(il), promoted_by_layer[il]);
                         }
                     }
+                }
+                for (std::size_t j = 0u; j < n_assign; ++j) {
+                    g.slru.touch(free_prob_slots[j]);
                 }
                 total_restored += static_cast<std::uint32_t>(n_assign);
                 any_changed = true;
@@ -3383,11 +3514,26 @@ def transform_cache_multigroup_and_continuous_decode(
     if old_slru_plan_obs in out:
         new_slru_plan_obs = "\n".join([
             "        if (adaptive) policy.observe_raw(il, ids, n_ids);",
-            "        if (n_ids > 32u && il >= 0 && il < 40 && g_qwen_prefill_topic_active.load(std::memory_order_relaxed)) {",
-            "            auto & tf = g_qwen_prefill_topic_freq[std::size_t(il)];",
-            "            for (size_t ti = 0; ti < n_ids; ++ti) {",
-            "                const int32_t te = ids[ti];",
-            "                if (te >= 0 && te < 256) ++tf[std::size_t(te)];",
+            "        if (il >= 0 && il < 40) {",
+            "            if (n_ids <= 32u) {",
+            "                auto & dhb = g_qwen_live_decode_hot_bits[std::size_t(il)];",
+            "                for (int32_t e : uniq) {",
+            "                    if (e >= 0 && e < 256) {",
+            "                        dhb[std::size_t(e) >> 6] |= (1ull << (unsigned(e) & 63u));",
+            "                    }",
+            "                }",
+            "            } else if (g_qwen_prefill_topic_active.load(std::memory_order_relaxed)) {",
+            "                auto & tf = g_qwen_prefill_topic_freq[std::size_t(il)];",
+            "                auto & lcf = g_qwen_prefill_last_chunk_freq[std::size_t(il)];",
+            "                lcf.fill(0u);",
+            "                g_qwen_prefill_last_chunk_toks[std::size_t(il)] = static_cast<std::uint32_t>(std::max<size_t>(1u, n_ids / 8u));",
+            "                for (size_t ti = 0; ti < n_ids; ++ti) {",
+            "                    const int32_t te = ids[ti];",
+            "                    if (te >= 0 && te < 256) {",
+            "                        ++tf[std::size_t(te)];",
+            "                        ++lcf[std::size_t(te)];",
+            "                    }",
+            "                }",
             "            }",
             "        }",
             "        speed_history.observe(il,uniq,qwen_app_route_is_decode());",
@@ -3447,7 +3593,13 @@ extern "C" __attribute__((visibility("default"))) std::uint32_t qwen_app_moe_han
 extern "C" __attribute__((visibility("default"))) std::uint64_t qwen_app_moe_topic_handoff_count() noexcept;
 
 extern "C" __attribute__((visibility("default"))) void qwen_app_moe_begin_prefill_topic() noexcept {
-    for (auto & row : g_qwen_prefill_topic_freq) row.fill(0u);
+    for (std::size_t il = 0u; il < 40u; ++il) {
+        g_qwen_prefill_topic_freq[il].fill(0u);
+        g_qwen_prefill_last_chunk_freq[il].fill(0u);
+        g_qwen_prefill_last_chunk_toks[il] = 0u;
+        g_qwen_saved_decode_hot_bits[il] = g_qwen_live_decode_hot_bits[il];
+        g_qwen_live_decode_hot_bits[il].fill(0ull);
+    }
     g_qwen_prefill_topic_active.store(true, std::memory_order_release);
 }
 

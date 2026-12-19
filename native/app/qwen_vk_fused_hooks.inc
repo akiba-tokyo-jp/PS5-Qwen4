@@ -230,9 +230,10 @@ static thread_local std::array<int32_t, kQwenSpecSelMaxLayers> g_qwen_spec_bndry
 
 static inline void qwen_relax_decode_submit_node_cap(ggml_backend_vk_context * ctx) noexcept {
     // Upstream ggml_backend_vk_graph_compute asserts device->max_nodes_per_submit == 1 on entry, sets it to 256
-    // during node recording, and resets it to 1 on exit. Promote 256 -> 1536 only inside active Decode graph passes.
-    if ((g_qwen_spec_sel_trace_active || qwen_app_route_is_decode()) &&
-        ctx && ctx->device && ctx->device->max_nodes_per_submit == 256u) {
+    // during node recording, and resets it to 1 on exit. Keep 256 during Prefill so RADV kicks Batch #1 to the GPU
+    // while CPU finishes recording tail nodes, and promote 256 -> 1536 inside Decode graph passes.
+    if (ctx && ctx->device && ctx->device->max_nodes_per_submit == 256u &&
+        (g_qwen_spec_sel_trace_active || qwen_app_route_is_decode())) {
         ctx->device->max_nodes_per_submit = 1536u;
     }
 }

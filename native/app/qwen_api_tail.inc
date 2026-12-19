@@ -28,6 +28,7 @@
             qwen_runtime_dir.empty() ? qwen_default_runtime_dir : qwen_runtime_dir;
         const std::string qwen_p3_ssd_prefix_dir = qwen_active_runtime_dir + "/prefix-cache";
         const std::string qwen_p4_residency_path = qwen_active_runtime_dir + "/moe-residency.bin";
+        const std::string qwen_p4_coact_path = qwen_active_runtime_dir + "/moe-coact.bin";
         try {
             std::ifstream app_cfg(cfg_arg);
             if (app_cfg) {
@@ -159,6 +160,11 @@
             if (qwen_p4_prewarm_enabled && qwen_app_moe_prewarm_residency) {
                 (void)qwen_app_moe_prewarm_residency(qwen_p4_residency_path.c_str());
             }
+#if defined(QWEN4_NATIVE_TITLE)
+            if (qwen_p4_prewarm_enabled && qwen_shadow_load_coact) {
+                (void)qwen_shadow_load_coact(qwen_p4_coact_path.c_str());
+            }
+#endif
             if (qwen_vk_prewarm_persistent_descriptors) {
                 qwen_vk_prewarm_persistent_descriptors();
             }
@@ -551,7 +557,7 @@
                 n_ctx_live - prompt_tokens);
 
             const auto t_pre = qwen_app::ProfileClock::now();
-            prefix_cache.prefill_cached(*engine, n_ctx_live, job->req.rendered_prefix);
+            prefix_cache.prefill_cached(*engine, n_ctx_live, job->req.rendered_prefix, max_out);
             job->metrics.prefill_ms = double(qwen_app::profile_elapsed_ns(t_pre)) / 1e6;
             qwen_app_route_phase(true);
             publish_runtime_status();
@@ -693,6 +699,11 @@
                     if (qwen_app_moe_save_residency(qwen_p4_residency_path.c_str())) {
                         changed = true;
                     }
+#if defined(QWEN4_NATIVE_TITLE)
+                    if (qwen_shadow_save_coact) {
+                        (void)qwen_shadow_save_coact(qwen_p4_coact_path.c_str());
+                    }
+#endif
                 }
             }
             if (changed) {

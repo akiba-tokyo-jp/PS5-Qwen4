@@ -11,7 +11,7 @@ never an inference fallback.
 ```mermaid
 flowchart LR
     PC["Windows Host: verify, convert & cross-build"] --> SSD["PS5 NVMe SSD: 40-part Q4EXQ401 bundles + BF16 PLE + O_DIRECT Q4PXSSD1"]
-    SSD -->|"8-core O_DIRECT preadv scatter-DMA + Flexible-RAM 4-lane Shadow & Prefill Prefetch"| MOE["3-Bank Direct-RAM MoE Cache (3,535 @ 4K / 2,575 @ 32K trunk + 256 MTP Q4_0 experts)"]
+    SSD -->|"8-core O_DIRECT preadv scatter-DMA + Flexible-RAM 4-lane Shadow & Prefill Prefetch"| MOE["3-Bank Direct-RAM MoE Cache (3,535 @ 4K / 2,583 @ 32K trunk + 256 MTP Q4_0 experts)"]
     SSD -->|"Bounded owned reads + 42.1 MiB Flexible mmap ImmutableRowCache"| PLE["Layer-2 PLE Lookup & Precast Fusion"]
     PFX["Direct-RAM (436–696 MiB inline MTP) + O_DIRECT Q4PXSSD1 Prefix Cache"] <--> VK["Patched llama.cpp qwen4exp + Q8_0/FP16 Flash-Attn + ubatch 512 + 37 Wave64 Pipelines (< 32 KiB each)"]
     MOE --> VK
@@ -44,12 +44,13 @@ shards):
      (`256` `Q4_0` experts + `Q8_0` matrices, `481.2 MiB`). Three Direct-RAM
      role banks scale dynamically with `context_tokens` (`256..32,768`):
      **`3,535 / 10,240` unified trunk slots (`3,791` total GPU-resident `Q4_0`
-     experts)** at `n_ctx = 4,096`, or **`2,575 / 10,240` unified trunk slots
-     (`2,831` total GPU-resident `Q4_0` experts)** at `n_ctx = 32,768` (`32K`
+     experts)** at `n_ctx = 4,096`, or **`2,583 / 10,240` unified trunk slots
+     (`2,839` total GPU-resident `Q4_0` experts)** at `n_ctx = 32,768` (`32K`
      autonomous-agent mode with `Q8_0` KV + `n_ubatch = 512`).
    - All resident GPU matrices (`2.35 GiB`) use `Q8_0`, preserving `>= 1,024 MiB`
      Direct and `>= 264 MiB` Flexible free OS reserves while persisting hot SLRU
-     slots across reboots via `"Q4MOER01"`.
+     slots and cross-layer Co-Activation probabilities across reboots via
+     `"Q4MOER01"` and `"Q4COAC01"`.
 3. **Gated DeltaNet & `Q8_0` / `FP16` Flash-Attention QSA State (`4K`–`32K` scaling)**:
    - GDN uses `16` key/query heads (`dim = 128`) and `32` value heads
      (`dim = 128`, `d_inner = 4096`, `conv_kernel = 4`). Per-sequence F32

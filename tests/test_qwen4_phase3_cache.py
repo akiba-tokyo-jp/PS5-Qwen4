@@ -133,6 +133,8 @@ class Qwen4Phase3CacheAndPrefixTests(unittest.TestCase):
         self.assertIn("std::array<DirectBundleJob, 512> q4_jobs{};", base_transformed)
         self.assertIn("speed_history.configure(model.layers.size(), g.layers.size(), std::size_t(n_expert));", base_transformed)
         self.assertIn("const bool is_qwen4 = (n_layers == 40u && n_exp == 256u);", base_transformed)
+        self.assertIn("qwen_shadow_kick_next_layer(", base_transformed)
+        self.assertIn("g_qwen_saved_decode_hot_bits", base_transformed)
 
         prof_a = builder.transform_cache_expanded_moe_slots(base_transformed, max_active_slots=3456)
         self.assertIn("g.n_slots < 3456", prof_a)
@@ -905,6 +907,47 @@ int main(int argc, char ** argv) {
         QwenDirectBundleIoStats st_pf{};
         qwen_direct_bundle_io_stats(&st_pf);
         if (st_pf.prefill_prefetch_submitted < 2u || st_pf.prefill_prefetch_hits < 2u) return 110;
+
+        // 7e. 2-layer cascade Shadow Prefetch (0 -> 1 -> 2 when layer 1 is all-hit) + Q4COAC01 Co-Activation save/load.
+        const auto p2_q4 = scratch / "qwen4-expert-bundles/part-002.bin";
+        if (!write_bundle_file(p2_q4, 2u, {11u}, kQ4Role, kQ4Role, kQ4Role)) return 112;
+        const int fd2 = __wrap_open(p2_q4.string().c_str(), O_RDONLY | O_DIRECT);
+        if (fd2 < 0) return 113;
+
+        std::vector<float> w2(256u * 2048u, -1.0f);
+        w2[11u * 2048u + 0u] = 12.0f;
+        qwen_shadow_register_layer_router(2u, w2.data(), cur0.data(), 1u);
+
+        // Observe > 64 distinct (il, ex) transitions to build 2-hop coact (0->1->2) and satisfy non_zero >= 64 for Q4COAC01.
+        for (unsigned step = 0u; step < 36u; ++step) {
+            const std::array<std::int32_t, 8> r0{ 3, int32_t(20u + step), 30, 31, 32, 33, 34, 35 };
+            const std::array<std::int32_t, 8> r1{ 2, int32_t(50u + step), 60, 61, 62, 63, 64, 65 };
+            const std::array<std::int32_t, 8> r2{ 11, int32_t(80u + step), 90, 91, 92, 93, 94, 95 };
+            qwen_shadow_observe_layer_routes(0u, r0.data(), 8u);
+            qwen_shadow_observe_layer_routes(1u, r1.data(), 8u);
+            qwen_shadow_observe_layer_routes(2u, r2.data(), 8u);
+        }
+        const auto coact_bin = scratch / "moe-coact.bin";
+        if (!qwen_shadow_save_coact(coact_bin.string().c_str())) return 114;
+        if (!qwen_shadow_load_coact(coact_bin.string().c_str())) return 115;
+
+        // Re-observe layer 0 so cur_ids_ matches cur_il=0, mark layer 1 100% cached and layer 2 expert 11 uncached.
+        const std::array<std::int32_t, 8> r0_live{ 3, 21, 30, 31, 32, 33, 34, 35 };
+        qwen_shadow_observe_layer_routes(0u, r0_live.data(), 8u);
+        std::array<std::int32_t, 256> slot_map1_hit{};
+        slot_map1_hit.fill(0);
+        std::array<std::int32_t, 256> slot_map2{};
+        slot_map2.fill(0);
+        slot_map2[11] = -1;
+        qwen_shadow_kick_next_layer_cascade(0u, 1u, kQ4Stride, slot_map1_hit.data(), slot_map2.data(), 256u, 3u);
+        bool got11_l2 = false;
+        for (int spin = 0; spin < 200 && !got11_l2; ++spin) {
+            got11_l2 = qwen_shadow_try_consume_prefetched(2u, 11u, kQ4Role, d0.data(), d1.data(), d2.data());
+            if (!got11_l2) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        if (!got11_l2 || d0[0] != pattern_byte(2u, 11u, 0u, 0u)) return 116;
+
+        __wrap_close(fd2);
         __wrap_close(fd1);
     }
 

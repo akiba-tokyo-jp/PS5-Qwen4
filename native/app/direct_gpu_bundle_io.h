@@ -28,6 +28,12 @@ extern "C" void qwen_shadow_observe_layer_routes(
 extern "C" void qwen_shadow_kick_next_layer(
     unsigned cur_il, unsigned next_il, std::size_t bundle_stride,
     const std::int32_t * next_slot_map, unsigned n_expert, unsigned cur_layer_misses) noexcept;
+extern "C" void qwen_shadow_kick_next_layer_cascade(
+    unsigned cur_il, unsigned next_il, std::size_t bundle_stride,
+    const std::int32_t * next_slot_map, const std::int32_t * next2_slot_map,
+    unsigned n_expert, unsigned cur_layer_misses) noexcept;
+extern "C" bool qwen_shadow_save_coact(const char * path) noexcept;
+extern "C" bool qwen_shadow_load_coact(const char * path) noexcept;
 extern "C" void qwen_shadow_kick_prefill_next_layer(
     unsigned next_il, std::size_t bundle_stride,
     const std::int32_t * next_slot_map, unsigned n_expert,

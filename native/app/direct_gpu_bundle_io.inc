@@ -10,6 +10,7 @@
 #include <cstdarg>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <errno.h>
@@ -589,11 +590,14 @@ class QwenShadowPrefetchRing {
     unsigned req_n_cur_ids_ = 0u;
     std::array<std::int32_t, 32> req_cur_ids_{};
     std::array<std::uint64_t, 4> req_uncached_bits_{};
+    std::array<std::uint64_t, 4> req_uncached_bits2_{};
+    bool req_has_next2_ = false;
     std::array<std::uint32_t, kNumExperts> req_prefill_freq_{};
     bool req_has_prefill_freq_ = false;
     alignas(32) std::array<float, kMaxRows * kHiddenDim> req_cur_{};
     // Strata-inspired cross-layer co-activation table: packed 2x (uint8 target_ex, uint8 count) in uint32 per (il, ex) (~40 KiB BSS)
     std::array<std::array<std::atomic<std::uint32_t>, kNumExperts>, kMaxLayers> coact_{};
+    std::array<std::atomic<std::uint8_t>, kMaxLayers> layer_miss_heat_{};
     std::array<std::int32_t, 32> last_obs_ids_{};
     unsigned last_obs_il_ = 0xFFFFFFFFu;
     unsigned last_obs_n_ids_ = 0u;
@@ -938,6 +942,7 @@ class QwenShadowPrefetchRing {
     void worker_loop() noexcept {
         alignas(32) std::array<float, kMaxRows * kHiddenDim> local_cur{};
         std::array<std::uint64_t, 4> local_uncached{};
+        std::array<std::uint64_t, 4> local_uncached2{};
         std::array<std::int32_t, 32> local_cur_ids{};
         std::array<std::uint32_t, kNumExperts> local_prefill_freq{};
         for (;;) {
@@ -947,6 +952,7 @@ class QwenShadowPrefetchRing {
             unsigned n_cur_ids = 0u;
             bool is_prefill = false;
             bool has_pf_freq = false;
+            bool has_next2 = false;
             {
                 std::unique_lock<std::mutex> lk(mtx_);
                 cv_req_.wait(lk, [&] { return stop_ || has_req_; });
@@ -955,6 +961,8 @@ class QwenShadowPrefetchRing {
                 cur_il = req_cur_il_;
                 next_il = req_next_il_;
                 local_uncached = req_uncached_bits_;
+                local_uncached2 = req_uncached_bits2_;
+                has_next2 = req_has_next2_;
                 if (is_prefill) {
                     has_pf_freq = req_has_prefill_freq_;
                     if (has_pf_freq) local_prefill_freq = req_prefill_freq_;
@@ -1038,83 +1046,167 @@ class QwenShadowPrefetchRing {
                 continue;
             }
 
-            const float * w_next = routers_[next_il].w_gate.load(std::memory_order_relaxed);
-            if (!w_next) continue;
-
-#if defined(__x86_64__) || defined(_M_X64)
-            std::uint16_t * w_fp16_layer = w_fp16_mem_ + std::size_t(next_il) * kNumExperts * kHiddenDim;
-            if (!w_fp16_ready_[next_il].load(std::memory_order_acquire)) {
-                cache_router_fp16_avx2(w_fp16_layer, w_next);
-                w_fp16_ready_[next_il].store(true, std::memory_order_release);
-            }
-#endif
-            // Evaluate all 1..4 active token rows + cross-layer co-activation bonus,
-            // collecting ONLY uncached experts that land inside each row's Top-8.
-            std::array<Cand, kNumExperts> row_cands{};
-            std::array<Cand, kMaxRows * kRowTopM> uncached_picks{};
-            unsigned n_picks = 0u;
-            std::array<std::uint64_t, 4> picked_bits{};
-
+            const bool has_uncached1 =
+                ((local_uncached[0] | local_uncached[1] | local_uncached[2] | local_uncached[3]) != 0ull);
             const unsigned eval_rows = std::min<unsigned>(n_rows, kMaxRows);
-            for (unsigned r = 0; r < eval_rows; ++r) {
-                std::array<float, kNumExperts> coact_bonus{};
-                if (cur_il < kMaxLayers && n_cur_ids >= (r + 1u) * 8u) {
-                    const std::int32_t * row_ids = local_cur_ids.data() + r * 8u;
-                    for (unsigned k = 0; k < 5u; ++k) {
-                        const int id = row_ids[k];
-                        if (id < 0 || unsigned(id) >= kNumExperts) continue;
-                        const std::uint32_t cv = coact_[cur_il][unsigned(id)].load(std::memory_order_relaxed);
-                        const std::uint8_t c0 = static_cast<std::uint8_t>((cv >> 8) & 0xFFu);
-                        const std::uint8_t c1 = static_cast<std::uint8_t>((cv >> 24) & 0xFFu);
-                        if (c0 >= 2u) {
-                            const unsigned t0 = cv & 0xFFu;
-                            coact_bonus[t0] += 0.34f * std::min(1.0f, float(c0) * 0.0625f);
+
+            struct PickedLayerCand {
+                float score;
+                unsigned il;
+                unsigned ex;
+                int fd;
+            };
+            std::array<PickedLayerCand, kMaxRows * kRowTopM * 2u> all_picks{};
+            unsigned n_all_picks = 0u;
+            std::array<std::array<unsigned, 4>, kMaxRows> mid_top4{};
+            std::array<unsigned, kMaxRows> mid_top4_cnt{};
+
+            const float * w_next = routers_[next_il].w_gate.load(std::memory_order_relaxed);
+            if (w_next) {
+#if defined(__x86_64__) || defined(_M_X64)
+                std::uint16_t * w_fp16_layer = w_fp16_mem_ + std::size_t(next_il) * kNumExperts * kHiddenDim;
+                if (!w_fp16_ready_[next_il].load(std::memory_order_acquire)) {
+                    cache_router_fp16_avx2(w_fp16_layer, w_next);
+                    w_fp16_ready_[next_il].store(true, std::memory_order_release);
+                }
+#endif
+                std::array<Cand, kNumExperts> row_cands{};
+                std::array<std::uint64_t, 4> picked_bits{};
+
+                for (unsigned r = 0; r < eval_rows; ++r) {
+                    std::array<float, kNumExperts> coact_bonus{};
+                    if (cur_il < kMaxLayers && n_cur_ids >= (r + 1u) * 8u) {
+                        const std::int32_t * row_ids = local_cur_ids.data() + r * 8u;
+                        for (unsigned k = 0; k < 5u; ++k) {
+                            const int id = row_ids[k];
+                            if (id < 0 || unsigned(id) >= kNumExperts) continue;
+                            const std::uint32_t cv = coact_[cur_il][unsigned(id)].load(std::memory_order_relaxed);
+                            const std::uint8_t c0 = static_cast<std::uint8_t>((cv >> 8) & 0xFFu);
+                            const std::uint8_t c1 = static_cast<std::uint8_t>((cv >> 24) & 0xFFu);
+                            if (c0 >= 2u) {
+                                const unsigned t0 = cv & 0xFFu;
+                                coact_bonus[t0] += 0.34f * std::min(1.0f, float(c0) * 0.0625f);
+                            }
+                            if (c1 >= 2u) {
+                                const unsigned t1 = (cv >> 16) & 0xFFu;
+                                coact_bonus[t1] += 0.24f * std::min(1.0f, float(c1) * 0.0625f);
+                            }
                         }
-                        if (c1 >= 2u) {
-                            const unsigned t1 = (cv >> 16) & 0xFFu;
-                            coact_bonus[t1] += 0.24f * std::min(1.0f, float(c1) * 0.0625f);
+                    }
+
+                    const float * cur_row = local_cur.data() + std::size_t(r) * kHiddenDim;
+#if defined(__x86_64__) || defined(_M_X64)
+                    for (unsigned e = 0; e < kNumExperts; ++e) {
+                        row_cands[e] = {
+                            dot2048_fp16_avx2(w_fp16_layer + std::size_t(e) * kHiddenDim, cur_row) + coact_bonus[e],
+                            e
+                        };
+                    }
+#else
+                    for (unsigned e = 0; e < kNumExperts; ++e) {
+                        row_cands[e] = {
+                            dot2048(w_next + std::size_t(e) * kHiddenDim, cur_row) + coact_bonus[e],
+                            e
+                        };
+                    }
+#endif
+                    std::partial_sort(
+                        row_cands.begin(), row_cands.begin() + kRowTopM, row_cands.end(),
+                        [](const Cand & x, const Cand & y) { return x.score > y.score; });
+
+                    for (unsigned m_i = 0u; m_i < 4u && m_i < kRowTopM; ++m_i) {
+                        mid_top4[r][m_i] = row_cands[m_i].ex;
+                    }
+                    mid_top4_cnt[r] = 4u;
+
+                    if (has_uncached1) {
+                        const float row_top6_floor = row_cands[5].score;
+                        for (unsigned rank = 0; rank < kRowTopM; ++rank) {
+                            const unsigned ex = row_cands[rank].ex;
+                            if (rank >= 6u && coact_bonus[ex] < 0.08f) continue;
+                            if (((local_uncached[ex >> 6] >> (ex & 63u)) & 1ull) == 0ull) continue;
+                            const std::uint64_t bit = 1ull << (ex & 63u);
+                            if (picked_bits[ex >> 6] & bit) continue;
+                            picked_bits[ex >> 6] |= bit;
+                            const float rel_margin = (row_cands[rank].score - row_top6_floor) - (r >= 2u ? 0.04f : 0.0f) + 2.0f;
+                            all_picks[n_all_picks++] = { rel_margin, next_il, ex, pfd };
                         }
                     }
                 }
+            }
 
-                const float * cur_row = local_cur.data() + std::size_t(r) * kHiddenDim;
+            // 2-Layer Cascade (il + 2): when il + 1 is all-hit or leaves spare 4-lane prefetch slots (< 6 picks),
+            // score il + 2 uncached experts via 2-hop co-activation (cur_il -> il+1 -> il+2) + residual router proxy!
+            const unsigned next2_il = next_il + 1u;
+            const bool has_uncached2 =
+                has_next2 && next2_il < kMaxLayers &&
+                ((local_uncached2[0] | local_uncached2[1] | local_uncached2[2] | local_uncached2[3]) != 0ull);
+            if (has_uncached2 && n_all_picks < 6u) {
+                int pfd2 = -1;
+                std::uint64_t dummy_off2 = 0;
+                const float * w_next2 = routers_[next2_il].w_gate.load(std::memory_order_relaxed);
+                if (w_next2 && qwen_resolve_qwen4_bundle_fd_and_offset(next2_il, 0u, kQ4Stride, &pfd2, &dummy_off2) && pfd2 >= 0) {
 #if defined(__x86_64__) || defined(_M_X64)
-                for (unsigned e = 0; e < kNumExperts; ++e) {
-                    row_cands[e] = {
-                        dot2048_fp16_avx2(w_fp16_layer + std::size_t(e) * kHiddenDim, cur_row) + coact_bonus[e],
-                        e
-                    };
-                }
-#else
-                for (unsigned e = 0; e < kNumExperts; ++e) {
-                    row_cands[e] = {
-                        dot2048(w_next + std::size_t(e) * kHiddenDim, cur_row) + coact_bonus[e],
-                        e
-                    };
-                }
+                    std::uint16_t * w_fp16_layer2 = w_fp16_mem_ + std::size_t(next2_il) * kNumExperts * kHiddenDim;
+                    if (!w_fp16_ready_[next2_il].load(std::memory_order_acquire)) {
+                        cache_router_fp16_avx2(w_fp16_layer2, w_next2);
+                        w_fp16_ready_[next2_il].store(true, std::memory_order_release);
+                    }
 #endif
-                std::partial_sort(
-                    row_cands.begin(), row_cands.begin() + kRowTopM, row_cands.end(),
-                    [](const Cand & x, const Cand & y) { return x.score > y.score; });
-
-                const float row_top6_floor = row_cands[5].score;
-                for (unsigned rank = 0; rank < kRowTopM; ++rank) {
-                    const unsigned ex = row_cands[rank].ex;
-                    // Ranks 0..5 always eligible; boundary ranks 6..7 when reinforced by cross-layer co-activation or cold 32K miss cluster!
-                    if (rank >= 6u && coact_bonus[ex] < 0.08f) continue;
-                    if (((local_uncached[ex >> 6] >> (ex & 63u)) & 1ull) == 0ull) continue;
-                    const std::uint64_t bit = 1ull << (ex & 63u);
-                    if (picked_bits[ex >> 6] & bit) continue;
-                    picked_bits[ex >> 6] |= bit;
-                    const float rel_margin = (row_cands[rank].score - row_top6_floor) - (r >= 2u ? 0.04f : 0.0f);
-                    uncached_picks[n_picks++] = { rel_margin, ex };
+                    std::array<Cand, kNumExperts> row2_cands{};
+                    std::array<std::uint64_t, 4> picked2_bits{};
+                    for (unsigned r = 0u; r < eval_rows; ++r) {
+                        std::array<float, kNumExperts> coact2_bonus{};
+                        for (unsigned m_i = 0u; m_i < mid_top4_cnt[r]; ++m_i) {
+                            const unsigned mid_ex = mid_top4[r][m_i];
+                            const std::uint32_t cv2 = coact_[next_il][mid_ex].load(std::memory_order_relaxed);
+                            const std::uint8_t c0 = static_cast<std::uint8_t>((cv2 >> 8) & 0xFFu);
+                            const std::uint8_t c1 = static_cast<std::uint8_t>((cv2 >> 24) & 0xFFu);
+                            if (c0 >= 2u) {
+                                coact2_bonus[cv2 & 0xFFu] += 0.30f * std::min(1.0f, float(c0) * 0.0625f);
+                            }
+                            if (c1 >= 2u) {
+                                coact2_bonus[(cv2 >> 16) & 0xFFu] += 0.20f * std::min(1.0f, float(c1) * 0.0625f);
+                            }
+                        }
+                        const float * cur_row = local_cur.data() + std::size_t(r) * kHiddenDim;
+#if defined(__x86_64__) || defined(_M_X64)
+                        for (unsigned e = 0u; e < kNumExperts; ++e) {
+                            row2_cands[e] = {
+                                dot2048_fp16_avx2(w_fp16_layer2 + std::size_t(e) * kHiddenDim, cur_row) + coact2_bonus[e],
+                                e
+                            };
+                        }
+#else
+                        for (unsigned e = 0u; e < kNumExperts; ++e) {
+                            row2_cands[e] = {
+                                dot2048(w_next2 + std::size_t(e) * kHiddenDim, cur_row) + coact2_bonus[e],
+                                e
+                            };
+                        }
+#endif
+                        std::partial_sort(
+                            row2_cands.begin(), row2_cands.begin() + 6u, row2_cands.end(),
+                            [](const Cand & x, const Cand & y) { return x.score > y.score; });
+                        const float row2_floor = row2_cands[4].score;
+                        for (unsigned rank = 0u; rank < 5u; ++rank) {
+                            const unsigned ex2 = row2_cands[rank].ex;
+                            if (rank >= 4u && coact2_bonus[ex2] < 0.10f) continue;
+                            if (((local_uncached2[ex2 >> 6] >> (ex2 & 63u)) & 1ull) == 0ull) continue;
+                            const std::uint64_t bit = 1ull << (ex2 & 63u);
+                            if (picked2_bits[ex2 >> 6] & bit) continue;
+                            picked2_bits[ex2 >> 6] |= bit;
+                            const float rel_margin = (row2_cands[rank].score - row2_floor) - (r >= 2u ? 0.05f : 0.0f);
+                            all_picks[n_all_picks++] = { rel_margin, next2_il, ex2, pfd2 };
+                        }
+                    }
                 }
             }
 
-            if (n_picks > 1u) {
+            if (n_all_picks > 1u) {
                 std::sort(
-                    uncached_picks.begin(), uncached_picks.begin() + n_picks,
-                    [](const Cand & x, const Cand & y) { return x.score > y.score; });
+                    all_picks.begin(), all_picks.begin() + n_all_picks,
+                    [](const PickedLayerCand & x, const PickedLayerCand & y) { return x.score > y.score; });
             }
 
             std::array<ReservedShadowJob, kPrefillK> all_jobs{};
@@ -1122,11 +1214,13 @@ class QwenShadowPrefetchRing {
             {
                 std::lock_guard<std::mutex> lk(mtx_);
                 if (!has_req_ && !stop_) {
-                    for (unsigned p_idx = 0; p_idx < n_picks && n_all < kShadowK; ++p_idx) {
-                        const unsigned ex = uncached_picks[p_idx].ex;
+                    for (unsigned p_idx = 0; p_idx < n_all_picks && n_all < kShadowK; ++p_idx) {
+                        const unsigned tgt_il = all_picks[p_idx].il;
+                        const unsigned ex = all_picks[p_idx].ex;
+                        const int tgt_fd = all_picks[p_idx].fd;
                         bool already = false;
                         for (unsigned s = 0; s < kRingSlots; ++s) {
-                            if (ring_[s].state != kEmpty && ring_[s].il == next_il && ring_[s].ex == ex) {
+                            if (ring_[s].state != kEmpty && ring_[s].il == tgt_il && ring_[s].ex == ex) {
                                 already = true;
                                 break;
                             }
@@ -1142,8 +1236,8 @@ class QwenShadowPrefetchRing {
                             }
                         }
                         if (chosen_slot >= kRingSlots) break;
-                        ring_[chosen_slot] = { next_il, ex, kInFlight, false, ++tick_ };
-                        all_jobs[n_all++] = { pfd, chosen_slot, next_il, ex, false };
+                        ring_[chosen_slot] = { tgt_il, ex, kInFlight, false, ++tick_ };
+                        all_jobs[n_all++] = { tgt_fd, chosen_slot, tgt_il, ex, false };
                     }
                 }
             }
@@ -1239,17 +1333,34 @@ public:
         last_obs_n_ids_ = n_ids;
     }
 
-    void kick_next_layer(
+    void kick_next_layer_cascade(
         unsigned cur_il,
         unsigned next_il,
         std::size_t bundle_stride,
         const std::int32_t * next_slot_map,
+        const std::int32_t * next2_slot_map,
         unsigned n_expert,
-        unsigned cur_layer_misses) noexcept
+        unsigned cur_layer_misses,
+        bool allow_ahead_heat) noexcept
     {
-        if (cur_layer_misses < 1u || cur_il >= kMaxLayers || next_il >= kMaxLayers ||
+        if (cur_il >= kMaxLayers || next_il >= kMaxLayers ||
             bundle_stride != kQ4Stride || !next_slot_map || n_expert != kNumExperts) {
             return;
+        }
+        if (cur_layer_misses >= 1u) {
+            layer_miss_heat_[cur_il].store(4u, std::memory_order_relaxed);
+        } else {
+            const std::uint8_t prev_h = layer_miss_heat_[cur_il].load(std::memory_order_relaxed);
+            if (prev_h > 0u) {
+                layer_miss_heat_[cur_il].store(static_cast<std::uint8_t>(prev_h - 1u), std::memory_order_relaxed);
+            }
+        }
+        if (cur_layer_misses < 1u) {
+            if (!allow_ahead_heat) return;
+            const bool next_hot = (layer_miss_heat_[next_il].load(std::memory_order_relaxed) > 0u) ||
+                                  (next_il + 1u < kMaxLayers &&
+                                   layer_miss_heat_[next_il + 1u].load(std::memory_order_relaxed) > 0u);
+            if (!next_hot) return;
         }
         const float * cur_ptr = routers_[cur_il].cur.load(std::memory_order_relaxed);
         const float * w_next  = routers_[next_il].w_gate.load(std::memory_order_relaxed);
@@ -1263,8 +1374,21 @@ public:
                 uncached[e >> 6] |= (1ull << (e & 63u));
             }
         }
-        if ((uncached[0] | uncached[1] | uncached[2] | uncached[3]) == 0ull) {
-            return; // 100% of next_il experts are already cached!
+        std::array<std::uint64_t, 4> uncached2{};
+        bool has_next2 = false;
+        if (next2_slot_map && next_il + 1u < kMaxLayers &&
+            g_direct_bundle_part_fd_plus1[next_il + 1u].load(std::memory_order_relaxed) > 0 &&
+            routers_[next_il + 1u].w_gate.load(std::memory_order_relaxed) != nullptr) {
+            for (unsigned e = 0; e < kNumExperts; ++e) {
+                if (next2_slot_map[e] < 0) {
+                    uncached2[e >> 6] |= (1ull << (e & 63u));
+                }
+            }
+            has_next2 = ((uncached2[0] | uncached2[1] | uncached2[2] | uncached2[3]) != 0ull);
+        }
+        const bool has_unc1 = ((uncached[0] | uncached[1] | uncached[2] | uncached[3]) != 0ull);
+        if (!has_unc1 && !has_next2) {
+            return; // Both next_il and next_il + 1 are 100% cached!
         }
 
         {
@@ -1281,6 +1405,8 @@ public:
                 req_n_cur_ids_ = 0u;
             }
             req_uncached_bits_ = uncached;
+            req_uncached_bits2_ = uncached2;
+            req_has_next2_ = has_next2;
 #if defined(__x86_64__) || defined(_M_X64)
             for (unsigned r = 0; r < n_rows; ++r) {
                 stream_copy_f32_2048_avx2(req_cur_.data() + std::size_t(r) * kHiddenDim, cur_ptr + std::size_t(r) * kHiddenDim);
@@ -1291,6 +1417,146 @@ public:
             has_req_ = true;
         }
         cv_req_.notify_one();
+    }
+
+    void kick_next_layer(
+        unsigned cur_il,
+        unsigned next_il,
+        std::size_t bundle_stride,
+        const std::int32_t * next_slot_map,
+        unsigned n_expert,
+        unsigned cur_layer_misses) noexcept
+    {
+        kick_next_layer_cascade(
+            cur_il, next_il, bundle_stride, next_slot_map, nullptr, n_expert, cur_layer_misses, false);
+    }
+
+    struct CoactFileHeader {
+        char magic[8];
+        std::uint32_t version;
+        std::uint32_t n_layers;
+        std::uint32_t n_experts;
+        std::uint32_t non_zero_cells;
+        std::uint64_t checksum;
+    };
+
+    static std::uint64_t coact_fnv1a64(const void * data, std::size_t n) noexcept {
+        std::uint64_t h = 14695981039346656037ULL;
+        const auto * p = static_cast<const std::uint8_t *>(data);
+        for (std::size_t i = 0; i < n; ++i) {
+            h ^= static_cast<std::uint64_t>(p[i]);
+            h *= 1099511628211ULL;
+        }
+        return h;
+    }
+
+    bool save_coact(const char * path) const noexcept {
+        if (!path || !*path) return false;
+        std::array<std::uint32_t, kMaxLayers * kNumExperts> flat{};
+        std::uint32_t non_zero = 0u;
+        for (unsigned il = 0u; il < kMaxLayers; ++il) {
+            for (unsigned ex = 0u; ex < kNumExperts; ++ex) {
+                const std::uint32_t v = coact_[il][ex].load(std::memory_order_relaxed);
+                flat[il * kNumExperts + ex] = v;
+                if (v != 0u) ++non_zero;
+            }
+        }
+        if (non_zero < 64u) return false;
+        CoactFileHeader hdr{};
+        std::memcpy(hdr.magic, "Q4COAC01", 8u);
+        hdr.version = 1u;
+        hdr.n_layers = kMaxLayers;
+        hdr.n_experts = kNumExperts;
+        hdr.non_zero_cells = non_zero;
+        hdr.checksum = coact_fnv1a64(flat.data(), sizeof(flat));
+
+        char tmp_path[512];
+        const int sn = std::snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path);
+        if (sn <= 0 || std::size_t(sn) >= sizeof(tmp_path)) return false;
+        (void)std::remove(tmp_path);
+#if defined(_WIN32)
+        const int fd = ::_open(tmp_path, _O_WRONLY | _O_CREAT | _O_TRUNC | _O_BINARY, 0644);
+#else
+        const int fd = __real_open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+#endif
+        if (fd < 0) return false;
+        auto wr_all = [&](const void * src, std::size_t len) noexcept -> bool {
+            const auto * p = static_cast<const std::uint8_t *>(src);
+            std::size_t done = 0u;
+            while (done < len) {
+#if defined(_WIN32)
+                const int w = ::_write(fd, p + done, static_cast<unsigned>(len - done));
+#else
+                const ssize_t w = ::write(fd, p + done, len - done);
+#endif
+                if (w <= 0) return false;
+                done += static_cast<std::size_t>(w);
+            }
+            return true;
+        };
+        const bool ok = wr_all(&hdr, sizeof(hdr)) && wr_all(flat.data(), sizeof(flat));
+#if defined(_WIN32)
+        ::_close(fd);
+#else
+        __real_close(fd);
+#endif
+        if (!ok) {
+            (void)std::remove(tmp_path);
+            return false;
+        }
+        if (std::rename(tmp_path, path) != 0) {
+            (void)std::remove(path);
+            if (std::rename(tmp_path, path) != 0) {
+                (void)std::remove(tmp_path);
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool load_coact(const char * path) noexcept {
+        if (!path || !*path) return false;
+#if defined(_WIN32)
+        const int fd = ::_open(path, _O_RDONLY | _O_BINARY);
+#else
+        const int fd = __real_open(path, O_RDONLY, 0);
+#endif
+        if (fd < 0) return false;
+        auto rd_all = [&](void * dst, std::size_t len) noexcept -> bool {
+            auto * p = static_cast<std::uint8_t *>(dst);
+            std::size_t done = 0u;
+            while (done < len) {
+#if defined(_WIN32)
+                const int r = ::_read(fd, p + done, static_cast<unsigned>(len - done));
+#else
+                const ssize_t r = ::read(fd, p + done, len - done);
+#endif
+                if (r <= 0) return false;
+                done += static_cast<std::size_t>(r);
+            }
+            return true;
+        };
+        CoactFileHeader hdr{};
+        std::array<std::uint32_t, kMaxLayers * kNumExperts> flat{};
+        const bool ok = rd_all(&hdr, sizeof(hdr)) &&
+                        std::memcmp(hdr.magic, "Q4COAC01", 8u) == 0 &&
+                        hdr.version == 1u &&
+                        hdr.n_layers == kMaxLayers &&
+                        hdr.n_experts == kNumExperts &&
+                        rd_all(flat.data(), sizeof(flat)) &&
+                        coact_fnv1a64(flat.data(), sizeof(flat)) == hdr.checksum;
+#if defined(_WIN32)
+        ::_close(fd);
+#else
+        __real_close(fd);
+#endif
+        if (!ok) return false;
+        for (unsigned il = 0u; il < kMaxLayers; ++il) {
+            for (unsigned ex = 0u; ex < kNumExperts; ++ex) {
+                coact_[il][ex].store(flat[il * kNumExperts + ex], std::memory_order_relaxed);
+            }
+        }
+        return true;
     }
 
     void kick_prefill_next_layer(
@@ -1505,6 +1771,23 @@ extern "C" __attribute__((visibility("default"))) void qwen_shadow_kick_next_lay
     const std::int32_t * next_slot_map, unsigned n_expert, unsigned cur_layer_misses) noexcept
 {
     g_shadow_prefetch_ring.kick_next_layer(cur_il, next_il, bundle_stride, next_slot_map, n_expert, cur_layer_misses);
+}
+
+extern "C" __attribute__((visibility("default"))) void qwen_shadow_kick_next_layer_cascade(
+    unsigned cur_il, unsigned next_il, std::size_t bundle_stride,
+    const std::int32_t * next_slot_map, const std::int32_t * next2_slot_map,
+    unsigned n_expert, unsigned cur_layer_misses) noexcept
+{
+    g_shadow_prefetch_ring.kick_next_layer_cascade(
+        cur_il, next_il, bundle_stride, next_slot_map, next2_slot_map, n_expert, cur_layer_misses, true);
+}
+
+extern "C" __attribute__((visibility("default"))) bool qwen_shadow_save_coact(const char * path) noexcept {
+    return g_shadow_prefetch_ring.save_coact(path);
+}
+
+extern "C" __attribute__((visibility("default"))) bool qwen_shadow_load_coact(const char * path) noexcept {
+    return g_shadow_prefetch_ring.load_coact(path);
 }
 
 extern "C" __attribute__((visibility("default"))) void qwen_shadow_kick_prefill_next_layer(
