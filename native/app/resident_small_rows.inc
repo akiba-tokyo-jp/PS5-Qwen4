@@ -174,13 +174,13 @@ bool prewarm_small_rows_wide(
     require_completed_window();
     if(!row_cache_selected_||!execute||!row_indices||n_indices<=32||n_indices>8192||
        !(bytes==256||bytes==320||bytes==4096||bytes==5120)||row_stride<bytes)return false;
-    const auto range=candidate_range([&](const auto&r){return base_at>=r.at&&base_at<r.at+r.bytes;});
-    if(range==ranges_.end())return false;
-    const std::size_t file=range->file;
-    const std::uint64_t file_bytes=files_[file].bytes;
-    const std::uint64_t base_off=range->offset+(base_at-range->at);
+    const auto first_it=candidate_range([&](const auto&r){return base_at>=r.at&&base_at<r.at+r.bytes;});
+    if(first_it==ranges_.cend())return false;
+    const std::size_t first_idx=static_cast<std::size_t>(first_it-ranges_.cbegin());
+    const std::size_t ple_owner=first_it->owner;
 
     struct PendingRow {
+        std::size_t file;
         std::uint64_t off;
         std::uint64_t begin;
         std::uint64_t end;
@@ -191,27 +191,45 @@ bool prewarm_small_rows_wide(
         const std::int32_t ridx=row_indices[k];
         if(ridx<0)continue;
         const std::uint64_t rel=static_cast<std::uint64_t>(ridx)*row_stride;
-        if(rel>range->bytes-(base_at-range->at)||bytes>range->bytes-(base_at-range->at)-rel)continue;
-        const std::uint64_t off=base_off+rel;
+        if(rel>std::numeric_limits<std::uintptr_t>::max()-base_at)continue;
+        const std::uintptr_t row_at=base_at+static_cast<std::uintptr_t>(rel);
+        const Range*rp=nullptr;
+        if(row_at>=first_it->at){
+            const std::size_t est_idx=first_idx+static_cast<std::size_t>((row_at-first_it->at)>>29);
+            if(est_idx<ranges_.size()){
+                const auto&cand=ranges_[est_idx];
+                if(cand.owner==ple_owner&&row_at>=cand.at&&row_at<cand.at+cand.bytes){
+                    rp=&cand;
+                }
+            }
+        }
+        if(!rp){
+            const auto it=candidate_range([&](const auto&r){
+                return r.owner==ple_owner&&row_at>=r.at&&row_at<r.at+r.bytes;
+            });
+            if(it!=ranges_.cend())rp=&(*it);
+        }
+        if(!rp||bytes>rp->bytes-(row_at-rp->at))continue;
+        const std::size_t file=rp->file;
+        const std::uint64_t file_bytes=files_[file].bytes;
+        const std::uint64_t off=rp->offset+(row_at-rp->at);
         if(row_cache_.contains_readonly(file,off,bytes))continue;
         const std::uint64_t bg=off-(off%model_read_alignment);
         const std::uint64_t ed=bg+rounded(off-bg+bytes);
         if(ed>file_bytes)continue;
-        miss_rows.push_back({off,bg,ed});
+        miss_rows.push_back({file,off,bg,ed});
     }
     if(miss_rows.empty())return true;
 
     std::sort(miss_rows.begin(),miss_rows.end(),[](const PendingRow&a,const PendingRow&b){
-        return a.off<b.off;
+        return (a.file!=b.file)?(a.file<b.file):(a.off<b.off);
     });
     miss_rows.erase(
         std::unique(miss_rows.begin(),miss_rows.end(),[](const PendingRow&a,const PendingRow&b){
-            return a.off==b.off;
+            return a.file==b.file&&a.off==b.off;
         }),
         miss_rows.end());
 
-    int fd=-1;
-    {ProfileScope timing(stats_.handle_ns);fd=handle(file);}
     {ProfileScope timing(stats_.headroom_ns);
      if(ops_.system_headroom()<model_read_system_reserve+model_read_flexible_metadata_margin)
          fail("Wide small-row prewarm cannot preserve system memory reserves");}
@@ -219,29 +237,37 @@ bool prewarm_small_rows_wide(
     std::array<void*,4>leases{};
     for(unsigned i=0;i<4;++i)leases[i]=static_cast<unsigned char*>(scratch_)+i*(model_read_window/4);
 
-    constexpr std::uint64_t kCoalesceGap = 65536ull;
-    constexpr std::uint64_t kMaxSpan     = model_read_window / 4;
+    // Zero empty-page gap amplification: coalesce only rows sharing the same or contiguous 16 KiB page within the same 512 MiB shard!
+    constexpr std::uint64_t kMaxSpan = model_read_window / 4;
+    std::size_t last_file=SIZE_MAX;
+    int last_fd=-1;
     std::size_t cursor=0;
     while(cursor<miss_rows.size()){
         std::array<SourceReadRequest,12>requests{};
         std::array<std::pair<std::size_t,std::size_t>,12>grp_slice{};
         unsigned groups=0;
         while(cursor<miss_rows.size()&&groups<12u){
+            const std::size_t g_file=miss_rows[cursor].file;
+            if(g_file!=last_file){
+                ProfileScope timing(stats_.handle_ns);
+                last_fd=handle(g_file);
+                last_file=g_file;
+            }
             const std::size_t g_start=cursor;
             std::uint64_t g_begin=miss_rows[cursor].begin;
             std::uint64_t g_end=miss_rows[cursor].end;
             ++cursor;
-            while(cursor<miss_rows.size()){
+            while(cursor<miss_rows.size()&&miss_rows[cursor].file==g_file){
                 const auto&nx=miss_rows[cursor];
                 const std::uint64_t cand_end=std::max(g_end,nx.end);
-                if(nx.begin<=g_end+kCoalesceGap&&(cand_end-g_begin)<=kMaxSpan){
+                if(nx.begin<=g_end&&(cand_end-g_begin)<=kMaxSpan){
                     g_end=cand_end;
                     ++cursor;
                 }else{
                     break;
                 }
             }
-            requests[groups]={fd,nullptr,static_cast<std::size_t>(g_end-g_begin),g_begin};
+            requests[groups]={last_fd,nullptr,static_cast<std::size_t>(g_end-g_begin),g_begin};
             grp_slice[groups]={g_start,cursor};
             ++groups;
         }
@@ -258,7 +284,7 @@ bool prewarm_small_rows_wide(
                 {ProfileScope timing(consumer_ns);
                  for(std::size_t ri=grp_slice[g].first;ri<grp_slice[g].second;++ri){
                      const void*row=static_cast<const unsigned char*>(target)+(miss_rows[ri].off-requests[g].offset);
-                     row_cache_.put(file,miss_rows[ri].off,bytes,row);
+                     row_cache_.put(miss_rows[ri].file,miss_rows[ri].off,bytes,row);
                      ++used;
                  }}
                 ++returned;++stats_.physical_read_calls;stats_.physical_read_bytes+=requests[g].bytes;

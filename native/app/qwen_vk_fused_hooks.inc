@@ -1618,6 +1618,49 @@ static bool qwen_try_run_continuous_decode_sched(
     struct ggml_cgraph * graph,
     ggml_backend_t vk_backend,
     ggml_backend_vk_context * vk_ctx,
+    enum ggml_status * out_status);
+
+static std::array<std::atomic<uint8_t>, kQwenSpecSelMaxLayers> g_qwen_layer_miss_cooldown{};
+
+extern "C" __attribute__((visibility("default"))) void qwen_vk_note_decode_layer_miss(
+    unsigned il, unsigned n_misses) noexcept
+{
+    if (il >= kQwenSpecSelMaxLayers) return;
+    auto & slot = g_qwen_layer_miss_cooldown[il];
+    if (n_misses > 0u) {
+        const uint8_t cd = (n_misses >= 2u) ? 5u : 3u;
+        slot.store(cd, std::memory_order_relaxed);
+    } else {
+        uint8_t cur = slot.load(std::memory_order_relaxed);
+        if (cur > 0u) {
+            slot.store(static_cast<uint8_t>(cur - 1u), std::memory_order_relaxed);
+        }
+    }
+}
+
+static inline void qwen_count_clean_decode_layers(
+    uint32_t * out_clean_layers, uint32_t * out_clean_pairs) noexcept
+{
+    uint32_t clean = 0u;
+    uint32_t pairs = 0u;
+    bool prev_clean = false;
+    for (unsigned il = 0u; il < 40u; ++il) {
+        const bool is_c = (g_qwen_layer_miss_cooldown[il].load(std::memory_order_relaxed) == 0u);
+        if (is_c) {
+            ++clean;
+            if (prev_clean) ++pairs;
+        }
+        prev_clean = is_c;
+    }
+    if (out_clean_layers) *out_clean_layers = clean;
+    if (out_clean_pairs) *out_clean_pairs = pairs;
+}
+
+static bool qwen_try_run_continuous_decode_sched(
+    ggml_backend_sched_t sched,
+    struct ggml_cgraph * graph,
+    ggml_backend_t vk_backend,
+    ggml_backend_vk_context * vk_ctx,
     enum ggml_status * out_status)
 {
     if (!sched || !graph || !vk_backend || !vk_ctx || !out_status) return false;
@@ -1633,20 +1676,25 @@ static bool qwen_try_run_continuous_decode_sched(
     if (win_w > 40u) win_w = 40u;
 
     // Fast zero-overhead hysteresis during cold / cache-warming passes:
-    // keep normal single-call scheduler execution on passes with >= 3 expert misses,
-    // step straight to 16 on a 0-miss pass, or engage 8-layer sub-windows on near-hot passes (1..2 misses across all 40 layers).
+    // step straight to 16 on a 0-miss pass, 8 on 1..2 misses, or engage 6-layer per-layer-cooldown
+    // adaptive sub-windows whenever >= 14 layers and >= 4 adjacent layer pairs have 0 miss cooldown!
     if (win_w <= 1u && qwen_app_moe_total_misses) {
         const uint64_t misses_before = qwen_app_moe_total_misses();
         const enum ggml_status st = __real_ggml_backend_sched_graph_compute_async(sched, graph);
         if (st == GGML_STATUS_SUCCESS) {
             const uint64_t misses_after = qwen_app_moe_total_misses();
             const uint64_t pass_misses = (misses_after >= misses_before) ? (misses_after - misses_before) : 0u;
+            uint32_t clean_layers = 0u, clean_pairs = 0u;
+            qwen_count_clean_decode_layers(&clean_layers, &clean_pairs);
             if (pass_misses == 0u) {
                 g_qwen_cont_clean_pass_streak.fetch_add(1u, std::memory_order_relaxed);
                 g_qwen_cont_window_width.store(16u, std::memory_order_relaxed);
             } else if (pass_misses <= 2u) {
                 g_qwen_cont_clean_pass_streak.store(0u, std::memory_order_relaxed);
                 g_qwen_cont_window_width.store(8u, std::memory_order_relaxed);
+            } else if (pass_misses <= 28u && clean_layers >= 18u && clean_pairs >= 6u) {
+                g_qwen_cont_clean_pass_streak.store(0u, std::memory_order_relaxed);
+                g_qwen_cont_window_width.store(5u, std::memory_order_relaxed);
             } else {
                 g_qwen_cont_clean_pass_streak.store(0u, std::memory_order_relaxed);
             }
@@ -1654,6 +1702,8 @@ static bool qwen_try_run_continuous_decode_sched(
         *out_status = st;
         return true;
     }
+
+    const uint64_t total_misses_before = qwen_app_moe_total_misses ? qwen_app_moe_total_misses() : 0ull;
 
     auto * sc = reinterpret_cast<QwenSchedCompat *>(sched);
     if (sc->callback_eval != nullptr || sc->n_copies != 1) return false;
@@ -1724,6 +1774,25 @@ static bool qwen_try_run_continuous_decode_sched(
         ++eligible_count;
     }
     if (eligible_count < 2) return false;
+
+    size_t max_n_ids = 0u;
+    for (int s_i = 1; s_i < n_splits; ++s_i) {
+        if (meta[static_cast<size_t>(s_i)].eligible && meta[static_cast<size_t>(s_i)].n_ids > max_n_ids) {
+            max_n_ids = meta[static_cast<size_t>(s_i)].n_ids;
+        }
+    }
+    // Width-3 / Width-4 (24..32 routed expert lookups/layer) already amortizes 3..4 tokens per Trunk pass:
+    // require genuinely high layer stability (>= 28 clean layers, >= 10 clean pairs) and cap sub-windows to 4
+    // so speculative window rollbacks never erode MTP2/MTP3 Width-4 gains!
+    if (max_n_ids >= 24u && win_w < 10u) {
+        uint32_t cl_w = 0u, cp_w = 0u;
+        qwen_count_clean_decode_layers(&cl_w, &cp_w);
+        if (cl_w < 34u || cp_w < 14u) {
+            *out_status = __real_ggml_backend_sched_graph_compute_async(sched, graph);
+            return true;
+        }
+        if (win_w > 4u) win_w = 4u;
+    }
 
     ggml_backend_buffer_type_t vk_buft = ggml_backend_get_default_buffer_type(vk_backend);
     ggml_backend_buffer_t galloc_buf = nullptr;
@@ -1818,6 +1887,16 @@ static bool qwen_try_run_continuous_decode_sched(
     raw_ranges.reserve(96);
     ckpt_spans.reserve(96);
 
+    auto is_split_subwin_clean = [&](int idx) noexcept -> bool {
+        if (idx < 0 || idx >= n_splits) return false;
+        const auto & m = meta[static_cast<size_t>(idx)];
+        if (!m.eligible || m.il < 0 || m.il >= int32_t(kQwenSpecSelMaxLayers)) return false;
+        return g_qwen_layer_miss_cooldown[static_cast<size_t>(m.il)].load(std::memory_order_relaxed) == 0u;
+    };
+    auto has_clean_pair_at = [&](int idx) noexcept -> bool {
+        return (idx + 1 < n_splits) && is_split_subwin_clean(idx) && is_split_subwin_clean(idx + 1);
+    };
+
     int s = 0;
     uint32_t cur_win_cap = win_w;
     bool reset_cap_for_s = true;
@@ -1826,14 +1905,14 @@ static bool qwen_try_run_continuous_decode_sched(
             cur_win_cap = win_w;
             reset_cap_for_s = false;
         }
-        if (!meta[static_cast<size_t>(s)].eligible || cur_win_cap <= 1u) {
+        if (!has_clean_pair_at(s) || cur_win_cap <= 1u) {
             int run_end = s;
             if (win_w <= 1u) {
                 run_end = n_splits - 1;
             } else if (cur_win_cap <= 1u) {
                 run_end = s;
             } else {
-                while (run_end + 1 < n_splits && !meta[static_cast<size_t>(run_end + 1)].eligible) {
+                while (run_end + 1 < n_splits && !has_clean_pair_at(run_end + 1)) {
                     ++run_end;
                 }
             }
@@ -1855,7 +1934,7 @@ static bool qwen_try_run_continuous_decode_sched(
 
         int s_end = s;
         while (s_end + 1 < n_splits &&
-               meta[static_cast<size_t>(s_end + 1)].eligible &&
+               is_split_subwin_clean(s_end + 1) &&
                uint32_t(s_end + 1 - s + 1) <= cur_win_cap) {
             ++s_end;
         }
@@ -2140,20 +2219,24 @@ static bool qwen_try_run_continuous_decode_sched(
             }
             g_qwen_cont_windows_all_hit.fetch_add(1, std::memory_order_relaxed);
             g_qwen_cont_elided_syncs.fetch_add(static_cast<uint64_t>(s_end - s), std::memory_order_relaxed);
-            win_w = (win_w < 10u) ? 10u : ((win_w < 20u) ? 20u : 40u);
+            if (win_w >= 10u) {
+                win_w = (win_w < 20u) ? 20u : 40u;
+            } else if (max_n_ids <= 16u && win_w < 6u) {
+                win_w = 6u;
+            }
             s = s_end + 1;
             reset_cap_for_s = true;
             continue;
         }
 
-        // Miss (or untraced fallback) at s_miss: restore pre-window GPU checkpoint cleanly and step down gradually
-        // on single-miss hot windows (40 -> 10, 16/10 -> 8) while dropping immediately to 1 on >= 2 missed windows!
+        // Miss (or untraced fallback) at s_miss: restore pre-window GPU checkpoint cleanly and drop immediately
+        // to 1 on >= 2 missed sub-windows so noisy passes never burn extra speculative window replays!
         ++misses_this_pass;
         auto step_down_win_w = [](uint32_t cur_w, uint32_t pass_m, bool traced_ok) noexcept -> uint32_t {
             if (!traced_ok || pass_m >= 2u) return 1u;
             if (cur_w >= 24u) return 10u;
-            if (cur_w >= 10u) return 8u;
-            return 1u;
+            if (cur_w >= 10u) return 6u;
+            return 4u;
         };
         g_qwen_cont_clean_pass_streak.store(0u, std::memory_order_relaxed);
         g_qwen_cont_window_replays.fetch_add(1, std::memory_order_relaxed);
@@ -2278,8 +2361,21 @@ static bool qwen_try_run_continuous_decode_sched(
         reset_cap_for_s = true;
     }
 
-    if (misses_this_pass == 0u && win_w > 1u && win_w < 40u) {
-        win_w = (win_w < 16u) ? 16u : 40u;
+    if (win_w > 1u) {
+        const uint64_t total_misses_after = qwen_app_moe_total_misses ? qwen_app_moe_total_misses() : total_misses_before;
+        const uint64_t total_pass_misses =
+            (total_misses_after >= total_misses_before) ? (total_misses_after - total_misses_before) : 0ull;
+        uint32_t clean_layers = 0u, clean_pairs = 0u;
+        qwen_count_clean_decode_layers(&clean_layers, &clean_pairs);
+        if (clean_layers < 18u || clean_pairs < 6u || total_pass_misses > 28ull) {
+            win_w = 1u;
+        } else if (misses_this_pass == 0u && total_pass_misses == 0ull && clean_layers >= 38u) {
+            win_w = (win_w < 16u) ? 16u : 40u;
+        } else if (clean_layers < 36u && win_w > 6u) {
+            win_w = 6u;
+        } else if (misses_this_pass == 0u && win_w < 5u) {
+            win_w = 5u;
+        }
     }
     g_qwen_cont_window_width.store(win_w, std::memory_order_relaxed);
     *out_status = GGML_STATUS_SUCCESS;

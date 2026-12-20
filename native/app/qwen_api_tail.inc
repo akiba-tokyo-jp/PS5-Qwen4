@@ -57,13 +57,23 @@
 #if defined(QWEN4_NATIVE_TITLE)
         struct Qwen4DirectBundleFdOwner {
             std::array<int, 41> fds;
+            std::array<int, 41> shadow_fds;
             std::uint32_t opened_count = 0;
-            Qwen4DirectBundleFdOwner() noexcept { fds.fill(-1); }
+            std::uint32_t shadow_opened_count = 0;
+            Qwen4DirectBundleFdOwner() noexcept {
+                fds.fill(-1);
+                shadow_fds.fill(-1);
+            }
             ~Qwen4DirectBundleFdOwner() {
-                for (int & fd : fds) {
-                    if (fd >= 0) {
-                        (void)close(fd);
-                        fd = -1;
+                for (unsigned il = 0; il < 41u; ++il) {
+                    if (shadow_fds[il] >= 0) {
+                        qwen_register_shadow_bundle_fd(il, -1);
+                        (void)close(shadow_fds[il]);
+                        shadow_fds[il] = -1;
+                    }
+                    if (fds[il] >= 0) {
+                        (void)close(fds[il]);
+                        fds[il] = -1;
                     }
                 }
             }
@@ -71,18 +81,35 @@
                 for (const auto & dir : dirs) {
                     if (dir.empty()) continue;
                     std::uint32_t got = 0;
+                    std::uint32_t sgot = 0;
                     for (unsigned il = 0; il < 41u; ++il) {
-                        if (fds[il] >= 0) { ++got; continue; }
                         char rel[32];
                         std::snprintf(rel, sizeof(rel), "/part-%03u.bin", il);
                         const std::string p = dir + rel;
-                        int fd = open(p.c_str(), O_RDONLY | O_DIRECT);
-                        if (fd >= 0) {
-                            fds[il] = fd;
+                        if (fds[il] >= 0) {
                             ++got;
+                        } else {
+                            int fd = open(p.c_str(), O_RDONLY | O_DIRECT);
+                            if (fd >= 0) {
+                                fds[il] = fd;
+                                ++got;
+                            }
+                        }
+                        if (fds[il] >= 0) {
+                            if (shadow_fds[il] >= 0) {
+                                ++sgot;
+                            } else {
+                                int sfd = open(p.c_str(), O_RDONLY | O_DIRECT);
+                                if (sfd >= 0) {
+                                    shadow_fds[il] = sfd;
+                                    qwen_register_shadow_bundle_fd(il, sfd);
+                                    ++sgot;
+                                }
+                            }
                         }
                     }
                     if (got > opened_count) opened_count = got;
+                    if (sgot > shadow_opened_count) shadow_opened_count = sgot;
                     if (opened_count >= 40u) break;
                 }
             }
@@ -106,7 +133,7 @@
         qwen_api_opt::MtpSpeculativeDecoder mtp_decoder;
 #if defined(QWEN4_NATIVE_TITLE)
         prefix_cache.configure_ssd_store(
-            qwen_p3_ssd_prefix_dir, qwen_p3_ssd_prefix_enabled, n_ctx_live, configured_prefill_tokens, false, qwen4_kv_q8_0);
+            qwen_p3_ssd_prefix_dir, qwen_p3_ssd_prefix_enabled, n_ctx_live, configured_prefill_tokens, false, qwen4_kv_q8_0, qwen4_multi_slot_32k);
 #else
         prefix_cache.configure_ssd_store(
             qwen_p3_ssd_prefix_dir, qwen_p3_ssd_prefix_enabled, n_ctx_live, configured_prefill_tokens, false);
@@ -196,6 +223,8 @@
             ex["moe_residency_magic"] = "Q4MOER01";
             ex["prefix_ssd_magic"] = "Q4PXSSD1";
             ex["qwen4_bundle_parts_opened"] = qwen4_bundle_fds.opened_count;
+            ex["qwen4_shadow_bundle_parts_opened"] = qwen4_bundle_fds.shadow_opened_count;
+            ex["prefix_multi_slot_32k"] = qwen4_multi_slot_32k;
 #endif
             ex["prefix_cache"] = {
                 {"exact_hits", prefix_cache.stats.exact_hits},
@@ -431,6 +460,8 @@
                     {"fallback_requests", mtp_decoder.stats_.fallback_requests},
                     {"mtp2_drafts", mtp_decoder.stats_.mtp2_drafts},
                     {"mtp2_accepted", mtp_decoder.stats_.mtp2_accepted},
+                    {"mtp3_drafts", mtp_decoder.stats_.mtp3_drafts},
+                    {"mtp3_accepted", mtp_decoder.stats_.mtp3_accepted},
                     {"ngram_drafts", mtp_decoder.stats_.ngram_drafts},
                     {"ngram_accepted", mtp_decoder.stats_.ngram_accepted},
                     {"multi_accept_steps", mtp_decoder.stats_.multi_accept_steps},

@@ -819,21 +819,26 @@ int main(int argc, char ** argv) {
         for (llama_token t : {8, 9, 10, 11, 12, 13, 14, 15}) ng.on_emitted(t);
         if (ng.draft_extensions(16, 3.0f, 2u, ext) != 2u || ext[0] != 42 || ext[1] != 43) return 111;
 
-        // 7d. 32K Q8_0 KV PrefixSlot sizing ({572, 124, 0, 0} MiB including inline Direct-RAM MTP state) & Q4PXSSD1 kv_q8 tag isolation.
+        // 7d. 32K Q8_0 KV PrefixSlot sizing (default {572, 0, 0, 0} MiB single-large slot; opt-in {572, 124, 0, 0} MiB multi-branch).
         qwen_app::PrefixCacheHelper c32_q8;
         c32_q8.configure_context_sizing(32768u, /*kv_q8=*/true);
         if (c32_q8.slots_[0].state_buf.large_floor() != (572ull << 20)) return 104;
-        if (c32_q8.slots_[1].state_buf.large_floor() != (124ull << 20)) return 105;
+        if (c32_q8.slots_[1].state_buf.large_floor() != 0u) return 105;
         if (c32_q8.slots_[2].state_buf.large_floor() != 0u || c32_q8.slots_[3].state_buf.large_floor() != 0u) return 106;
-        if (c32_q8.slots_[2].state_buf.ensure(4096u, 0)) return 107;
+        if (c32_q8.slots_[1].state_buf.ensure(4096u, 0) || c32_q8.slots_[2].state_buf.ensure(4096u, 0)) return 107;
+        c32_q8.configure_context_sizing(32768u, /*kv_q8=*/true, /*multi_branch_32k=*/true);
+        if (c32_q8.slots_[0].state_buf.large_floor() != (572ull << 20)) return 117;
+        if (c32_q8.slots_[1].state_buf.large_floor() != (124ull << 20)) return 118;
 
-        // 7c. QwenShadowPrefetchRing: background FP16 router scoring + O_DIRECT pread + zero-wait consume.
+        // 7c. QwenShadowPrefetchRing: background FP16 router scoring + dedicated shadow O_DIRECT FD + zero-wait consume.
         const auto p1_q4 = scratch / "qwen4-expert-bundles/part-001.bin";
         constexpr std::size_t kQ4Role = 589824u;
         constexpr std::size_t kQ4Stride = 3u * kQ4Role;
         if (!write_bundle_file(p1_q4, 1u, {2u, 5u, 8u}, kQ4Role, kQ4Role, kQ4Role)) return 95;
         const int fd1 = __wrap_open(p1_q4.string().c_str(), O_RDONLY | O_DIRECT);
-        if (fd1 < 0) return 96;
+        const int fd1_shadow = __wrap_open(p1_q4.string().c_str(), O_RDONLY | O_DIRECT);
+        if (fd1 < 0 || fd1_shadow < 0 || fd1 == fd1_shadow) return 96;
+        qwen_register_shadow_bundle_fd(1u, fd1_shadow);
 
         alignas(32) std::vector<float> cur0(2048, 0.0f);
         cur0[0] = 1.0f;
@@ -948,6 +953,7 @@ int main(int argc, char ** argv) {
         if (!got11_l2 || d0[0] != pattern_byte(2u, 11u, 0u, 0u)) return 116;
 
         __wrap_close(fd2);
+        __wrap_close(fd1_shadow);
         __wrap_close(fd1);
     }
 

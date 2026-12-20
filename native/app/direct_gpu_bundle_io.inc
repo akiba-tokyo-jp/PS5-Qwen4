@@ -239,6 +239,26 @@ static inline bool qwen_resolve_qwen4_bundle_fd_and_offset(
     return true;
 }
 
+static std::array<std::atomic<int>, 41> g_shadow_bundle_part_fd_plus1{};
+
+static inline bool qwen_resolve_qwen4_shadow_bundle_fd_and_offset(
+    unsigned il,
+    unsigned ex,
+    std::size_t bundle_stride,
+    int * out_fd,
+    std::uint64_t * out_offset) noexcept
+{
+    if (!out_fd || !out_offset || il >= 41u || ex >= 256u || bundle_stride == 0u) return false;
+    int fd_p1 = g_shadow_bundle_part_fd_plus1[il].load(std::memory_order_relaxed);
+    if (fd_p1 <= 0) {
+        fd_p1 = g_direct_bundle_part_fd_plus1[il].load(std::memory_order_relaxed);
+    }
+    if (fd_p1 <= 0) return false;
+    *out_fd = fd_p1 - 1;
+    *out_offset = static_cast<std::uint64_t>(ex) * static_cast<std::uint64_t>(bundle_stride);
+    return true;
+}
+
 static inline bool qwen_resolve_bundle_fd_and_offset(int bidx, int * out_fd, std::uint64_t * out_offset) noexcept {
     if (!out_fd || !out_offset || bidx < 0) return false;
     int slot_idx = -1;
@@ -978,7 +998,7 @@ class QwenShadowPrefetchRing {
             if (next_il >= kMaxLayers) continue;
             int pfd = -1;
             std::uint64_t dummy_off = 0;
-            if (!qwen_resolve_qwen4_bundle_fd_and_offset(next_il, 0u, kQ4Stride, &pfd, &dummy_off) || pfd < 0) {
+            if (!qwen_resolve_qwen4_shadow_bundle_fd_and_offset(next_il, 0u, kQ4Stride, &pfd, &dummy_off) || pfd < 0) {
                 continue;
             }
 
@@ -1145,7 +1165,7 @@ class QwenShadowPrefetchRing {
                 int pfd2 = -1;
                 std::uint64_t dummy_off2 = 0;
                 const float * w_next2 = routers_[next2_il].w_gate.load(std::memory_order_relaxed);
-                if (w_next2 && qwen_resolve_qwen4_bundle_fd_and_offset(next2_il, 0u, kQ4Stride, &pfd2, &dummy_off2) && pfd2 >= 0) {
+                if (w_next2 && qwen_resolve_qwen4_shadow_bundle_fd_and_offset(next2_il, 0u, kQ4Stride, &pfd2, &dummy_off2) && pfd2 >= 0) {
 #if defined(__x86_64__) || defined(_M_X64)
                     std::uint16_t * w_fp16_layer2 = w_fp16_mem_ + std::size_t(next2_il) * kNumExperts * kHiddenDim;
                     if (!w_fp16_ready_[next2_il].load(std::memory_order_acquire)) {
@@ -1716,8 +1736,30 @@ extern "C" int __wrap_close(int fd) {
             int expected = fd + 1;
             g_direct_bundle_part_fd_plus1[i].compare_exchange_strong(expected, 0, std::memory_order_acq_rel);
         }
+        for (std::size_t i = 0; i < g_shadow_bundle_part_fd_plus1.size(); ++i) {
+            int expected = fd + 1;
+            g_shadow_bundle_part_fd_plus1[i].compare_exchange_strong(expected, 0, std::memory_order_acq_rel);
+        }
     }
     return __real_close(fd);
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+#define QWEN_BUNDLE_EXPORT __attribute__((visibility("default")))
+#else
+#define QWEN_BUNDLE_EXPORT
+#endif
+
+extern "C" QWEN_BUNDLE_EXPORT void qwen_register_shadow_bundle_fd(unsigned il, int fd) noexcept {
+    if (il < g_shadow_bundle_part_fd_plus1.size()) {
+        g_shadow_bundle_part_fd_plus1[il].store((fd >= 0) ? (fd + 1) : 0, std::memory_order_release);
+    }
+}
+
+extern "C" QWEN_BUNDLE_EXPORT std::uint8_t * qwen_resolve_vk_uma_tensor_base(
+    ggml_tensor * tensor, std::size_t * out_avail_bytes) noexcept
+{
+    return resolve_vk_direct_bank_base(tensor, out_avail_bytes);
 }
 
 extern "C" ssize_t __wrap_pread(int fd, void * buf, std::size_t nbyte, qwen_io_off_t offset) {

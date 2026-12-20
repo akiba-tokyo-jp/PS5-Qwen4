@@ -10,11 +10,16 @@
 #include <cstring>
 #include <stdexcept>
 #include <vector>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 #include "vk_prefill_pipeline.h"
 
 #if defined(__ELF__)
 extern "C" __attribute__((weak)) void qwen_register_vk_backend_for_uma_read(ggml_backend_t) noexcept;
 extern "C" __attribute__((weak)) bool qwen_vk_backend_is_gpu_idle(ggml_backend_t) noexcept;
+extern "C" __attribute__((weak)) std::uint8_t * qwen_resolve_vk_uma_tensor_base(
+    ggml_tensor * tensor, std::size_t * out_avail_bytes) noexcept;
 inline void qwen_try_register_vk_backend_for_uma_read(ggml_backend_t backend) noexcept {
     if (qwen_register_vk_backend_for_uma_read) {
         qwen_register_vk_backend_for_uma_read(backend);
@@ -46,6 +51,21 @@ class SchedulerSlotMaps {
     std::vector<const ggml_tensor *> sources_;
     std::vector<std::array<std::int32_t, kMaxExperts>> sent_;
     std::vector<bool> valid_;
+    std::uint8_t * uma_storage_base_ = nullptr;
+    std::size_t uma_storage_avail_ = 0;
+    bool uma_probed_ = false;
+
+    std::uint8_t * ensure_uma_storage_base() noexcept {
+        if (!uma_probed_) {
+            uma_probed_ = true;
+#if defined(__ELF__)
+            if (qwen_resolve_vk_uma_tensor_base && storage_) {
+                uma_storage_base_ = qwen_resolve_vk_uma_tensor_base(storage_, &uma_storage_avail_);
+            }
+#endif
+        }
+        return uma_storage_base_;
+    }
 
     static void need(bool value, const char * message) {
         if (!value) throw std::runtime_error(message);
@@ -175,9 +195,19 @@ public:
 #else
             ggml_backend_synchronize(backend_);
 #endif
-            ggml_backend_tensor_set(destination, values, 0, experts_ * sizeof(*values));
-            std::memcpy(sent_[layer].data(), values, experts_ * sizeof(*values)); valid_[layer] = true;
-            ++scheduler_slot_map_counts[1]; scheduler_slot_map_counts[4] += experts_ * sizeof(*values);
+            const std::size_t byte_off = (std::size_t(layer) * stride_ + guard) * sizeof(std::int32_t);
+            const std::size_t byte_len = experts_ * sizeof(*values);
+            std::uint8_t * uma_base = ensure_uma_storage_base();
+            if (uma_base && byte_off + byte_len <= uma_storage_avail_) {
+                std::memcpy(uma_base + byte_off, values, byte_len);
+#if defined(__x86_64__) || defined(_M_X64)
+                _mm_sfence();
+#endif
+            } else {
+                ggml_backend_tensor_set(destination, values, 0, byte_len);
+            }
+            std::memcpy(sent_[layer].data(), values, byte_len); valid_[layer] = true;
+            ++scheduler_slot_map_counts[1]; scheduler_slot_map_counts[4] += byte_len;
         } else {
             ++scheduler_slot_map_counts[2]; scheduler_slot_map_counts[5] += experts_ * sizeof(*values);
         }
@@ -201,7 +231,16 @@ public:
             valid_[layer] = true;
         }
         ggml_backend_synchronize(backend_);
-        ggml_backend_tensor_set(storage_, packed.data(), 0, packed.size() * sizeof(std::int32_t));
+        const std::size_t packed_bytes = packed.size() * sizeof(std::int32_t);
+        std::uint8_t * uma_base = ensure_uma_storage_base();
+        if (uma_base && packed_bytes <= uma_storage_avail_) {
+            std::memcpy(uma_base, packed.data(), packed_bytes);
+#if defined(__x86_64__) || defined(_M_X64)
+            _mm_sfence();
+#endif
+        } else {
+            ggml_backend_tensor_set(storage_, packed.data(), 0, packed_bytes);
+        }
         ++scheduler_slot_map_counts[1];
         scheduler_slot_map_counts[4] += maps_.size() * experts_ * sizeof(std::int32_t);
     }

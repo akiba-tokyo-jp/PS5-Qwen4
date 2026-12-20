@@ -423,7 +423,7 @@ def transform_qwen4_candidate_entry(
     out = _require_replace(
         out,
         "        std::uint32_t configured_prefill_tokens = 256u;",
-        "        std::uint32_t configured_prefill_tokens = 512u;\n        bool qwen4_kv_q8_0 = true;",
+        "        std::uint32_t configured_prefill_tokens = 512u;\n        bool qwen4_kv_q8_0 = true;\n        bool qwen4_multi_slot_32k = false;",
         "qwen4_default_prefill_512_and_kv_q8_0",
     )
     out = _require_replace(
@@ -446,7 +446,10 @@ def transform_qwen4_candidate_entry(
         '                if (cfg_j.contains("kv_type") && cfg_j.at("kv_type").is_string()) {\n'
         '                    const auto kvs = cfg_j.at("kv_type").get<std::string>();\n'
         '                    if (kvs == "f16" || kvs == "fp16" || kvs == "F16" || kvs == "FP16") qwen4_kv_q8_0 = false;\n'
-        '                    else if (kvs == "q8_0" || kvs == "q8" || kvs == "Q8_0" || kvs == "Q8") qwen4_kv_q8_0 = true;',
+        '                    else if (kvs == "q8_0" || kvs == "q8" || kvs == "Q8_0" || kvs == "Q8") qwen4_kv_q8_0 = true;\n'
+        "                }\n"
+        '                if (cfg_j.contains("prefix_multi_slot_32k") && cfg_j.at("prefix_multi_slot_32k").is_boolean()) {\n'
+        '                    qwen4_multi_slot_32k = cfg_j.at("prefix_multi_slot_32k").get<bool>();',
         "qwen4_configurable_moe_slots_and_kv_type",
     )
     out = _require_replace(
@@ -489,7 +492,7 @@ def transform_qwen4_candidate_entry(
             "        const std::size_t qwen4_prefix_pool_mib =",
             "            (configured_n_ctx <= 4096u)",
             "                ? 436ull",
-            "                : (qwen4_slot0_mib + 124ull);",
+            "                : (qwen4_slot0_mib + (qwen4_multi_slot_32k ? 124ull : 0ull));",
             "        const std::size_t qwen4_fixed_base_mib = qwen4_model_has_mtp ? 2212ull : 1708ull;",
             "        const std::size_t qwen4_post_moe_direct_reserve =",
             "            (qwen4_fixed_base_mib + qwen4_trunk_kv_mib + qwen4_mtp_kv_mib +",
@@ -1901,6 +1904,11 @@ def transform_cache_direct_bundle_io(cache_text: str) -> str:
             shadow_kick_cpp = "\n".join([
                 "        } // !fills.empty()",
                 "        if (ids.size() >= 8u && ids.size() <= 32u && il >= 0 && unsigned(il) < 40u) {",
+                "#if defined(__ELF__)",
+                "            if (qwen_vk_note_decode_layer_miss) {",
+                "                qwen_vk_note_decode_layer_miss(unsigned(il), unsigned(fills.size()));",
+                "            }",
+                "#endif",
                 "            qwen_shadow_observe_layer_routes(unsigned(il), ids.data(), unsigned(ids.size()));",
                 "        }",
                 "        if (fills.size() >= 2u && ids.size() <= 32u && il >= 0 && unsigned(il) + 1u < 40u &&",
@@ -1946,6 +1954,9 @@ def transform_cache_zero_submit_moe_sync(cache_text: str) -> str:
             '#include "direct_gpu_bundle_io.inc"',
             'extern "C" bool qwen_completed_routes_is_active() noexcept;',
             'extern "C" void qwen_reset_vk_serialized_flops_cap() noexcept;',
+            "#if defined(__ELF__)",
+            'extern "C" void qwen_vk_note_decode_layer_miss(unsigned il, unsigned n_misses) noexcept __attribute__((weak));',
+            "#endif",
             "namespace {",
             "static std::atomic<bool> g_qwen_prefill_topic_active{false};",
             "static std::array<std::array<std::uint32_t, 256>, 40> g_qwen_prefill_topic_freq{};",
@@ -2690,6 +2701,11 @@ def transform_cache_multigroup_and_continuous_decode(
                 app_hits.fetch_add(n_hit, std::memory_order_relaxed);
             }
             if (n_ids >= 8u && n_ids <= 32u && il >= 0 && unsigned(il) < 40u) {
+#if defined(__ELF__)
+                if (qwen_vk_note_decode_layer_miss) {
+                    qwen_vk_note_decode_layer_miss(unsigned(il), 0u);
+                }
+#endif
                 qwen_shadow_observe_layer_routes(unsigned(il), ids_ptr, unsigned(n_ids));
             }
             if (scheduler_slot_maps && scheduler_slot_maps->try_skip_unchanged(backend_arg, unsigned(il), src, dst)) {
@@ -2906,6 +2922,11 @@ def transform_cache_multigroup_and_continuous_decode(
                 app_upload.fetch_add(bytes, std::memory_order_relaxed);
             }
             if (n_ids >= 8u && n_ids <= 32u && il >= 0 && unsigned(il) < 40u) {
+#if defined(__ELF__)
+                if (qwen_vk_note_decode_layer_miss) {
+                    qwen_vk_note_decode_layer_miss(unsigned(il), unsigned(fills.size()));
+                }
+#endif
                 qwen_shadow_observe_layer_routes(unsigned(il), ids_ptr, unsigned(n_ids));
                 if (fills.size() >= 2u && unsigned(il) + 1u < 40u &&
                     std::size_t(il + 1) < layers.size() && l.experts.size() == 3 &&

@@ -11,9 +11,9 @@ never an inference fallback.
 ```mermaid
 flowchart LR
     PC["Windows Host: verify, convert & cross-build"] --> SSD["PS5 NVMe SSD: 40-part Q4EXQ401 bundles + BF16 PLE + O_DIRECT Q4PXSSD1"]
-    SSD -->|"8-core O_DIRECT preadv scatter-DMA + Flexible-RAM 4-lane Shadow & Prefill Prefetch"| MOE["3-Bank Direct-RAM MoE Cache (3,535 @ 4K / 2,583 @ 32K trunk + 256 MTP Q4_0 experts)"]
-    SSD -->|"Bounded owned reads + 42.1 MiB Flexible mmap ImmutableRowCache"| PLE["Layer-2 PLE Lookup & Precast Fusion"]
-    PFX["Direct-RAM (436–696 MiB inline MTP) + O_DIRECT Q4PXSSD1 Prefix Cache"] <--> VK["Patched llama.cpp qwen4exp + Q8_0/FP16 Flash-Attn + ubatch 512 + 37 Wave64 Pipelines (< 32 KiB each)"]
+    SSD -->|"8-core O_DIRECT preadv + 40 Dedicated Shadow FDs + Flexible-RAM 4-lane Prefetch"| MOE["3-Bank Direct-RAM MoE Cache (3,535 @ 4K / 2,663 @ 32K trunk + 256 MTP Q4_0 experts)"]
+    SSD -->|"128-FD 77-Part Zero-Gap Prewarm + 42.1 MiB Flexible mmap ImmutableRowCache"| PLE["Layer-2 PLE Lookup & Precast Fusion"]
+    PFX["Direct-RAM (436–572 MiB inline MTP) + O_DIRECT Q4PXSSD1 Prefix Cache"] <--> VK["Patched llama.cpp qwen4exp + Q8_0/FP16 Flash-Attn + ubatch 512 + 37 Wave64 Pipelines (< 32 KiB each)"]
     MOE --> VK
     PLE --> VK
     VK --> RADV["Static PS5 RADV (cumulative-compute-gl2-cache-fastwait, 673 lossless tables)"]
@@ -44,9 +44,9 @@ shards):
      (`256` `Q4_0` experts + `Q8_0` matrices, `481.2 MiB`). Three Direct-RAM
      role banks scale dynamically with `context_tokens` (`256..32,768`):
      **`3,535 / 10,240` unified trunk slots (`3,791` total GPU-resident `Q4_0`
-     experts)** at `n_ctx = 4,096`, or **`2,583 / 10,240` unified trunk slots
-     (`2,839` total GPU-resident `Q4_0` experts)** at `n_ctx = 32,768` (`32K`
-     autonomous-agent mode with `Q8_0` KV + `n_ubatch = 512`).
+     experts)** at `n_ctx = 4,096`, or **`2,663 / 10,240` unified trunk slots
+     (`2,919` total GPU-resident `Q4_0` experts)** at `n_ctx = 32,768` (`32K`
+     autonomous-agent mode with `Q8_0` KV + `n_ubatch = 512` + single-large `572 MiB` `PrefixSlot`).
    - All resident GPU matrices (`2.35 GiB`) use `Q8_0`, preserving `>= 1,024 MiB`
      Direct and `>= 264 MiB` Flexible free OS reserves while persisting hot SLRU
      slots and cross-layer Co-Activation probabilities across reboots via
@@ -65,18 +65,22 @@ shards):
      with **Vulkan Flash Attention enabled** and `n_ubatch = 512` (`256` on MTP).
    - At `n_ctx <= 4,096`, the 4 Direct-RAM `PrefixSlot` `large_floor`s use
      `{152, 112, 92, 80} MiB` (`436 MiB` total). At `n_ctx = 32,768` (`Q8_0` KV),
-     `slots_[0..3]` scale automatically to `{572, 124, 0, 0} MiB` (`696 MiB`
-     cap, packing both `ctx_tgt` and `ctx_dft_` MTP states inline inside Direct
-     RAM so Flexible RAM consumption is `0 B` and MTP fallback count is `0`) so
+     `slots_[0..3]` consolidate automatically to `{572, 0, 0, 0} MiB` by default
+     (or `{572, 124, 0, 0} MiB` when `"prefix_multi_slot_32k": true`, packing
+     both `ctx_tgt` and `ctx_dft_` MTP states inline inside Direct RAM so
+     Flexible RAM consumption is `0 B` and MTP fallback count is `0`), freeing
+     `124 MiB` Direct RAM for `+80` extra GPU-resident Trunk MoE slots while
      multi-turn autonomous-agent sessions (`role: "tool"` / `tool_calls`)
      advance `slots_[0]` forward up to `32,160` tokens and reuse `31,360`
-     `canonical_32` prefix tokens in **`86.7 ms`**, while `16 KiB`-aligned
+     `canonical_32` prefix tokens in **`86.8 ms`**, and `16 KiB`-aligned
      `O_DIRECT` `"Q4PXSSD1"` SSD persistence (`kv_q8` bit-tagged) consumes `0`
      FreeBSD `vm0` kernel buffer-cache pages.
-4. **Layer-2 PLE (`ple_layer_ids = [2]`)**:
+4. **Layer-2 PLE (`ple_layer_ids = [2]`, 77-Part 128-FD Zero-Gap Prewarm)**:
    - `ngram_size = 3`, `heads_per_ngram = 8`, `ple_embed_dim = 2048`,
      `embedding_length_per_layer_input = 128` (`256 B` BF16 rows cached in
      `42.1 MiB` Flexible-RAM `ImmutableRowCache` alongside `4096 B` `token_embd`
-     rows), `ngram_vocab_size_base = 10,000,000`,
+     rows, backed by a 128-handle `O_DIRECT` shard FD cache and O(1) 77-part
+     zero-gap `StreamingReadPool` batch prewarming in `set_input`),
+     `ngram_vocab_size_base = 10,000,000`,
      `make_ngram_vocab_size_divisible_by = 512`, `split_ngram_parts = 128`,
      `ple_conv_kernel_size = 4` (`38.15 GiB` unmodified `BF16`).

@@ -644,6 +644,8 @@ struct MtpSpeculativeStats {
     std::uint64_t fallback_requests = 0;
     std::uint64_t mtp2_drafts = 0;
     std::uint64_t mtp2_accepted = 0;
+    std::uint64_t mtp3_drafts = 0;
+    std::uint64_t mtp3_accepted = 0;
     std::uint64_t ngram_drafts = 0;
     std::uint64_t ngram_accepted = 0;
     std::uint64_t multi_accept_steps = 0;
@@ -672,8 +674,10 @@ public:
     llama_pos deferred_start_pos_ = -1;
     llama_pos synced_pos_ = -1;
     float mtp2_ema_ = 0.76f;
+    float mtp3_ema_ = 0.84f;
     float ngram_ema_ = 0.80f;
     std::uint32_t mtp2_probe_tick_ = 0u;
+    std::uint32_t mtp3_probe_tick_ = 0u;
     std::uint32_t ngram_probe_tick_ = 0u;
     bool shortlist_base_uploaded_ = false;
     bool shortlist_canary_checked_ = false;
@@ -767,6 +771,7 @@ public:
             recr_meta_.reserve(8192u);
             synced_pos_ = -1;
             mtp2_ema_ = 0.76f;
+            mtp3_ema_ = 0.84f;
             ngram_ema_ = 0.80f;
             {
                 llama_token to_tok[2]{ -1, -1 };
@@ -1267,9 +1272,11 @@ public:
     }
 
     void reset_adaptive_gates() noexcept {
-        mtp2_ema_ = 0.86f;
+        mtp2_ema_ = 0.88f;
+        mtp3_ema_ = 0.90f;
         ngram_ema_ = 0.88f;
         mtp2_probe_tick_ = 0u;
+        mtp3_probe_tick_ = 0u;
         ngram_probe_tick_ = 0u;
     }
 
@@ -1280,30 +1287,66 @@ public:
             win_w = qwen_vk_continuous_window_width();
         }
 #endif
-        float min_m1 = 3.2f;
-        float req_m2 = 3.5f;
-        if (win_w >= 10u && mtp2_ema_ >= 0.86f) {
-            min_m1 = 2.55f;
-            req_m2 = 2.85f;
-        } else if (win_w >= 6u && mtp2_ema_ >= 0.84f) {
-            min_m1 = 2.80f;
-            req_m2 = 3.10f;
+        float min_m1 = 3.15f;
+        float req_m2 = 3.45f;
+        if (win_w >= 10u && mtp2_ema_ >= 0.88f) {
+            min_m1 = 2.60f;
+            req_m2 = 2.90f;
+        } else if (mtp2_ema_ >= 0.84f || (win_w >= 5u && mtp2_ema_ >= 0.80f)) {
+            min_m1 = 2.85f;
+            req_m2 = 3.15f;
         }
         if (margin_1 < min_m1) return false;
         ++mtp2_probe_tick_;
-        if (mtp2_ema_ >= 0.78f) {
+        if (mtp2_ema_ >= 0.76f) {
             if (out_req_m2) *out_req_m2 = req_m2;
             return true;
         }
-        if ((mtp2_probe_tick_ & 15u) == 0u && margin_1 >= 4.2f) {
-            if (out_req_m2) *out_req_m2 = 4.2f;
+        if ((mtp2_probe_tick_ & 7u) == 0u && margin_1 >= 3.7f) {
+            if (out_req_m2) *out_req_m2 = 3.8f;
             return true;
         }
         return false;
     }
 
     void observe_mtp2(bool accepted_d2) noexcept {
-        mtp2_ema_ = 0.85f * mtp2_ema_ + 0.15f * (accepted_d2 ? 1.0f : 0.0f);
+        mtp2_ema_ = 0.90f * mtp2_ema_ + 0.10f * (accepted_d2 ? 1.0f : 0.0f);
+    }
+
+    bool should_try_mtp3(float margin_1, float margin_2, float * out_req_m3) noexcept {
+        std::uint32_t win_w = 1u;
+#if defined(__ELF__)
+        if (qwen_vk_continuous_window_width) {
+            win_w = qwen_vk_continuous_window_width();
+        }
+#endif
+        float min_m1 = 3.65f;
+        float min_m2 = 3.65f;
+        float req_m3 = 3.85f;
+        if ((win_w >= 10u && mtp3_ema_ >= 0.92f) || mtp3_ema_ >= 0.95f) {
+            min_m1 = 3.35f;
+            min_m2 = 3.40f;
+            req_m3 = 3.60f;
+        } else if (mtp3_ema_ >= 0.88f) {
+            min_m1 = 3.50f;
+            min_m2 = 3.55f;
+            req_m3 = 3.75f;
+        }
+        if (margin_1 < min_m1 || margin_2 < min_m2) return false;
+        ++mtp3_probe_tick_;
+        if (mtp3_ema_ >= 0.85f) {
+            if (out_req_m3) *out_req_m3 = req_m3;
+            return true;
+        }
+        if ((mtp3_probe_tick_ & 15u) == 0u && margin_2 >= 4.5f) {
+            if (out_req_m3) *out_req_m3 = 4.5f;
+            return true;
+        }
+        return false;
+    }
+
+    void observe_mtp3(bool accepted_d3) noexcept {
+        mtp3_ema_ = 0.88f * mtp3_ema_ + 0.12f * (accepted_d3 ? 1.0f : 0.0f);
     }
 
     bool should_try_ngram() noexcept {
@@ -1511,8 +1554,10 @@ struct PrefixCacheHelper {
 
     std::array<qwen_api_opt::PrefixSlot, kMaxSlots> slots_{};
     bool kv_q8_ = false;
-    void configure_context_sizing(std::uint32_t n_ctx, bool kv_q8 = false) noexcept {
+    bool multi_branch_32k_ = false;
+    void configure_context_sizing(std::uint32_t n_ctx, bool kv_q8 = false, bool multi_branch_32k = false) noexcept {
         kv_q8_ = kv_q8;
+        multi_branch_32k_ = multi_branch_32k;
         if (n_ctx <= 4096u) {
             slots_[0].state_buf.set_large_sizing(152u << 20, 2u << 20);
             slots_[1].state_buf.set_large_sizing(112u << 20, 2u << 20);
@@ -1528,7 +1573,7 @@ struct PrefixCacheHelper {
             const std::size_t slot0_mib =
                 (76ull + trunk_kv_mib + qsa_idx_mib + mtp_slot_mib + 1ull) & ~std::size_t(1ull);
             slots_[0].state_buf.set_large_sizing(slot0_mib << 20, 2u << 20);
-            slots_[1].state_buf.set_large_sizing(124u << 20, 2u << 20);
+            slots_[1].state_buf.set_large_sizing(multi_branch_32k ? (124u << 20) : 0u, 2u << 20);
             slots_[2].state_buf.set_large_sizing(0u, 2u << 20);
             slots_[3].state_buf.set_large_sizing(0u, 2u << 20);
         }
@@ -1877,8 +1922,8 @@ struct PrefixCacheHelper {
 
     void configure_ssd_store(const std::string & dir, bool enabled, std::uint32_t n_ctx,
                              std::uint32_t canon_chunk = 128u, bool spill_on_evict = false,
-                             bool kv_q8 = false) noexcept {
-        configure_context_sizing(n_ctx, kv_q8);
+                             bool kv_q8 = false, bool multi_branch_32k = false) noexcept {
+        configure_context_sizing(n_ctx, kv_q8, multi_branch_32k);
         ssd_enabled_ = enabled && !dir.empty();
         ssd_spill_on_evict_ = spill_on_evict;
         ssd_kv_q8_ = kv_q8;
@@ -2919,10 +2964,10 @@ struct PrefixCacheHelper {
             ScopedGpuBoundary boundary(engine.gpu_begin_, engine.gpu_complete_, engine.gpu_retain_);
             const bool turn_canon_32 = ((total_len % 32u) == 0u);
             int idx = upsert_slot(engine, tmp_turn_tokens.data(), total_len, false, 3, turn_canon_32, active_full_idx_, -1, false);
-            if (idx < 0 && turn_canon_32 && total_len > 4096u && slots_[0].valid &&
+            if (idx < 0 && turn_canon_32 && (context_tokens > 4096u || total_len > 4096u) && slots_[0].valid &&
                 slots_[0].tokens.size() < total_len &&
                 std::equal(slots_[0].tokens.begin(), slots_[0].tokens.end(), tmp_turn_tokens.begin())) {
-                idx = upsert_slot(engine, tmp_turn_tokens.data(), total_len, false, 3, true, active_full_idx_, -1, true);
+                idx = upsert_slot(engine, tmp_turn_tokens.data(), total_len, false, 3, true, -1, -1, true);
             }
             boundary.complete();
             if (idx >= 0) {
@@ -3210,7 +3255,7 @@ struct PrefixCacheHelper {
                 const llama_token d_1 = qwen_api_opt::MtpSpeculativeDecoder::greedy_argmax_with_margin(
                     dft_logits, mtp.n_vocab_, &margin_1);
 
-                enum DraftSource : std::uint8_t { kSrcMtp1 = 0, kSrcMtp2 = 1, kSrcNgram = 2 };
+                enum DraftSource : std::uint8_t { kSrcMtp1 = 0, kSrcMtp2 = 1, kSrcNgram = 2, kSrcMtp3 = 3 };
                 llama_token drafts[3] = { d_1, 0, 0 };
                 std::uint8_t draft_src[3] = { kSrcMtp1, kSrcMtp1, kSrcMtp1 };
                 std::uint32_t m = 1u;
@@ -3259,25 +3304,55 @@ struct PrefixCacheHelper {
                                     const llama_token d_2 =
                                         qwen_api_opt::MtpSpeculativeDecoder::greedy_argmax_with_margin(
                                             dft2_logits, mtp.n_vocab_, &margin_2);
-                                    if (llama_memory_seq_rm(llama_get_memory(mtp.ctx_dft_), 0, cur_pos + 1, -1)) {
-                                        if (margin_2 >= req_m2 && !llama_vocab_is_eog(mtp.vocab_, d_2)) {
-                                            drafts[1] = d_2;
-                                            draft_src[1] = kSrcMtp2;
-                                            m = 2u;
-                                            ++mtp.stats_.mtp2_drafts;
-                                            if (max_extra >= 2u && mtp.should_try_ngram()) {
-                                                const llama_token d_3 =
-                                                    mtp.ngram_.draft_third_after_mtp2(d_1, d_2, margin_2, req_m2);
-                                                if (d_3 >= 0 && d_3 < mtp.n_vocab_ &&
-                                                    !llama_vocab_is_eog(mtp.vocab_, d_3)) {
-                                                    drafts[2] = d_3;
-                                                    draft_src[2] = kSrcNgram;
-                                                    m = 3u;
-                                                    ++mtp.stats_.ngram_drafts;
+                                    if (margin_2 >= req_m2 && !llama_vocab_is_eog(mtp.vocab_, d_2)) {
+                                        drafts[1] = d_2;
+                                        draft_src[1] = kSrcMtp2;
+                                        m = 2u;
+                                        ++mtp.stats_.mtp2_drafts;
+                                        if (max_extra >= 2u && mtp.should_try_ngram()) {
+                                            const llama_token d_3 =
+                                                mtp.ngram_.draft_third_after_mtp2(d_1, d_2, margin_2, req_m2);
+                                            if (d_3 >= 0 && d_3 < mtp.n_vocab_ &&
+                                                !llama_vocab_is_eog(mtp.vocab_, d_3)) {
+                                                drafts[2] = d_3;
+                                                draft_src[2] = kSrcNgram;
+                                                m = 3u;
+                                                ++mtp.stats_.ngram_drafts;
+                                            }
+                                        }
+                                        float req_m3 = 3.5f;
+                                        if (m == 2u && max_extra >= 2u &&
+                                            mtp.should_try_mtp3(margin_1, margin_2, &req_m3)) {
+                                            const float * h_dft_2 = llama_get_embeddings_nextn_ith(mtp.ctx_dft_, idx2);
+                                            if (h_dft_2) {
+                                                std::memcpy(mtp.h_dft_scratch_.data(), h_dft_2, mtp.n_embd_out_ * sizeof(float));
+                                                llama_batch_ext_clear(mtp.batch_dft_);
+                                                const int32_t idx3 = llama_batch_ext_add_token(mtp.batch_dft_, 0, d_2);
+                                                const llama_pos p3 = cur_pos + 2;
+                                                const llama_embd embd3{ mtp.h_dft_scratch_.data(), 1u, mtp.n_embd_out_ };
+                                                if (idx3 >= 0 &&
+                                                    llama_batch_ext_set_pos(mtp.batch_dft_, idx3, &p3) &&
+                                                    llama_batch_ext_set_output_logits(mtp.batch_dft_, idx3, true) &&
+                                                    llama_batch_ext_set_embd_state(mtp.batch_dft_, idx3, embd3) &&
+                                                    llama_process(mtp.ctx_dft_, LLAMA_PROCESS_TYPE_DECODE, mtp.batch_dft_) == 0) {
+                                                    llama_synchronize(mtp.ctx_dft_);
+                                                    const float * dft3_logits = llama_get_logits_ith(mtp.ctx_dft_, idx3);
+                                                    float margin_3 = 0.0f;
+                                                    const llama_token d_3 =
+                                                        qwen_api_opt::MtpSpeculativeDecoder::greedy_argmax_with_margin(
+                                                            dft3_logits, mtp.n_vocab_, &margin_3);
+                                                    if (margin_3 >= req_m3 && !llama_vocab_is_eog(mtp.vocab_, d_3)) {
+                                                        drafts[2] = d_3;
+                                                        draft_src[2] = kSrcMtp3;
+                                                        m = 3u;
+                                                        ++mtp.stats_.mtp3_drafts;
+                                                    }
                                                 }
                                             }
                                         }
-                                    } else {
+                                    }
+                                    if (!llama_memory_seq_rm(llama_get_memory(mtp.ctx_dft_), 0, cur_pos + 1, -1)) {
+                                        m = 1u;
                                         mtp.mark_unsynced();
                                     }
                                 } else {
@@ -3336,6 +3411,9 @@ struct PrefixCacheHelper {
                     if (draft_src[k] == kSrcMtp2) {
                         mtp.observe_mtp2(matched);
                         if (matched) ++mtp.stats_.mtp2_accepted;
+                    } else if (draft_src[k] == kSrcMtp3) {
+                        mtp.observe_mtp3(matched);
+                        if (matched) ++mtp.stats_.mtp3_accepted;
                     } else if (draft_src[k] == kSrcNgram) {
                         mtp.observe_ngram(matched);
                         if (matched) ++mtp.stats_.ngram_accepted;

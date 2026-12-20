@@ -129,6 +129,12 @@ def generate_qwen4_mapped_source_reader_header(mapped_source_h_text: str) -> str
         "        range_hint_.store(SIZE_MAX, std::memory_order_relaxed);\n        ranges_ = std::move(kept); ++stats_.retired_ranges;",
         "qwen4_reader_reset_hint_on_unmap",
     )
+    body = base._require_replace(
+        body,
+        "    std::array<Handle, 8> handles_{};",
+        "    std::array<Handle, 128> handles_{};",
+        "qwen4_reader_expand_fd_handle_cache_128",
+    )
     return "\n".join([
         "// SPDX-License-Identifier: MIT",
         "#pragma once",

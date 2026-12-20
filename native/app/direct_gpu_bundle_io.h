@@ -21,6 +21,10 @@ struct QwenDirectBundleIoStats {
 };
 
 extern "C" void qwen_direct_bundle_io_stats(QwenDirectBundleIoStats * out);
+struct ggml_tensor;
+extern "C" void qwen_register_shadow_bundle_fd(unsigned il, int fd) noexcept;
+extern "C" std::uint8_t * qwen_resolve_vk_uma_tensor_base(
+    struct ggml_tensor * tensor, std::size_t * out_avail_bytes) noexcept;
 extern "C" void qwen_shadow_register_layer_router(
     unsigned il, const float * w_gate_uma, const float * cur_uma, unsigned n_rows) noexcept;
 extern "C" void qwen_shadow_observe_layer_routes(
